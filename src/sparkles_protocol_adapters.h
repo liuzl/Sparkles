@@ -852,8 +852,47 @@ static inline bool parse_anthropic_messages_request(const JsonValue& body,
             return false;
         }
         const JsonValue* role_v = mv.get("role");
+        /* Claude Code (>= 2.1.3xx) appends `role: system` entries (e.g. the environment block) inside
+         * `messages`. Accept them (and `developer`) as in-conversation system turns, rendered exactly like
+         * the OpenAI path renders a mid-conversation system message. Text blocks only. */
+        if (role_v && role_v->is_string() && (role_v->sval == "system" || role_v->sval == "developer")) {
+            const JsonValue* cv = mv.get("content");
+            std::string sys_text;
+            if (cv && cv->is_string()) {
+                sys_text = cv->sval;
+            } else if (cv && cv->is_array()) {
+                for (const auto& blk : cv->arr) {
+                    if (!blk.is_object() || blk.str_or("type") != "text") {
+                        err = "In-conversation system messages support only text blocks";
+                        return false;
+                    }
+                    const JsonValue* tv = blk.get("text");
+                    if (!tv || !tv->is_string()) {
+                        err = "System text block requires string 'text'";
+                        return false;
+                    }
+                    if (!sys_text.empty() && !tv->sval.empty()) sys_text += "\n\n";
+                    sys_text += tv->sval;
+                }
+            } else if (cv && !cv->is_null()) {
+                err = "System message 'content' must be a string or array of text blocks";
+                return false;
+            }
+            if (sys_text.empty()) continue;
+            if (sys_text.size() > max_prompt_bytes - total_text_bytes) {
+                err = "Prompt byte length exceeds context limit";
+                return false;
+            }
+            total_text_bytes += sys_text.size();
+            ChatMessage sm{};
+            sm.role = "system";
+            sm.content = std::move(sys_text);
+            out.jinja_msgs.arr.push_back(make_jinja_message(sm));
+            out.messages.push_back(std::move(sm));
+            continue;
+        }
         if (!role_v || !role_v->is_string() || (role_v->sval != "user" && role_v->sval != "assistant")) {
-            err = "Each message 'role' must be 'user' or 'assistant'";
+            err = "Each message 'role' must be 'user', 'assistant' or 'system'";
             return false;
         }
         const std::string& role = role_v->sval;
@@ -1506,6 +1545,13 @@ static inline bool parse_responses_tools_and_choice(const JsonValue& body,
                 }
                 const JsonValue* type_v = item.get("type");
                 if (type_v && !type_v->is_null()) {
+                    /* Codex CLI sends `namespace` groups (MCP servers / connector apps) and hosted
+                     * web_search tools alongside its function tools. Skip them, as seppia does, instead
+                     * of rejecting the whole request. */
+                    if (type_v->is_string() && (type_v->sval == "namespace" || type_v->sval == "web_search" ||
+                                                type_v->sval == "web_search_preview")) {
+                        continue;
+                    }
                     if (!type_v->is_string() || type_v->sval != "function") {
                         err = "Only Responses tool type 'function' is supported";
                         return false;
@@ -1927,8 +1973,9 @@ static inline bool parse_openai_responses_request(const JsonValue& body,
         return false;
     }
 
-    /* max_output_tokens (or fallback max_tokens) */
-    uint32_t mot = 512u;
+    /* max_output_tokens (or fallback max_tokens); absent => until EOS / context limit (was 512, which
+     * made Codex CLI fail with `incomplete: max_output_tokens` on longer turns) */
+    uint32_t mot = max_ctx;
     const JsonValue* motv = body.get("max_output_tokens");
     if (!motv || motv->is_null()) motv = body.get("max_tokens");
     if (motv && !motv->is_null()) {

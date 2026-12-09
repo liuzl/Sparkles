@@ -2173,7 +2173,10 @@ static void handle_chat_completions(int fd, const HttpRequest& req, const Server
     }
 
     std::string perr;
-    uint32_t max_tokens = 512u;
+    /* No max_tokens/max_completion_tokens: generate until EOS or the context limit (OpenAI semantics,
+     * same as seppia). The old 512 default silently truncated Open WebUI / Codex answers. Pages are
+     * allocated on demand, so this reserves nothing. */
+    uint32_t max_tokens = max_ctx;
     bool has_mt = false;
     if (!parse_max_tokens_field(body, "max_tokens", has_mt, max_ctx, max_tokens, perr)) {
         send_error(fd, 400, "Bad Request", perr);
@@ -2672,6 +2675,53 @@ static proto::ToolReplayLookupFn make_tool_replay_lookup(const ToolReplayCache* 
         if (!cache) return false;
         return cache->lookup_bounded(call_id, name, canon_args, remaining, out_xml, exceeded);
     };
+}
+
+/* POST /v1/messages/count_tokens — Anthropic token counting (used by Claude Code for /context and
+ * auto-compact estimates). Renders the request exactly like /v1/messages and returns the prompt length;
+ * no inference. count_tokens bodies carry no max_tokens, so a placeholder is injected for the parser. */
+static void handle_anthropic_count_tokens(int fd, const HttpRequest& req, const ServerContext& ctx) {
+    JsonValue body;
+    std::string jerr;
+    if (!JsonParser::parse(req.body, body, &jerr) || !body.is_object()) {
+        send_anthropic_error(fd, 400, "Bad Request", "Invalid JSON body: " + jerr);
+        return;
+    }
+    if (!body.get("max_tokens")) {
+        JsonValue one;
+        one.type = JsonValue::NUMBER;
+        one.has_int64 = true;
+        one.ival = 1;
+        one.nval = 1.0;
+        one.num_raw = "1";
+        body.set("max_tokens", std::move(one));
+    }
+    const uint32_t max_ctx = ctx.backend->caps().max_ctx;
+    proto::AnthropicParsedRequest areq{};
+    std::string perr;
+    if (!proto::parse_anthropic_messages_request(
+            body, ctx.model_name, max_ctx, ctx.qwen4_card_defaults,
+            make_tool_replay_lookup(ctx.tool_cache), areq, perr, ctx.backend)) {
+        send_anthropic_error(fd, 400, "Bad Request", perr);
+        return;
+    }
+    ParsedTools ptools{};
+    ptools.normalized_tools = std::move(areq.normalized_tools);
+    ptools.tools_json       = std::move(areq.tools_json);
+    ptools.param_types      = std::move(areq.param_types);
+    ptools.policy           = std::move(areq.policy);
+    ptools.parse_tool_calls = areq.parse_tool_calls;
+    RenderedChat rendered{};
+    if (ctx.use_jinja && ctx.jinja_tpl && !areq.has_images) {
+        std::string rerr;
+        if (!render_via_jinja(ctx, areq.jinja_msgs, ptools, areq.topts, nullptr, max_ctx, rendered, rerr)) {
+            send_anthropic_error(fd, 400, "Bad Request", "Chat template error: " + rerr);
+            return;
+        }
+    } else {
+        rendered = ctx.tokenizer->apply_chat_template(areq.messages, areq.topts, (size_t)max_ctx - 1u);
+    }
+    send_json_response(fd, 200, "OK", "{\"input_tokens\":" + std::to_string(rendered.token_ids.size()) + "}");
 }
 
 static void handle_anthropic_messages(int fd, const HttpRequest& req, const ServerContext& ctx,
@@ -3211,6 +3261,8 @@ static bool handle_client(int client_fd, const ServerContext* ctx, const Release
         handle_chat_completions(client_fd, req, *ctx, release_fd, fd_transferred);
     } else if (req.method == "POST" && req.path == "/v1/completions") {
         handle_completions(client_fd, req, *ctx, release_fd, fd_transferred);
+    } else if (req.method == "POST" && req.path == "/v1/messages/count_tokens") {
+        handle_anthropic_count_tokens(client_fd, req, *ctx);
     } else if (req.method == "POST" && req.path == "/v1/messages") {
         handle_anthropic_messages(client_fd, req, *ctx, release_fd, fd_transferred);
     } else if (req.method == "POST" && req.path == "/v1/responses") {
