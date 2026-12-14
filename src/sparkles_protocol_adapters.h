@@ -795,6 +795,42 @@ static inline bool parse_anthropic_messages_request(const JsonValue& body,
         return prepare_image_from_base64(dv->sval, mt->sval, backend, image_count, out_payload, err);
     };
 
+
+    /* Anthropic 'document' blocks (Claude Code Read on a PDF, user attachments).
+     * Plain-text / content sources are inlined; binary sources (base64 PDF, url,
+     * file) cannot be read by this model, so they become a placeholder telling the
+     * model to extract the text with a tool instead of failing the whole request. */
+    auto anthropic_document_to_text = [&](const JsonValue& blk) -> std::string {
+        std::string title = blk.str_or("title");
+        const JsonValue* src = blk.get("source");
+        std::string st = (src && src->is_object()) ? src->str_or("type") : std::string();
+        std::string body;
+        bool have_body = false;
+        if (st == "text") {
+            const JsonValue* dv = src->get("data");
+            if (dv && dv->is_string()) { body = dv->sval; have_body = true; }
+        } else if (st == "content") {
+            const JsonValue* cv = src->get("content");
+            if (cv && cv->is_string()) { body = cv->sval; have_body = true; }
+            else if (cv && cv->is_array()) {
+                for (const auto& c : cv->arr) {
+                    if (!c.is_object() || c.str_or("type") != "text") continue;
+                    const JsonValue* t = c.get("text");
+                    if (!t || !t->is_string()) continue;
+                    if (!body.empty()) body += "\n";
+                    body += t->sval;
+                    have_body = true;
+                }
+            }
+        }
+        if (have_body) return title.empty() ? body : ("[Document: " + title + "]\n" + body);
+        std::string mt = (src && src->is_object()) ? src->str_or("media_type") : std::string();
+        std::string desc = title.empty() ? std::string("document") : ("document \"" + title + "\"");
+        if (!mt.empty()) desc += " (" + mt + ")";
+        return "[" + desc + " omitted: this model cannot read PDF or binary documents directly. "
+               "Extract its text with a tool instead, e.g. `pdftotext -layout <file> -`.]";
+    };
+
     /* Optional system prompt (string or array of text blocks) */
     if (const JsonValue* sysv = body.get("system")) {
         if (!sysv->is_null()) {
@@ -1037,6 +1073,24 @@ static inline bool parse_anthropic_messages_request(const JsonValue& body,
                     user_parts.push_back(std::move(p));
                     user_has_image = true;
                     out.has_images = true;
+                } else if (bt == "document") {
+                    std::string dt = anthropic_document_to_text(blk);
+                    if (dt.size() > max_prompt_bytes - total_text_bytes) {
+                        err = "Prompt byte length exceeds context limit";
+                        return false;
+                    }
+                    total_text_bytes += dt.size();
+                    if (!user_text.empty()) user_text += "\n";
+                    user_text += dt;
+                    if (!user_parts.empty() && user_parts.back().kind == ChatContentPart::Kind::TEXT) {
+                        if (!user_parts.back().text.empty()) user_parts.back().text += "\n";
+                        user_parts.back().text += dt;
+                    } else {
+                        ChatContentPart p{};
+                        p.kind = ChatContentPart::Kind::TEXT;
+                        p.text = std::move(dt);
+                        user_parts.push_back(std::move(p));
+                    }
                 } else if (bt == "tool_result") {
                     const JsonValue* tid = blk.get("tool_use_id");
                     if (!tid || !tid->is_string() || tid->sval.empty()) {
@@ -1077,6 +1131,19 @@ static inline bool parse_anthropic_messages_request(const JsonValue& body,
                                     tr_parts.push_back(std::move(p));
                                     tr_has_image   = true;
                                     out.has_images = true;
+                                } else if (sub.is_object() && sub.str_or("type") == "document") {
+                                    std::string dt = anthropic_document_to_text(sub);
+                                    if (!res_text.empty()) res_text += "\n";
+                                    res_text += dt;
+                                    if (!tr_parts.empty() && tr_parts.back().kind == ChatContentPart::Kind::TEXT) {
+                                        if (!tr_parts.back().text.empty()) tr_parts.back().text += "\n";
+                                        tr_parts.back().text += dt;
+                                    } else {
+                                        ChatContentPart p{};
+                                        p.kind = ChatContentPart::Kind::TEXT;
+                                        p.text = std::move(dt);
+                                        tr_parts.push_back(std::move(p));
+                                    }
                                 } else if (sub.is_string()) {
                                     res_text += sub.sval;
                                     if (!tr_parts.empty() && tr_parts.back().kind == ChatContentPart::Kind::TEXT) {
@@ -1546,8 +1613,8 @@ static inline bool parse_responses_tools_and_choice(const JsonValue& body,
                 const JsonValue* type_v = item.get("type");
                 if (type_v && !type_v->is_null()) {
                     /* Codex CLI sends `namespace` groups (MCP servers / connector apps) and hosted
-                     * web_search tools alongside its function tools. Skip them, as seppia does, instead
-                     * of rejecting the whole request. */
+                     * web_search tools alongside its function tools. Skip them instead of rejecting
+                     * the whole request (they are not executable here anyway). */
                     if (type_v->is_string() && (type_v->sval == "namespace" || type_v->sval == "web_search" ||
                                                 type_v->sval == "web_search_preview")) {
                         continue;

@@ -178,6 +178,14 @@ struct ServerContext {
     std::string                      pcore_affinity      = "homogeneous";
     int64_t                          created_ts          = 0;
     SteeringParams                   default_steering{};
+    struct SteeringAlias {
+        std::string alias;
+        std::string vector_name;
+        float       proj_scale  = 0.0f;
+        float       add_scale   = 0.0f;
+        bool        decode_only = false;
+    };
+    std::vector<SteeringAlias>       steering_aliases;
 };
 
 static void append_json_escaped(std::string& out, std::string_view s) {
@@ -1248,6 +1256,23 @@ static bool parse_max_tokens_field(const JsonValue& root, const char* key, bool&
 static bool parse_steering_params(const JsonValue& root, const ServerContext& ctx,
                                   SteeringParams& out, std::string& err) {
     out = ctx.default_steering;
+    const std::string req_model = root.str_or("model", "");
+    if (!req_model.empty()) {
+        for (const auto& sa : ctx.steering_aliases) {
+            if (req_model == sa.alias) {
+                const int32_t vid = ctx.backend->find_steering_vector(sa.vector_name);
+                if (vid < 0) {
+                    err = "Steering alias '" + sa.alias + "' references unknown vector '" + sa.vector_name + "'";
+                    return false;
+                }
+                out.vector_id   = vid;
+                out.proj_scale  = sa.proj_scale;
+                out.add_scale   = sa.add_scale;
+                out.decode_only = sa.decode_only;
+                break;
+            }
+        }
+    }
     const JsonValue* sv = root.get("steering");
     if (!sv) {
         if (const JsonValue* eb = root.get("extra_body")) {
@@ -1422,7 +1447,14 @@ static void handle_models(int fd, const ServerContext& ctx) {
     std::ostringstream oss;
     oss << "{\"object\":\"list\",\"data\":[{\"id\":" << json_escape(ctx.model_name)
         << ",\"object\":\"model\",\"created\":" << ctx.created_ts
-        << ",\"owned_by\":\"sparkles\"}]}";
+        << ",\"owned_by\":\"sparkles\"}";
+    for (const auto& sa : ctx.steering_aliases) {
+        if (sa.alias.empty() || sa.alias == ctx.model_name) continue;
+        oss << ",{\"id\":" << json_escape(sa.alias)
+            << ",\"object\":\"model\",\"created\":" << ctx.created_ts
+            << ",\"owned_by\":\"sparkles\"}";
+    }
+    oss << "]}";
     send_json_response(fd, 200, "OK", oss.str());
 }
 
@@ -2173,9 +2205,9 @@ static void handle_chat_completions(int fd, const HttpRequest& req, const Server
     }
 
     std::string perr;
-    /* No max_tokens/max_completion_tokens: generate until EOS or the context limit (OpenAI semantics,
-     * same as seppia). The old 512 default silently truncated Open WebUI / Codex answers. Pages are
-     * allocated on demand, so this reserves nothing. */
+    /* No max_tokens/max_completion_tokens: generate until EOS or the context limit (OpenAI semantics).
+     * The old 512 default silently truncated Open WebUI / Codex answers. Pages are allocated on
+     * demand, so this reserves nothing. */
     uint32_t max_tokens = max_ctx;
     bool has_mt = false;
     if (!parse_max_tokens_field(body, "max_tokens", has_mt, max_ctx, max_tokens, perr)) {
@@ -3404,7 +3436,8 @@ static void print_usage(const char* prog) {
         "  --steering-proj <float>      Server default directional projection scale (default: 0.0)\n"
         "  --steering-add <float>       Server default additive steering scale (default: 0.0)\n"
         "  --steering-tool-safe / --no-steering-tool-safe    Auto-pause inside <tool_call> (default: ON)\n"
-        "  --steering-decode-only / --no-steering-decode-only Steer decode/verify only (default: ON)\n",
+        "  --steering-decode-only / --no-steering-decode-only Steer decode/verify only (default: ON)\n"
+        "  --steering-alias <alias:vec:proj:add[:decode_only]>  Expose model alias with preset steering\n",
         prog, reg.available_arches_csv().c_str(), reg.available_arches_csv().c_str());
     for (const auto& f : reg.all()) {
         f->print_options_help(stderr);
@@ -3441,6 +3474,7 @@ int main(int argc, char** argv) {
     bool no_pin_pcores              = false;
 
     SteeringParams default_steering{};
+    std::vector<ServerContext::SteeringAlias> steering_aliases;
     default_steering.vector_id   = -1;
     default_steering.proj_scale  = 0.0f;
     default_steering.add_scale   = 0.0f;
@@ -3519,6 +3553,30 @@ int main(int argc, char** argv) {
             default_steering.decode_only = true;
         } else if (strcmp(a, "--no-steering-decode-only") == 0) {
             default_steering.decode_only = false;
+        } else if (strcmp(a, "--steering-alias") == 0) {
+            std::string spec = need(a);
+            std::vector<std::string> parts;
+            size_t pos = 0;
+            while (true) {
+                size_t next = spec.find(':', pos);
+                if (next == std::string::npos) {
+                    parts.push_back(spec.substr(pos));
+                    break;
+                }
+                parts.push_back(spec.substr(pos, next - pos));
+                pos = next + 1;
+            }
+            if (parts.size() < 4 || parts.size() > 5 || parts[0].empty() || parts[1].empty()) {
+                fprintf(stderr, "Error: --steering-alias requires <alias>:<vec>:<proj_scale>:<add_scale>[:decode_only]\n");
+                return 1;
+            }
+            ServerContext::SteeringAlias sa{};
+            sa.alias       = parts[0];
+            sa.vector_name = parts[1];
+            sa.proj_scale  = strtof(parts[2].c_str(), nullptr);
+            sa.add_scale   = strtof(parts[3].c_str(), nullptr);
+            sa.decode_only = (parts.size() == 5) ? (atoi(parts[4].c_str()) != 0) : false;
+            steering_aliases.push_back(std::move(sa));
         } else if (strcmp(a, "-h") == 0 || strcmp(a, "--help") == 0) {
             print_usage(argv[0]);
             return 0;
@@ -3680,6 +3738,13 @@ int main(int argc, char** argv) {
     ctx.pcore_affinity      = pcore_affinity_str;
     ctx.created_ts          = unix_timestamp();
     ctx.default_steering    = default_steering;
+    ctx.steering_aliases    = std::move(steering_aliases);
+    for (const auto& sa : ctx.steering_aliases) {
+        if (ctx.backend->find_steering_vector(sa.vector_name) < 0) {
+            fprintf(stderr, "[sparkles_server] Warning: --steering-alias '%s' references unloaded vector '%s'\n",
+                    sa.alias.c_str(), sa.vector_name.c_str());
+        }
+    }
 
     int listen_fd = socket(AF_INET, SOCK_STREAM, 0);
     if (listen_fd < 0) {

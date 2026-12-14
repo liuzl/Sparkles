@@ -588,6 +588,105 @@ def run_openai_responses_tests(base: str) -> None:
     print("  [PASS] /v1/responses HTTP 400 unknown previous_response_id validated")
 
 
+def run_client_compat_tests(base: str) -> None:
+    """Request shapes sent by Claude Code and Codex CLI that used to be rejected or truncated."""
+    print("\n=== 4. Claude Code / Codex CLI compatibility ===", flush=True)
+
+    # 4a. Anthropic: in-conversation role=system (Claude Code appends its environment block this way)
+    r1 = http_post_json(
+        f"{base}/v1/messages",
+        {
+            "model": "Qwen4-35B-A3B",
+            "max_tokens": 32,
+            "system": [{"type": "text", "text": "You are a concise assistant."}],
+            "messages": [
+                {"role": "user", "content": "What is the secret word? Reply with the word only."},
+                {"role": "system", "content": [{"type": "text", "text": "The secret word is PELICAN."}]},
+            ],
+            "temperature": 0.0,
+            "thinking": {"type": "disabled"},
+        },
+    )
+    text = "".join(b["text"] for b in r1["content"] if b["type"] == "text")
+    assert "pelican" in text.lower(), f"In-conversation system text not applied: {r1['content']}"
+    print(f"  [PASS] /v1/messages accepts in-conversation system message: {text!r}")
+
+    status, err = http_post_raw(
+        f"{base}/v1/messages",
+        {
+            "model": "Qwen4-35B-A3B",
+            "max_tokens": 8,
+            "messages": [
+                {"role": "user", "content": "hi"},
+                {"role": "system", "content": [{"type": "image", "source": {"type": "url", "url": "x"}}]},
+            ],
+        },
+    )
+    assert status == 400 and err.get("type") == "error", f"Expected 400 for non-text system block: {status} {err}"
+    print("  [PASS] Non-text in-conversation system block -> Anthropic 400")
+
+    # 4b. Anthropic: POST /v1/messages/count_tokens (no max_tokens in the body)
+    base_req = {
+        "model": "Qwen4-35B-A3B",
+        "system": "You are a concise assistant.",
+        "messages": [{"role": "user", "content": "What is 6 * 7?"}],
+    }
+    c1 = http_post_json(f"{base}/v1/messages/count_tokens", base_req)
+    longer = dict(base_req, messages=[{"role": "user", "content": "What is 6 * 7? " + "Please be brief. " * 20}])
+    c2 = http_post_json(f"{base}/v1/messages/count_tokens", longer)
+    assert isinstance(c1.get("input_tokens"), int) and c1["input_tokens"] > 0, f"Bad count_tokens: {c1}"
+    assert c2["input_tokens"] > c1["input_tokens"] + 40, f"count_tokens did not grow: {c1} {c2}"
+    m1 = http_post_json(f"{base}/v1/messages", dict(base_req, max_tokens=8, thinking={"type": "disabled"}))
+    assert abs(m1["usage"]["input_tokens"] - c1["input_tokens"]) <= 8, (
+        f"count_tokens {c1['input_tokens']} far from /v1/messages input_tokens {m1['usage']['input_tokens']}"
+    )
+    print(f"  [PASS] /v1/messages/count_tokens: {c1['input_tokens']} (messages usage {m1['usage']['input_tokens']})")
+
+    # 4c. Responses: Codex CLI sends namespace / web_search tool entries next to function tools
+    r3 = http_post_json(
+        f"{base}/v1/responses",
+        {
+            "model": "Qwen4-35B-A3B",
+            "input": "Reply with the single word: pong",
+            "tools": [
+                {"type": "function", "name": "shell", "description": "Run a command",
+                 "parameters": {"type": "object", "properties": {"cmd": {"type": "string"}}, "required": ["cmd"]}},
+                {"type": "namespace", "name": "mcp__docs", "tools": []},
+                {"type": "web_search"},
+            ],
+            "max_output_tokens": 64,
+            "temperature": 0.0,
+            "reasoning": {"effort": "none"},
+        },
+    )
+    assert r3["status"] == "completed", f"Responses with namespace/web_search tools failed: {r3}"
+    print("  [PASS] /v1/responses ignores namespace / web_search tool entries")
+
+    # 4d. No max_tokens / max_output_tokens: generate past the old 512-token default
+    long_prompt = "Count from 1 to 400, one number per line, digits only, nothing else."
+    r4 = http_post_json(
+        f"{base}/v1/chat/completions",
+        {
+            "model": "Qwen4-35B-A3B",
+            "messages": [{"role": "user", "content": long_prompt}],
+            "temperature": 0.0,
+            "chat_template_kwargs": {"enable_thinking": False},
+        },
+        timeout=600.0,
+    )
+    assert r4["choices"][0]["finish_reason"] == "stop", f"chat default max_tokens truncated: {r4['usage']}"
+    assert r4["usage"]["completion_tokens"] > 512, f"Expected > 512 completion tokens: {r4['usage']}"
+    r5 = http_post_json(
+        f"{base}/v1/responses",
+        {"model": "Qwen4-35B-A3B", "input": long_prompt, "temperature": 0.0, "reasoning": {"effort": "none"}},
+        timeout=600.0,
+    )
+    assert r5["status"] == "completed", f"responses default max_output_tokens truncated: {r5.get('incomplete_details')}"
+    assert r5["usage"]["output_tokens"] > 512, f"Expected > 512 output tokens: {r5['usage']}"
+    print(f"  [PASS] Default output limit: chat {r4['usage']['completion_tokens']} / "
+          f"responses {r5['usage']['output_tokens']} tokens, both finished")
+
+
 def main() -> int:
     # Phase 1: Flagship zero-flag server (DFlash2 + NVFP4 KV + BF16 GDN + SuffixIndex)
     proc = None
@@ -597,6 +696,7 @@ def main() -> int:
         run_presence_penalty_tests(base, "DFlash2-spec")
         run_anthropic_messages_tests(base)
         run_openai_responses_tests(base)
+        run_client_compat_tests(base)
         h_end = http_get_json(f"{base}/health")
         assert h_end.get("lazy_graph_captures", -1) == 0, (
             f"Final lazy_graph_captures != 0: {h_end.get('lazy_graph_captures')}"
