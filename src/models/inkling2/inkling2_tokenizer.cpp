@@ -977,17 +977,72 @@ RenderedChat Inkling2Tokenizer::apply_chat_template(const std::vector<ChatMessag
             if (!append_proto("<|end_message|>", false)) return rc;
         }
 
-        const bool has_text = !m.content.empty() || !(role == "assistant" && (!m.tool_calls.empty() || m.has_reasoning));
-        if (has_text) {
-            if (!append_proto(rtok)) return rc;
-            if (!tool_name_suffix.empty()) {
-                if (!append_data(tool_name_suffix)) return rc;
+        if (!m.parts.empty()) {
+            for (const auto& part : m.parts) {
+                if (part.kind == ChatContentPart::Kind::TEXT) {
+                    if (!append_proto(rtok)) return rc;
+                    if (!tool_name_suffix.empty()) {
+                        if (!append_data(tool_name_suffix)) return rc;
+                    }
+                    if (!append_proto("<|content_text|>")) return rc;
+                    if (!part.text.empty()) {
+                        if (!append_data(part.text)) return rc;
+                    }
+                    if (!append_proto("<|end_message|>")) return rc;
+                } else if (part.kind == ChatContentPart::Kind::IMAGE) {
+                    const size_t img_toks = (size_t)part.image.meta.tok_len;
+                    /* Pre-check budget before emitting role header + <|content_image|> + N_vis + <|end_message|> */
+                    if (max_tokens > 0u && rc.token_ids.size() + img_toks + 3u > max_tokens) {
+                        rc.truncated_by_limit = true;
+                        return rc;
+                    }
+                    if (!append_proto(rtok)) return rc;
+                    if (!tool_name_suffix.empty()) {
+                        if (!append_data(tool_name_suffix)) return rc;
+                    }
+                    if (!append_proto("<|content_image|>")) return rc;
+                    if (max_tokens > 0u && rc.token_ids.size() + img_toks + 1u > max_tokens) {
+                        rc.truncated_by_limit = true;
+                        return rc;
+                    }
+                    ImageSpanPayload span = part.image;
+                    span.meta.tok_offset = (uint32_t)rc.token_ids.size();
+                    if (span.meta.tok_len > 0u) {
+                        rc.token_ids.insert(rc.token_ids.end(), span.meta.tok_len, IMAGE_PLACEHOLDER_ID);
+                    }
+                    char mbuf[96];
+                    const int mn = std::snprintf(
+                        mbuf, sizeof(mbuf), "I%u:%016llx:%ux%ux%u",
+                        span.meta.tok_len,
+                        (unsigned long long)span.meta.content_hash,
+                        span.meta.grid_t,
+                        span.meta.grid_h,
+                        span.meta.grid_w);
+                    if (mn > 0) {
+                        rc.rendered_bytes.append(mbuf, (size_t)mn);
+                        rc.rendered_bytes.push_back('\0');
+                        rc.visible_bytes.append(mbuf, (size_t)mn);
+                        rc.visible_bytes.push_back('\0');
+                        rc.rendered_boundaries.push_back({(uint32_t)rc.rendered_bytes.size(), (uint32_t)rc.token_ids.size()});
+                        rc.visible_boundaries.push_back({(uint32_t)rc.visible_bytes.size(), (uint32_t)rc.token_ids.size()});
+                    }
+                    rc.images.push_back(std::move(span));
+                    if (!append_proto("<|end_message|>")) return rc;
+                }
             }
-            if (!append_proto("<|content_text|>")) return rc;
-            if (!m.content.empty()) {
-                if (!append_data(m.content)) return rc;
+        } else {
+            const bool has_text = !m.content.empty() || !(role == "assistant" && (!m.tool_calls.empty() || m.has_reasoning));
+            if (has_text) {
+                if (!append_proto(rtok)) return rc;
+                if (!tool_name_suffix.empty()) {
+                    if (!append_data(tool_name_suffix)) return rc;
+                }
+                if (!append_proto("<|content_text|>")) return rc;
+                if (!m.content.empty()) {
+                    if (!append_data(m.content)) return rc;
+                }
+                if (!append_proto("<|end_message|>")) return rc;
             }
-            if (!append_proto("<|end_message|>")) return rc;
         }
 
         if (role == "assistant" && !m.tool_calls.empty()) {

@@ -17,6 +17,7 @@
 #include "inkling2_config.h"
 #include "inkling2_dense_quant.h"
 #include "inkling2_kernels.h"
+#include "inkling2_vision.h"
 #include "sparkles_json.h"
 
 #include <cublas_v2.h>
@@ -312,9 +313,11 @@ static inline float bf16_bits_to_f32(uint16_t bits) {
 } /* anonymous namespace */
 
 struct Inkling2StateSnapshot {
-    bool           kv_fp8         = false;
-    bool           has_dspark     = false;
-    uint32_t       saved_pos      = 0u;
+    bool           kv_fp8                = false;
+    bool           has_dspark            = false;
+    bool           has_draft_vocab_state = false;
+    bool           draft_vocab_latched   = false;
+    uint32_t       saved_pos             = 0u;
     float*         d_sconv_state  = nullptr; /* [SCONV_SLOT_FLOATS] FP32 */
     __nv_bfloat16* d_swa_k        = nullptr; /* [40 * 1024 * 8 * 128] BF16 (when !kv_fp8) */
     __nv_bfloat16* d_swa_v        = nullptr; /* [40 * 1024 * 8 * 128] BF16 (when !kv_fp8) */
@@ -641,6 +644,102 @@ struct Inkling2Engine {
     /* Reversible adaptive batched speculation (B >= 8): rolling EMA of emitted tok/slot + probe counter */
     float           batch_spec_ema_emit  = 3.5f;
     uint32_t        batch_spec_probe_ctr = 0u;
+
+    /* Per-slot dynamic draft vocab shortlist safety gating (ZERO extra CUDA graphs!) */
+    struct SlotDraftVocabState {
+        bool  prompt_latched = false;
+        bool  escalated      = false;
+        float oov_ewma       = 0.0f;
+    };
+    std::vector<SlotDraftVocabState> slot_draft_vocab;
+    uint32_t                         draft_vocab_base_limit  = INK2_VOCAB_UNPADDED;
+    bool                             draft_vocab_gating_on   = false;
+    uint32_t                         last_dspark_v_limit     = INK2_VOCAB_UNPADDED;
+    uint64_t                         draft_vocab_escalations = 0ull;
+    const uint32_t*                  dspark_tok_to_rank_tbl  = nullptr;
+    bool                             dspark_has_perm         = false;
+
+    inline bool is_draft_vocab_oov(int32_t tok) const {
+        if (!draft_vocab_gating_on || tok < 0) return false;
+        const uint32_t ut = (uint32_t)tok;
+        if (ut >= INK2_VOCAB_UNPADDED) return false;
+        if (dspark_has_perm && dspark_tok_to_rank_tbl) {
+            return dspark_tok_to_rank_tbl[ut] >= draft_vocab_base_limit;
+        }
+        return (ut >= draft_vocab_base_limit) && (ut < inkling2::DSPARK_SPECIAL_TAIL_START);
+    }
+
+    void reset_slot_draft_vocab(uint32_t sess) {
+        if (sess < slot_draft_vocab.size()) {
+            slot_draft_vocab[sess] = SlotDraftVocabState{};
+        }
+    }
+
+    void latch_slot_draft_vocab_prompt(uint32_t sess) {
+        if (!draft_vocab_gating_on || sess >= slot_draft_vocab.size()) return;
+        SlotDraftVocabState& st = slot_draft_vocab[sess];
+        if (!st.escalated) ++draft_vocab_escalations;
+        st.prompt_latched = true;
+        st.escalated      = true;
+    }
+
+    void observe_slot_draft_vocab_prompt(uint32_t sess, const int32_t* tokens, uint32_t count) {
+        if (!draft_vocab_gating_on || !tokens || count == 0u || sess >= slot_draft_vocab.size()) return;
+        if (slot_draft_vocab[sess].prompt_latched) return;
+        for (uint32_t i = 0u; i < count; ++i) {
+            if (is_draft_vocab_oov(tokens[i])) {
+                latch_slot_draft_vocab_prompt(sess);
+                break;
+            }
+        }
+    }
+
+    void observe_slot_draft_vocab_output(uint32_t sess, const int32_t* tokens, uint32_t count) {
+        if (!draft_vocab_gating_on || !tokens || count == 0u || sess >= slot_draft_vocab.size()) return;
+        SlotDraftVocabState& st = slot_draft_vocab[sess];
+        for (uint32_t i = 0u; i < count; ++i) {
+            const int32_t tok = tokens[i];
+            if (tok < 0 || (uint32_t)tok >= inkling2::DSPARK_SPECIAL_TAIL_START) continue;
+            const float oov = is_draft_vocab_oov(tok) ? 1.0f : 0.0f;
+            if (!st.escalated) {
+                st.oov_ewma = 0.80f * st.oov_ewma + 0.20f * oov;
+                if (st.oov_ewma > 0.38f) {
+                    st.escalated = true;
+                    st.oov_ewma  = std::max(st.oov_ewma, 0.45f);
+                    ++draft_vocab_escalations;
+                }
+            } else {
+                st.oov_ewma = 0.975f * st.oov_ewma + 0.025f * oov;
+                if (!st.prompt_latched && st.oov_ewma < 0.03f) {
+                    st.escalated = false;
+                }
+            }
+        }
+    }
+
+    bool sync_dspark_vocab_limit(uint32_t B, const uint32_t* slot_ids) {
+        if (!dspark) return true;
+        uint32_t wave_limit = draft_vocab_gating_on ? draft_vocab_base_limit : INK2_VOCAB_UNPADDED;
+        if (draft_vocab_gating_on) {
+            for (uint32_t b = 0u; b < B; ++b) {
+                const uint32_t s = slot_ids ? slot_ids[b] : 0u;
+                if (s < slot_draft_vocab.size() && slot_draft_vocab[s].escalated) {
+                    wave_limit = INK2_VOCAB_UNPADDED;
+                    break;
+                }
+            }
+        }
+        if (wave_limit != last_dspark_v_limit) {
+            if (!inkling2::dspark_set_vocab_limit(dspark, wave_limit, stream)) {
+                return false;
+            }
+            last_dspark_v_limit = wave_limit;
+        }
+        return true;
+    }
+
+    /* Native SM121 Inkling-2-Mini Vision Encoder (opt-in BF16 / FP8) */
+    Inkling2VisionEncoder* vision = nullptr;
 
     /* Multi-Slot Batched DSpark Block-8 RNN speculative drafter & transactional rollback buffers */
     inkling2::DSparkState* dspark = nullptr;
@@ -986,10 +1085,35 @@ struct Inkling2Engine {
         return true;
     }
 
+    bool unembed_argmax_tok(const __nv_bfloat16* x, int32_t* tok_out, uint32_t M) {
+        static_assert(INK2_UNEMBED_ARGMAX_PARTS <= 64u, "d_argmax_v/i must hold >= 48 parts per row");
+        if (M == 0u || M > max_logits_M) return false;
+        if (unembed_is_int8) {
+            launch_int8_unembed_argmax(x, d_unembed_int8.data, d_unembed_int8.scale,
+                                       d_argmax_v, d_argmax_i, tok_out,
+                                       M, INK2_VOCAB_UNPADDED, INK2_H, stream);
+            return true;
+        }
+        if (unembed_is_fp8) {
+            launch_fp8_unembed_argmax(x, d_unembed_fp8.data, d_unembed_fp8.scale,
+                                      d_argmax_v, d_argmax_i, tok_out,
+                                      M, INK2_VOCAB_UNPADDED, INK2_H, stream);
+            return true;
+        }
+        launch_bf16_unembed_argmax(x, d_unembed,
+                                   d_argmax_v, d_argmax_i, tok_out,
+                                   M, INK2_VOCAB_UNPADDED, INK2_H, stream);
+        return true;
+    }
+
     bool run_message_gate(const CtrlWeights& c, const float* h, const float* m_vec,
                           float* out, uint32_t M) {
-        launch_message_gate_prep(h, m_vec, d_cat_normed, M, stream);
-        if (!gemm_bf16_f32(d_cat_normed, c.down, d_gate_z, M, INK2_GATE_RANK, 2u * INK2_H)) return false;
+        if (M <= 16u) {
+            launch_message_gate_fused(h, m_vec, c.down, d_gate_z, M, stream);
+        } else {
+            launch_message_gate_prep(h, m_vec, d_cat_normed, M, stream);
+            if (!gemm_bf16_f32(d_cat_normed, c.down, d_gate_z, M, INK2_GATE_RANK, 2u * INK2_H)) return false;
+        }
         launch_message_gate_apply(h, m_vec, d_gate_z, c.forget, c.gain, out, M, stream);
         return true;
     }
@@ -1617,12 +1741,50 @@ struct Inkling2Engine {
                        uint32_t ragged_max_seg_len = 0u,
                        uint32_t verify_slot0_k = 0u,
                        uint32_t verify_K = 0u,
-                       bool steered_active = false) {
+                       bool steered_active = false,
+                       const sparkles::ImageSpanPayload* vis_images = nullptr,
+                       uint32_t vis_num_images = 0u,
+                       uint32_t vis_sub_begin = 0u) {
         const size_t n_h = (size_t)M * INK2_H;
         const size_t h_bytes = n_h * sizeof(__nv_bfloat16);
         const bool use_k16_taps = (verify_slot0_k > 0u);
 
         launch_embed_norm(d_tok_in, d_embed, d_embed_norm, d_h_cur, M, stream);
+        /* CRITICAL MATH INVARIANT: Inject encoded [N_vis, 2304] BF16 vision embeddings into d_h_cur
+         * IMMEDIATELY AFTER launch_embed_norm() and BEFORE logical layer 0 (never re-normalize vision rows!). */
+        if (vis_images && vis_num_images > 0u) {
+            if (!vision) {
+                std::fprintf(stderr, "Inkling2: multimodal prefill requested but vision encoder is not loaded\n");
+                return false;
+            }
+            const uint32_t sub_end = vis_sub_begin + M;
+            for (uint32_t ji = 0u; ji < vis_num_images; ++ji) {
+                const sparkles::ImageSpanPayload& img = vis_images[ji];
+                const uint32_t span_begin = img.meta.tok_offset;
+                const uint32_t span_end   = span_begin + img.meta.tok_len;
+                const uint32_t ov_begin   = std::max(vis_sub_begin, span_begin);
+                const uint32_t ov_end     = std::min(sub_end, span_end);
+                if (ov_begin >= ov_end) continue;
+                const auto* prep = static_cast<const Inkling2PreparedImage*>(img.backend_data.get());
+                if (!prep || prep->num_tokens != img.meta.tok_len) {
+                    std::fprintf(stderr, "Inkling2: invalid Inkling2PreparedImage payload in multimodal prefill\n");
+                    return false;
+                }
+                const __nv_bfloat16* d_vis = inkling2_vision_encode_cached(vision, *prep, stream);
+                if (!d_vis) {
+                    std::fprintf(stderr, "Inkling2: inkling2_vision_encode_cached failed\n");
+                    return false;
+                }
+                const uint32_t ov_len  = ov_end - ov_begin;
+                const uint32_t src_row = ov_begin - span_begin;
+                const uint32_t dst_row = ov_begin - vis_sub_begin;
+                CUDA_CHECK(cudaMemcpyAsync(
+                    d_h_cur + (size_t)dst_row * INK2_H,
+                    d_vis   + (size_t)src_row * INK2_H,
+                    (size_t)ov_len * INK2_H * sizeof(__nv_bfloat16),
+                    cudaMemcpyDeviceToDevice, stream));
+            }
+        }
         if (dump_debug) debug_print_hidden(0, "embed", d_h_cur, M);
 
         const __nv_bfloat16* block_ptrs[4] = {nullptr, nullptr, nullptr, nullptr};
@@ -1749,13 +1911,12 @@ struct Inkling2Engine {
             return false;
         }
         bool ok = forward_trunk(B, /*is_prefill=*/false, 0u, 0u, d_slot_in, d_pos_in,
-                                false, 0u, false, false, 0u, 0u, 0u, 0u, steered_active) &&
-                  gemm_unembed_f32(d_h_next, d_logits, B);
-        if (ok && all_greedy) {
-            /* Softcap 30*tanh(x/30) is strictly monotonic, so greedy argmax skips it;
-             * non-greedy / penalized paths fuse softcap on-the-fly inside launch_sample_logits_gpu! */
-            launch_argmax_f32(d_logits, d_argmax_v, d_argmax_i,
-                              d_tok_out, B, INK2_VOCAB_UNPADDED, stream);
+                                false, 0u, false, false, 0u, 0u, 0u, 0u, steered_active);
+        if (ok) {
+            /* Pure-greedy path uses zero-DRAM tiled online-argmax lm_head (softcap is monotonic);
+             * non-greedy / penalized paths materialize FP32 d_logits for launch_sample_logits_gpu! */
+            ok = all_greedy ? unembed_argmax_tok(d_h_next, d_tok_out, B)
+                            : gemm_unembed_f32(d_h_next, d_logits, B);
         }
         cudaError_t ce = cudaStreamEndCapture(stream, &g);
         if (!ok || ce != cudaSuccess || !g) {
@@ -1788,12 +1949,10 @@ struct Inkling2Engine {
         }
         if (!forward_trunk(B, /*is_prefill=*/false, 0u, 0u, d_slot_in, d_pos_in,
                            false, 0u, false, false, 0u, 0u, 0u, 0u, steered_active)) return false;
-        if (!gemm_unembed_f32(d_h_next, d_logits, B)) return false;
         if (all_greedy) {
-            launch_argmax_f32(d_logits, d_argmax_v, d_argmax_i,
-                              d_tok_out, B, INK2_VOCAB_UNPADDED, stream);
+            return unembed_argmax_tok(d_h_next, d_tok_out, B);
         }
-        return true;
+        return gemm_unembed_f32(d_h_next, d_logits, B);
     }
 
     bool ensure_decode_taps_graph(uint32_t B, bool all_greedy, bool steered_active = false) {
@@ -1816,11 +1975,10 @@ struct Inkling2Engine {
         bool ok = forward_trunk(B, /*is_prefill=*/false, 0u, 0u, d_slot_in, d_pos_in,
                                 /*dump_debug=*/false, /*verify_B=*/0u,
                                 /*record_taps=*/true, /*pack_taps=*/true,
-                                0u, 0u, 0u, 0u, steered_active) &&
-                  gemm_unembed_f32(d_h_next, d_logits, B);
-        if (ok && all_greedy) {
-            launch_argmax_f32(d_logits, d_argmax_v, d_argmax_i,
-                              d_tok_out, B, INK2_VOCAB_UNPADDED, stream);
+                                0u, 0u, 0u, 0u, steered_active);
+        if (ok) {
+            ok = all_greedy ? unembed_argmax_tok(d_h_next, d_tok_out, B)
+                            : gemm_unembed_f32(d_h_next, d_logits, B);
         }
         cudaError_t ce = cudaStreamEndCapture(stream, &g);
         if (!ok || ce != cudaSuccess || !g) {
@@ -1857,12 +2015,10 @@ struct Inkling2Engine {
                            0u, 0u, 0u, 0u, steered_active)) {
             return false;
         }
-        if (!gemm_unembed_f32(d_h_next, d_logits, B)) return false;
         if (all_greedy) {
-            launch_argmax_f32(d_logits, d_argmax_v, d_argmax_i,
-                              d_tok_out, B, INK2_VOCAB_UNPADDED, stream);
+            return unembed_argmax_tok(d_h_next, d_tok_out, B);
         }
-        return true;
+        return gemm_unembed_f32(d_h_next, d_logits, B);
     }
 
     bool ensure_verify_graph(uint32_t wB, uint32_t K_ver, bool all_greedy) {
@@ -1886,12 +2042,12 @@ struct Inkling2Engine {
         bool ok = forward_trunk(M, /*is_prefill=*/false, 0u, 0u, d_slot_in, d_pos_in,
                                 /*dump_debug=*/false, /*verify_B=*/wB, /*record_taps=*/rec_taps, /*pack_taps=*/true,
                                 /*ragged_n_seg=*/0u, /*ragged_max_seg_len=*/0u,
-                                /*verify_slot0_k=*/0u, /*verify_K=*/K_ver) &&
-                  gemm_unembed_f32(d_h_next, d_logits, M);
-        if (ok && all_greedy) {
-            /* Non-greedy / penalized verify fuses softcap inside launch_spec_accept_mixed_gpu! */
-            launch_argmax_f32(d_logits, d_argmax_v, d_argmax_i,
-                              d_tok_out, M, INK2_VOCAB_UNPADDED, stream);
+                                /*verify_slot0_k=*/0u, /*verify_K=*/K_ver);
+        if (ok) {
+            /* Greedy verify uses zero-DRAM tiled online-argmax lm_head;
+             * non-greedy / penalized verify keeps FP32 d_logits for launch_spec_accept_mixed_gpu! */
+            ok = all_greedy ? unembed_argmax_tok(d_h_next, d_tok_out, M)
+                            : gemm_unembed_f32(d_h_next, d_logits, M);
         }
         cudaError_t ce = cudaStreamEndCapture(stream, &g);
         if (!ok || ce != cudaSuccess || !g) {
@@ -1929,12 +2085,10 @@ struct Inkling2Engine {
                            /*verify_slot0_k=*/0u, /*verify_K=*/K_ver)) {
             return false;
         }
-        if (!gemm_unembed_f32(d_h_next, d_logits, M)) return false;
         if (all_greedy) {
-            launch_argmax_f32(d_logits, d_argmax_v, d_argmax_i,
-                              d_tok_out, M, INK2_VOCAB_UNPADDED, stream);
+            return unembed_argmax_tok(d_h_next, d_tok_out, M);
         }
-        return true;
+        return gemm_unembed_f32(d_h_next, d_logits, M);
     }
 
     bool ensure_verify_slot0_k16_graph() {
@@ -1954,11 +2108,7 @@ struct Inkling2Engine {
                                 /*record_taps=*/rec_taps, /*pack_taps=*/true,
                                 /*ragged_n_seg=*/0u, /*ragged_max_seg_len=*/0u,
                                 /*verify_slot0_k=*/K) &&
-                  gemm_unembed_f32(d_h_next, d_logits, K);
-        if (ok) {
-            launch_argmax_f32(d_logits, d_argmax_v, d_argmax_i,
-                              d_tok_out, K, INK2_VOCAB_UNPADDED, stream);
-        }
+                  unembed_argmax_tok(d_h_next, d_tok_out, K);
         cudaError_t ce = cudaStreamEndCapture(stream, &verify_slot0_k16_graph);
         if (!ok || ce != cudaSuccess || !verify_slot0_k16_graph) {
             if (verify_slot0_k16_graph) { cudaGraphDestroy(verify_slot0_k16_graph); verify_slot0_k16_graph = nullptr; }
@@ -1993,10 +2143,7 @@ struct Inkling2Engine {
                            /*verify_slot0_k=*/K)) {
             return false;
         }
-        if (!gemm_unembed_f32(d_h_next, d_logits, K)) return false;
-        launch_argmax_f32(d_logits, d_argmax_v, d_argmax_i,
-                          d_tok_out, K, INK2_VOCAB_UNPADDED, stream);
-        return true;
+        return unembed_argmax_tok(d_h_next, d_tok_out, K);
     }
 };
 
@@ -2142,12 +2289,12 @@ Inkling2Engine* inkling2_engine_create(const char* model_dir,
             (eng->opts.dspark_quant == INK2_DSPARK_NVFP4) ? inkling2::DSPARK_QUANT_NVFP4 :
                                                             inkling2::DSPARK_QUANT_FP8;
         uint64_t dspark_bytes = 0ull;
-        eng->dspark = inkling2::dspark_load_batched(
+        eng->dspark = inkling2::dspark_load_batched_ex(
             model_dir, dq, eng->opts.use_cuda_graph, eng->opts.max_ctx, eng->opts.max_batch,
             eng->d_embed, eng->d_embed_norm, d_unembed_bf16_for_dspark,
-            eng->cublas, eng->stream, &dspark_bytes);
+            eng->cublas, eng->stream, &dspark_bytes, eng->opts.kv_fp8);
         if (!eng->dspark) {
-            std::fprintf(stderr, "Inkling2: dspark_load_batched failed for %s\n", model_dir);
+            std::fprintf(stderr, "Inkling2: dspark_load_batched_ex failed for %s\n", model_dir);
             if (d_unembed_bf16_is_tmp && d_unembed_bf16_for_dspark) cudaFree(d_unembed_bf16_for_dspark);
             free_quant_stage();
             inkling2_engine_free(eng.release());
@@ -2513,6 +2660,33 @@ Inkling2Engine* inkling2_engine_create(const char* model_dir,
 
     eng->dspark_slot_valid.assign(eng->opts.max_batch, false);
     eng->dspark_slot_pos.assign(eng->opts.max_batch, 0u);
+    eng->slot_draft_vocab.assign(eng->opts.max_batch, Inkling2Engine::SlotDraftVocabState{});
+    {
+        eng->dspark_has_perm        = eng->dspark ? inkling2::dspark_has_vocab_perm(eng->dspark) : false;
+        eng->dspark_tok_to_rank_tbl = eng->dspark ? inkling2::dspark_tok_to_rank_table(eng->dspark) : nullptr;
+        const uint32_t ascii_lim    = (eng->dspark && eng->dspark_has_perm && inkling2::dspark_ascii_vocab_limit(eng->dspark) > 0u)
+                                      ? inkling2::dspark_ascii_vocab_limit(eng->dspark)
+                                      : 65536u;
+        uint32_t base_lim = INK2_VOCAB_UNPADDED;
+        bool gating_on = false;
+        if (eng->opts.draft_vocab_mode == INK2_DRAFT_VOCAB_FULL || !eng->opts.draft_vocab_auto) {
+            base_lim  = INK2_VOCAB_UNPADDED;
+            gating_on = false;
+        } else if (eng->opts.draft_vocab_mode == INK2_DRAFT_VOCAB_32768) {
+            base_lim  = 32768u;
+            gating_on = true;
+        } else if (eng->opts.draft_vocab_mode == INK2_DRAFT_VOCAB_65536) {
+            base_lim  = 65536u;
+            gating_on = true;
+        } else { /* INK2_DRAFT_VOCAB_AUTO or INK2_DRAFT_VOCAB_ASCII */
+            base_lim  = (eng->opts.draft_vocab_limit > 0u && eng->opts.draft_vocab_limit < INK2_VOCAB_UNPADDED)
+                        ? eng->opts.draft_vocab_limit : ascii_lim;
+            gating_on = (base_lim < INK2_VOCAB_UNPADDED);
+        }
+        eng->draft_vocab_base_limit = base_lim;
+        eng->draft_vocab_gating_on  = gating_on;
+        eng->last_dspark_v_limit    = INK2_VOCAB_UNPADDED;
+    }
     if (need_batch_verify) {
         const size_t vslots = (size_t)eng->max_verify_slots;
         const size_t vrows  = (size_t)eng->max_verify_rows;
@@ -2559,6 +2733,12 @@ Inkling2Engine* inkling2_engine_create(const char* model_dir,
             eng->dspark_slot_valid[s] = true;
             eng->dspark_slot_pos[s]   = 0u;
         }
+        const uint32_t init_vlim = eng->draft_vocab_gating_on ? eng->draft_vocab_base_limit : INK2_VOCAB_UNPADDED;
+        if (!inkling2::dspark_set_vocab_limit(eng->dspark, init_vlim, eng->stream)) {
+            inkling2_engine_free(eng.release());
+            return nullptr;
+        }
+        eng->last_dspark_v_limit = init_vlim;
     }
 
     if (!eng->d_logits || !eng->d_rel_logits || !eng->d_moe_act ||
@@ -2581,15 +2761,30 @@ Inkling2Engine* inkling2_engine_create(const char* model_dir,
         }
     }
 
+    if (eng->opts.enable_vision) {
+        eng->vision = inkling2_vision_load(model_dir, eng->opts.vision_fp8, eng->stream);
+        if (!eng->vision) {
+            std::fprintf(stderr, "Inkling2: inkling2_vision_load failed for %s\n", model_dir);
+            inkling2_engine_free(eng.release());
+            return nullptr;
+        }
+        eng->gpu_alloc_bytes += inkling2_vision_vram_bytes(eng->vision);
+    }
+
     eng->warm_lazy_kernels_for_capture();
     cudaStreamSynchronize(eng->stream);
     double load_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     if (out_load_s) *out_load_s = load_s;
-    std::fprintf(stderr, "[Inkling2Engine] Loaded %s weights (%s KV)%s%s in %.2fs (GPU=%.2f GB, max_batch=%u, max_ctx=%u, pages=%u)\n",
+    std::fprintf(stderr, "[Inkling2Engine] Loaded %s weights (%s KV)%s%s%s%s%s%s vision=%s in %.2fs (GPU=%.2f GB, max_batch=%u, max_ctx=%u, pages=%u)\n",
                  inkling2_dense_mode_name(eng->opts.dense_mode),
                  eng->opts.kv_fp8 ? "FP8-g32" : "BF16",
                  eng->dspark ? " + DSpark-" : "",
                  eng->dspark ? inkling2_dspark_quant_name(eng->opts.dspark_quant) : "",
+                 eng->dspark ? " dspark_kv=" : "",
+                 eng->dspark ? (inkling2::dspark_is_kv_fp8(eng->dspark) ? "fp8_g32" : "bf16") : "",
+                 eng->dspark ? " draft_vocab=" : "",
+                 eng->dspark ? inkling2_draft_vocab_mode_name(eng->opts.draft_vocab_mode) : "",
+                 !eng->vision ? "off" : (inkling2_vision_is_fp8(eng->vision) ? "fp8" : "bf16"),
                  load_s, (double)eng->gpu_alloc_bytes / 1e9,
                  eng->opts.max_batch, eng->opts.max_ctx, eng->kv_pool_pages);
     return eng.release();
@@ -2601,6 +2796,10 @@ void inkling2_engine_free(Inkling2Engine* eng) {
     if (eng->ev_spec_t0) cudaEventDestroy(eng->ev_spec_t0);
     if (eng->ev_spec_t1) cudaEventDestroy(eng->ev_spec_t1);
     if (eng->ev_spec_t2) cudaEventDestroy(eng->ev_spec_t2);
+    if (eng->vision) {
+        inkling2_vision_free(eng->vision);
+        eng->vision = nullptr;
+    }
     if (eng->dspark) {
         inkling2::dspark_free(eng->dspark);
         eng->dspark = nullptr;
@@ -2677,6 +2876,9 @@ bool inkling2_engine_use_suffix(const Inkling2Engine* eng) {
 Inkling2DSparkQuant inkling2_engine_dspark_quant(const Inkling2Engine* eng) {
     return eng ? eng->opts.dspark_quant : INK2_DSPARK_FP8;
 }
+bool inkling2_engine_dspark_kv_fp8(const Inkling2Engine* eng) {
+    return eng && eng->dspark && inkling2::dspark_is_kv_fp8(eng->dspark);
+}
 const char* inkling2_dspark_quant_name(Inkling2DSparkQuant q) {
     switch (q) {
         case INK2_DSPARK_BF16:  return "bf16";
@@ -2684,6 +2886,39 @@ const char* inkling2_dspark_quant_name(Inkling2DSparkQuant q) {
         case INK2_DSPARK_FP8:
         default:                return "fp8";
     }
+}
+Inkling2DraftVocabMode inkling2_engine_draft_vocab_mode(const Inkling2Engine* eng) {
+    return eng ? eng->opts.draft_vocab_mode : INK2_DRAFT_VOCAB_AUTO;
+}
+const char* inkling2_draft_vocab_mode_name(Inkling2DraftVocabMode mode) {
+    switch (mode) {
+        case INK2_DRAFT_VOCAB_ASCII: return "ascii";
+        case INK2_DRAFT_VOCAB_65536: return "65536";
+        case INK2_DRAFT_VOCAB_32768: return "32768";
+        case INK2_DRAFT_VOCAB_FULL:  return "full";
+        case INK2_DRAFT_VOCAB_AUTO:
+        default:                     return "auto";
+    }
+}
+uint32_t inkling2_engine_draft_vocab_base_limit(const Inkling2Engine* eng) {
+    if (!eng) return INK2_VOCAB_UNPADDED;
+    return eng->dspark ? eng->draft_vocab_base_limit : INK2_VOCAB_UNPADDED;
+}
+uint32_t inkling2_engine_draft_vocab_active_limit(const Inkling2Engine* eng) {
+    if (!eng) return INK2_VOCAB_UNPADDED;
+    return eng->dspark ? eng->last_dspark_v_limit : INK2_VOCAB_UNPADDED;
+}
+uint64_t inkling2_engine_draft_vocab_escalations(const Inkling2Engine* eng) {
+    return eng ? eng->draft_vocab_escalations : 0ull;
+}
+bool inkling2_engine_has_vision(const Inkling2Engine* eng) {
+    return eng && eng->vision != nullptr;
+}
+bool inkling2_engine_vision_is_fp8(const Inkling2Engine* eng) {
+    return eng && eng->vision != nullptr && inkling2_vision_is_fp8(eng->vision);
+}
+size_t inkling2_engine_vision_vram_bytes(const Inkling2Engine* eng) {
+    return (eng && eng->vision != nullptr) ? inkling2_vision_vram_bytes(eng->vision) : 0u;
 }
 bool inkling2_engine_dspark_slot_valid(const Inkling2Engine* eng, uint32_t sess) {
     return eng && eng->dspark != nullptr && sess < eng->opts.max_batch &&
@@ -2803,8 +3038,14 @@ bool inkling2_engine_warmup_serving_graphs(Inkling2Engine* eng, double* out_warm
     }
 
     eng->lazy_graph_captures.store(0ull, std::memory_order_relaxed);
-    eng->batch_spec_ema_emit  = 3.5f;
-    eng->batch_spec_probe_ctr = 0u;
+    eng->batch_spec_ema_emit     = 3.5f;
+    eng->batch_spec_probe_ctr    = 0u;
+    eng->draft_vocab_escalations = 0ull;
+    if (eng->dspark) {
+        const uint32_t init_vlim = eng->draft_vocab_gating_on ? eng->draft_vocab_base_limit : INK2_VOCAB_UNPADDED;
+        (void)inkling2::dspark_set_vocab_limit(eng->dspark, init_vlim, eng->stream);
+        eng->last_dspark_v_limit = init_vlim;
+    }
     for (uint32_t s = 0u; s < eng->opts.max_batch; ++s) {
         inkling2_engine_reset_session(eng, s);
     }
@@ -2822,6 +3063,7 @@ void inkling2_engine_reset_session(Inkling2Engine* eng, uint32_t sess) {
     if (!eng || sess >= eng->opts.max_batch) return;
     eng->h_session_pos[sess] = 0u;
     eng->reset_slot_suffix_state(sess);
+    eng->reset_slot_draft_vocab(sess);
     eng->clear_presence_slot_gpu(sess);
     cudaMemsetAsync(eng->d_sconv + (size_t)sess * SCONV_SLOT_FLOATS, 0,
                     SCONV_SLOT_FLOATS * sizeof(float), eng->stream);
@@ -2940,7 +3182,10 @@ bool inkling2_engine_save_snapshot(Inkling2Engine* eng, uint32_t sess, Inkling2S
     const size_t swa_heads    = (size_t)INK2_N_SWA_LOGICAL * INK2_SWA_WINDOW * INK2_HKV;
     const size_t swa_scales   = swa_heads * 4u;
     const size_t swa_elems    = swa_heads * INK2_D;
-    snap->saved_pos = pos;
+    snap->saved_pos             = pos;
+    snap->has_draft_vocab_state = true;
+    snap->draft_vocab_latched   = (sess < eng->slot_draft_vocab.size())
+                                  ? eng->slot_draft_vocab[sess].prompt_latched : true;
 
     CUDA_CHECK(cudaMemcpyAsync(snap->d_sconv_state, eng->d_sconv + (size_t)sess * SCONV_SLOT_FLOATS,
                                SCONV_SLOT_FLOATS * sizeof(float), cudaMemcpyDeviceToDevice, eng->stream));
@@ -3010,6 +3255,14 @@ bool inkling2_engine_restore_snapshot(Inkling2Engine* eng, uint32_t sess,
     if (!eng || sess >= eng->opts.max_batch) return false;
     eng->h_session_pos[sess] = restored_pos;
     eng->reset_slot_suffix_state(sess);
+    eng->reset_slot_draft_vocab(sess);
+    if (restored_pos > 0u) {
+        /* Preserve exact prompt-latch state from in-RAM snapshots; conservatively latch
+         * when restoring from disk checkpoints or unknown snapshots whose prefix wasn't observed. */
+        if (!snap || !snap->has_draft_vocab_state || snap->draft_vocab_latched) {
+            eng->latch_slot_draft_vocab_prompt(sess);
+        }
+    }
     eng->clear_presence_slot_gpu(sess);
     if (!snap) {
         if (eng->dspark) {
@@ -3108,6 +3361,7 @@ uint64_t inkling2_engine_snapshot_fingerprint(const Inkling2Engine* eng) {
     const bool has_ds = (eng->dspark != nullptr);
     h = fnv1a_mix_u64(h, has_ds ? 1ull : 0ull);
     h = fnv1a_mix_u64(h, has_ds ? (uint64_t)eng->opts.dspark_quant : 0ull);
+    h = fnv1a_mix_u64(h, (has_ds && inkling2::dspark_is_kv_fp8(eng->dspark)) ? 32ull : 0ull);
     h = fnv1a_mix_u64(h, (uint64_t)INK2_SWA_WINDOW);
     h = fnv1a_mix_u64(h, (uint64_t)INK2_KV_PAGE_TOKENS);
     h = fnv1a_mix_u64(h, (uint64_t)INK2_N_FULL_LOGICAL);
@@ -3355,7 +3609,9 @@ bool inkling2_engine_deserialize_checkpoint(Inkling2Engine* eng,
         }
     }
 
-    dst_snap->saved_pos = expected_token_len;
+    dst_snap->saved_pos             = expected_token_len;
+    dst_snap->has_draft_vocab_state = false;
+    dst_snap->draft_vocab_latched   = true;
     CUDA_CHECK(cudaStreamSynchronize(eng->stream));
     return true;
 }
@@ -3379,7 +3635,23 @@ bool inkling2_engine_prefill_chunk_ex(Inkling2Engine* eng,
                                       const Inkling2SamplingParams* sampling,
                                       int32_t* next_token_out,
                                       bool init_spec) {
+    return inkling2_engine_prefill_chunk_multimodal(
+        eng, sess, tokens, T, nullptr, 0u, 0u, compute_next_token, sampling, next_token_out, init_spec);
+}
+
+bool inkling2_engine_prefill_chunk_multimodal(Inkling2Engine* eng,
+                                              uint32_t sess,
+                                              const int32_t* tokens,
+                                              uint32_t T,
+                                              const sparkles::ImageSpanPayload* images,
+                                              uint32_t num_images,
+                                              uint32_t prompt_tok_offset,
+                                              bool compute_next_token,
+                                              const Inkling2SamplingParams* sampling,
+                                              int32_t* next_token_out,
+                                              bool init_spec) {
     if (!eng || sess >= eng->opts.max_batch || T == 0u || !tokens) return false;
+    eng->observe_slot_draft_vocab_prompt(sess, tokens, T);
     uint32_t offset = 0u;
     const uint32_t chunk_cap = std::min(eng->opts.prefill_chunk, eng->max_M);
     while (offset < T) {
@@ -3400,7 +3672,8 @@ bool inkling2_engine_prefill_chunk_ex(Inkling2Engine* eng,
         const bool steer_prefill = eng->sync_slot_steering_async(1u, &sess, /*for_prefill=*/true);
         if (!eng->forward_trunk(chunk, /*is_prefill=*/true, sess, start_pos, eng->d_slot_in, eng->d_pos_in,
                                 false, /*verify_B=*/0u, /*record_taps=*/do_taps, /*pack_taps=*/false,
-                                0u, 0u, 0u, 0u, steer_prefill)) {
+                                0u, 0u, 0u, 0u, steer_prefill,
+                                images, num_images, prompt_tok_offset + offset)) {
             return false;
         }
         eng->h_session_pos[sess] = start_pos + chunk;
@@ -3423,17 +3696,16 @@ bool inkling2_engine_prefill_chunk_ex(Inkling2Engine* eng,
             const bool use_pen   = Inkling2Engine::has_presence_penalty(sampling);
             const bool is_greedy = (!sampling || sampling->temperature <= 0.0f || sampling->top_k == 1u);
             const __nv_bfloat16* last_h = eng->d_h_next + (size_t)(chunk - 1u) * INK2_H;
-            if (!eng->gemm_unembed_f32(last_h, eng->d_logits, 1u)) return false;
             if (is_greedy && !use_pen) {
                 if (sampling && sampling->presence_reset) {
                     eng->clear_presence_slot_gpu(sess);
                 }
-                launch_argmax_f32(eng->d_logits, eng->d_argmax_v, eng->d_argmax_i,
-                                  eng->d_tok_out, 1u, INK2_VOCAB_UNPADDED, eng->stream);
+                if (!eng->unembed_argmax_tok(last_h, eng->d_tok_out, 1u)) return false;
                 launch_presence_mark_tokens(eng->d_presence_bits, INK2_PRESENCE_WORDS,
                                             eng->d_all_slot_ids + sess, eng->d_tok_out, nullptr,
                                             1u, 1u, INK2_VOCAB_UNPADDED, eng->stream);
             } else {
+                if (!eng->gemm_unembed_f32(last_h, eng->d_logits, 1u)) return false;
                 eng->h_sample_params_pin[0] = eng->make_gpu_sampling_param(sess, sampling, 1ull);
                 CUDA_CHECK(cudaMemcpyAsync(eng->d_sample_params, eng->h_sample_params_pin,
                                            sizeof(Ink2GpuSamplingParam), cudaMemcpyHostToDevice, eng->stream));
@@ -3444,6 +3716,7 @@ bool inkling2_engine_prefill_chunk_ex(Inkling2Engine* eng,
             }
             CUDA_CHECK(cudaMemcpyAsync(next_token_out, eng->d_tok_out, sizeof(int32_t), cudaMemcpyDeviceToHost, eng->stream));
             CUDA_CHECK(cudaStreamSynchronize(eng->stream));
+            eng->observe_slot_draft_vocab_output(sess, next_token_out, 1u);
         }
     }
     return true;
@@ -3526,6 +3799,7 @@ bool inkling2_engine_prefill_ragged(Inkling2Engine* eng,
         const uint32_t s   = items[i].sess;
         const uint32_t len = items[i].tok_len;
         const uint32_t sp0 = eng->h_session_pos[s];
+        eng->observe_slot_draft_vocab_prompt(s, items[i].tokens, len);
         h_seg_slot[i]      = s;
         h_seg_start_m[i]   = cur_m;
         h_seg_len[i]       = len;
@@ -3613,7 +3887,6 @@ bool inkling2_engine_prefill_ragged(Inkling2Engine* eng,
                 INK2_H * sizeof(__nv_bfloat16),
                 cudaMemcpyDeviceToDevice, eng->stream));
         }
-        if (!eng->gemm_unembed_f32(eng->d_ragged_out_h, eng->d_logits, n_out)) return false;
         if (all_fast_greedy) {
             bool any_reset = false;
             for (uint32_t k = 0u; k < n_out; ++k) {
@@ -3631,12 +3904,12 @@ bool inkling2_engine_prefill_ragged(Inkling2Engine* eng,
                                             eng->d_presence_slot_ids, eng->d_presence_reset_flags,
                                             n_out, eng->stream);
             }
-            launch_argmax_f32(eng->d_logits, eng->d_argmax_v, eng->d_argmax_i,
-                              eng->d_tok_out, n_out, INK2_VOCAB_UNPADDED, eng->stream);
+            if (!eng->unembed_argmax_tok(eng->d_ragged_out_h, eng->d_tok_out, n_out)) return false;
             launch_presence_mark_tokens(eng->d_presence_bits, INK2_PRESENCE_WORDS,
                                         eng->d_presence_slot_ids, eng->d_tok_out, nullptr,
                                         1u, n_out, INK2_VOCAB_UNPADDED, eng->stream);
         } else {
+            if (!eng->gemm_unembed_f32(eng->d_ragged_out_h, eng->d_logits, n_out)) return false;
             for (uint32_t k = 0u; k < n_out; ++k) {
                 const uint32_t idx = out_indices[k];
                 eng->h_sample_params_pin[k] = eng->make_gpu_sampling_param(items[idx].sess, &items[idx].sampling, 1ull);
@@ -3653,7 +3926,9 @@ bool inkling2_engine_prefill_ragged(Inkling2Engine* eng,
                                    n_out * sizeof(int32_t), cudaMemcpyDeviceToHost, eng->stream));
         CUDA_CHECK(cudaStreamSynchronize(eng->stream));
         for (uint32_t k = 0u; k < n_out; ++k) {
-            next_tokens_out[out_indices[k]] = h_out_toks[k];
+            const uint32_t idx = out_indices[k];
+            next_tokens_out[idx] = h_out_toks[k];
+            eng->observe_slot_draft_vocab_output(items[idx].sess, &h_out_toks[k], 1u);
         }
     }
 
@@ -3722,6 +3997,7 @@ bool inkling2_engine_decode_slots(Inkling2Engine* eng,
         if (eng->dspark) eng->dspark_slot_valid[s] = false;
         eng->observe_slot_suffix_cur(s, h_pos[b], input_tokens[b]);
         eng->observe_slot_suffix_emitted(s, h_pos[b], &next_tokens_out[b], 1u);
+        eng->observe_slot_draft_vocab_output(s, &next_tokens_out[b], 1u);
         if (s == 0u) eng->slot0_consec_full7 = 0u;
     }
     return true;
@@ -3912,6 +4188,7 @@ bool inkling2_engine_spec_step_slot0(Inkling2Engine* eng,
                     eng->h_session_pos[0] = pos0 + acc;
                     eng->slot0_consec_full7 = (n_accepted_drafts >= 7ull) ? (eng->slot0_consec_full7 + 1u) : 0u;
                     eng->observe_slot_suffix_emitted(0u, pos0, out_tokens_16, acc);
+                    eng->observe_slot_draft_vocab_output(0u, out_tokens_16, acc);
                     eng->slot0_suffix_cycles += 1ull;
                     *out_count = acc;
                     if (out_drafted)  *out_drafted  = n_checked_drafts;
@@ -3981,6 +4258,7 @@ bool inkling2_engine_spec_step_slot0(Inkling2Engine* eng,
                     eng->h_session_pos[0] = pos0 + acc;
                     eng->slot0_consec_full7 = (n_accepted_drafts >= 7ull) ? (eng->slot0_consec_full7 + 1u) : 0u;
                     eng->observe_slot_suffix_emitted(0u, pos0, out_tokens_16, acc);
+                    eng->observe_slot_draft_vocab_output(0u, out_tokens_16, acc);
                     eng->slot0_suffix_cycles += 1ull;
                     *out_count = acc;
                     if (out_drafted)  *out_drafted  = n_checked_drafts;
@@ -4002,6 +4280,7 @@ bool inkling2_engine_spec_step_slot0(Inkling2Engine* eng,
         CUDA_CHECK(cudaMemcpyAsync(eng->d_k16_max_emit, &limit, sizeof(uint32_t), cudaMemcpyHostToDevice, eng->stream));
         CUDA_CHECK(cudaMemcpyAsync(eng->d_verify_slots, &slot0, sizeof(uint32_t), cudaMemcpyHostToDevice, eng->stream));
 
+        if (!eng->sync_dspark_vocab_limit(1u, &slot0)) return false;
         if (want_timing) CUDA_CHECK(cudaEventRecord(eng->ev_spec_t0, eng->stream));
         if (!inkling2::dspark_draft_block_chained16(eng->dspark, cur_tok, pos0_i32, eng->stream)) {
             return false;
@@ -4059,6 +4338,7 @@ bool inkling2_engine_spec_step_slot0(Inkling2Engine* eng,
         eng->dspark_slot_pos[0] = pos0 + acc;
         eng->slot0_consec_full7 = (n_accepted_drafts >= 7ull) ? (eng->slot0_consec_full7 + 1u) : 0u;
         eng->observe_slot_suffix_emitted(0u, pos0, out_tokens_16, acc);
+        eng->observe_slot_draft_vocab_output(0u, out_tokens_16, acc);
         eng->slot0_chained16_cycles += 1ull;
         *out_count = acc;
         if (out_drafted)  *out_drafted  = n_checked_drafts;
@@ -4102,6 +4382,7 @@ bool inkling2_engine_spec_step_slot0(Inkling2Engine* eng,
             eng->dspark_slot_pos[0] = pos0 + 1u;
             eng->slot0_consec_full7 = 0u;
             eng->observe_slot_suffix_emitted(0u, pos0, &next_tok, 1u);
+            eng->observe_slot_draft_vocab_output(0u, &next_tok, 1u);
             out_tokens_16[0] = next_tok;
             *out_count = 1u;
             return true;
@@ -4125,6 +4406,7 @@ bool inkling2_engine_spec_step_slot0(Inkling2Engine* eng,
     CUDA_CHECK(cudaMemcpyAsync(eng->d_verify_max_emit, &limit,   sizeof(uint32_t), cudaMemcpyHostToDevice, eng->stream));
 
     /* 1. CUDA-Graphed DSpark Block-8 greedy proposal (q = delta_x: 100% unbiased exact Leviathan law!) */
+    if (!eng->sync_dspark_vocab_limit(1u, &slot0)) return false;
     if (want_timing) CUDA_CHECK(cudaEventRecord(eng->ev_spec_t0, eng->stream));
     if (!inkling2::dspark_draft_block(eng->dspark, cur_tok, (int32_t)pos0, eng->stream)) return false;
     if (want_timing) CUDA_CHECK(cudaEventRecord(eng->ev_spec_t1, eng->stream));
@@ -4199,6 +4481,7 @@ bool inkling2_engine_spec_step_slot0(Inkling2Engine* eng,
     eng->dspark_slot_pos[0] = pos0 + acc;
     eng->slot0_consec_full7 = (fast_greedy && n_accepted_drafts == 7ull) ? (eng->slot0_consec_full7 + 1u) : 0u;
     eng->observe_slot_suffix_emitted(0u, pos0, out_tokens_16, acc);
+    eng->observe_slot_draft_vocab_output(0u, out_tokens_16, acc);
     *out_count = acc;
     if (out_drafted)  *out_drafted  = n_checked_drafts;
     if (out_accepted) *out_accepted = n_accepted_drafts;
@@ -4360,6 +4643,7 @@ bool inkling2_engine_spec_step_batch(Inkling2Engine* eng,
                 eng->h_session_pos[s] = h_base_pos[b] + 1u;
                 if (synced[b]) eng->dspark_slot_pos[s] = h_base_pos[b] + 1u;
                 eng->observe_slot_suffix_emitted(s, h_base_pos[b], &tok, 1u);
+                eng->observe_slot_draft_vocab_output(s, &tok, 1u);
                 if (s == 0u) eng->slot0_consec_full7 = 0u;
             }
             if (out_ran_block_verify && mark_block_verify) *out_ran_block_verify = true;
@@ -4441,6 +4725,7 @@ bool inkling2_engine_spec_step_batch(Inkling2Engine* eng,
                                    (size_t)B * 8u * sizeof(int32_t), cudaMemcpyHostToDevice, eng->stream));
     } else if (all_dspark_ok) {
         /* Mixed-hit suffix overlays are intentionally disabled when DSpark is ready! */
+        if (!eng->sync_dspark_vocab_limit(B, slot_ids)) return false;
         if (!inkling2::dspark_draft_block_batch_k(
                 eng->dspark, B, K_draft, slot_ids, input_tokens, h_base_pos_i32,
                 eng->d_verify_draft_stride8, eng->stream)) {
@@ -4542,6 +4827,7 @@ bool inkling2_engine_spec_step_batch(Inkling2Engine* eng,
             eng->dspark_slot_pos[s] = h_base_pos[b] + acc;
         }
         eng->observe_slot_suffix_emitted(s, h_base_pos[b], dst_row, acc);
+        eng->observe_slot_draft_vocab_output(s, dst_row, acc);
         if (s == 0u) eng->slot0_consec_full7 = 0u;
         if (h_max_emit[b] >= 4u) {
             sum_emit_full += (double)acc;

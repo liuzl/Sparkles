@@ -296,5 +296,47 @@ static inline bool ink2_prefer_direct_int8_attn_tc(uint32_t M) {
     return M >= 2u && M <= INK2_DENSE_INT8_ATTN_DIRECT_TC_MAX_M;
 }
 
+/* 9. Zero-DRAM Tiled Online-Argmax Unembed (INT8 blk-128, FP8 E4M3, BF16):
+ *    Streams unembed weights ONCE with L2::evict_first, reduces (max_val, argmax_id)
+ *    online in registers/SMEM, and writes ONLY INK2_UNEMBED_ARGMAX_PARTS (48 <= 64)
+ *    partial pairs per row — 100% drop-in reuse of d_argmax_v [M, 64] / d_argmax_i [M, 64]
+ *    with ZERO d_logits DRAM traffic, CUDA-Graph safe, deterministic smaller-ID tie-break. */
+static constexpr uint32_t INK2_UNEMBED_ARGMAX_PARTS = 48u;
+
+void launch_int8_unembed_argmax(
+    const __nv_bfloat16* d_x,         /* [M, K] BF16 */
+    const int8_t*        d_w,         /* [V, K] INT8 */
+    const float*         d_scale,     /* [V, K/128] FP32 */
+    float*               d_part_val,  /* [M, max_parts] FP32 scratch (max_parts >= 48, reuses d_argmax_v) */
+    int32_t*             d_part_idx,  /* [M, max_parts] INT32 scratch (max_parts >= 48, reuses d_argmax_i) */
+    int32_t*             d_tok_out,   /* [M] INT32 final argmax token IDs */
+    uint32_t             M,
+    uint32_t             V,
+    uint32_t             K,
+    cudaStream_t         stream);
+
+void launch_fp8_unembed_argmax(
+    const __nv_bfloat16* d_x,
+    const uint8_t*       d_w,
+    const float*         d_scale,
+    float*               d_part_val,
+    int32_t*             d_part_idx,
+    int32_t*             d_tok_out,
+    uint32_t             M,
+    uint32_t             V,
+    uint32_t             K,
+    cudaStream_t         stream);
+
+void launch_bf16_unembed_argmax(
+    const __nv_bfloat16* d_x,
+    const __nv_bfloat16* d_w,
+    float*               d_part_val,
+    int32_t*             d_part_idx,
+    int32_t*             d_tok_out,
+    uint32_t             M,
+    uint32_t             V,
+    uint32_t             K,
+    cudaStream_t         stream);
+
 } /* namespace ink2 */
 } /* namespace sparkles */

@@ -72,8 +72,9 @@ public:
     static constexpr int32_t CONTENT_ERR_ID    = 200022;
     static constexpr int32_t CONTENT_XML_ID    = 200024;
     static constexpr int32_t BOS_ID            = 200028;
-    static constexpr int32_t CONTENT_TOOL_JSON = 200049;
-    static constexpr int32_t CONTENT_TOOL_TEXT = 200057;
+    static constexpr int32_t CONTENT_TOOL_JSON    = 200049;
+    static constexpr int32_t IMAGE_PLACEHOLDER_ID = 200054; /* <|unused_200054|> */
+    static constexpr int32_t CONTENT_TOOL_TEXT    = 200057;
     static constexpr int32_t NUM_BASE_TOKENS   = 199998;
     static constexpr int32_t UNPADDED_VOCAB    = 200058;
 

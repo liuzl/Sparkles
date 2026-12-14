@@ -5,6 +5,7 @@
 #include "models/inkling2/inkling2_backend.h"
 #include "models/inkling2/inkling2_config.h"
 #include "models/inkling2/inkling2_tokenizer.h"
+#include "models/inkling2/inkling2_vision.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -39,6 +40,9 @@ public:
         caps_.batch_block_spec_cap = (has_dspark || has_suffix) ? caps_.max_batch : 0u;
         caps_.max_block_spec_emit  = 16u;
         caps_.has_suffix_spec      = has_suffix;
+        caps_.has_vision           = inkling2_engine_has_vision(eng_);
+        caps_.image_token_id       = Inkling2Tokenizer::IMAGE_PLACEHOLDER_ID;
+        caps_.vision_spatial_merge = INK2_VIS_MERGE_SIZE;
     }
 
     ~Inkling2Backend() override {
@@ -63,10 +67,27 @@ public:
         f.push_back(HealthField::make_bool("fused_ragged_prefill", true));
         f.push_back(HealthField::make_string("dense_mode",
             inkling2_dense_mode_name(inkling2_engine_dense_mode(eng_))));
+        f.push_back(HealthField::make_string("vision",
+            !inkling2_engine_has_vision(eng_) ? "off" :
+            (inkling2_engine_vision_is_fp8(eng_) ? "fp8" : "bf16")));
         f.push_back(HealthField::make_bool("dspark", inkling2_engine_has_dspark(eng_)));
+        f.push_back(HealthField::make_string("dspark_kv",
+            !inkling2_engine_has_dspark(eng_) ? "off" :
+            (inkling2_engine_dspark_kv_fp8(eng_) ? "fp8_g32" : "bf16")));
         if (inkling2_engine_has_dspark(eng_)) {
             f.push_back(HealthField::make_string("dspark_quant",
                 inkling2_dspark_quant_name(inkling2_engine_dspark_quant(eng_))));
+            f.push_back(HealthField::make_string("draft_vocab",
+                inkling2_draft_vocab_mode_name(inkling2_engine_draft_vocab_mode(eng_))));
+            f.push_back(HealthField::make_u64("draft_vocab_base_limit",
+                (uint64_t)inkling2_engine_draft_vocab_base_limit(eng_)));
+            f.push_back(HealthField::make_u64("draft_vocab_active_limit",
+                (uint64_t)inkling2_engine_draft_vocab_active_limit(eng_)));
+            f.push_back(HealthField::make_u64("draft_vocab_escalations",
+                inkling2_engine_draft_vocab_escalations(eng_)));
+        } else {
+            f.push_back(HealthField::make_string("draft_vocab",
+                inkling2_draft_vocab_mode_name(inkling2_engine_draft_vocab_mode(eng_))));
         }
         f.push_back(HealthField::make_u64("logical_layers", INK2_N_LOGICAL));
         f.push_back(HealthField::make_u64("loop_passes", INK2_LOOP_PASSES));
@@ -152,6 +173,28 @@ public:
             dst_pages, num_pages, expected_token_len);
     }
 
+    bool prepare_image(const uint8_t* raw_bytes,
+                       size_t len,
+                       ImageSpanPayload& out,
+                       std::string& err) const override {
+        if (!caps_.has_vision) {
+            err = "Inkling-2 vision encoder is disabled (remove --no-vision to enable)";
+            return false;
+        }
+        auto img = std::make_shared<Inkling2PreparedImage>();
+        if (!inkling2_prepare_image_bytes(raw_bytes, len, *img, err)) {
+            return false;
+        }
+        out.meta.tok_offset   = 0u;
+        out.meta.tok_len      = img->num_tokens;
+        out.meta.grid_t       = img->grid_t;
+        out.meta.grid_h       = img->grid_h;
+        out.meta.grid_w       = img->grid_w;
+        out.meta.content_hash = img->content_hash;
+        out.backend_data      = std::move(img);
+        return true;
+    }
+
     bool prefill_chunk(uint32_t sess,
                        const int32_t* tokens,
                        uint32_t T,
@@ -163,9 +206,31 @@ public:
             eng_, sess, tokens, T, compute_next_token, sampling, next_token_out, init_spec_slot0);
     }
 
+    bool prefill_chunk_multimodal(uint32_t sess,
+                                  const int32_t* tokens,
+                                  uint32_t T,
+                                  const ImageSpanPayload* images,
+                                  uint32_t num_images,
+                                  uint32_t prompt_tok_offset,
+                                  bool compute_next_token,
+                                  const SamplingParams* sampling,
+                                  int32_t* next_token_out,
+                                  bool init_spec_slot0 = false) override {
+        return inkling2_engine_prefill_chunk_multimodal(
+            eng_, sess, tokens, T, images, num_images, prompt_tok_offset,
+            compute_next_token, sampling, next_token_out, init_spec_slot0);
+    }
+
     bool prefill_ragged_chunks(uint32_t n_items,
                                const RaggedChunkItem* items,
                                int32_t* next_tokens_out) override {
+        if (items) {
+            for (uint32_t i = 0u; i < n_items; ++i) {
+                if (items[i].num_images > 0u && items[i].images != nullptr) {
+                    return SparklesBackend::prefill_ragged_chunks(n_items, items, next_tokens_out);
+                }
+            }
+        }
         return inkling2_engine_prefill_ragged(eng_, n_items, items, next_tokens_out);
     }
 
@@ -256,10 +321,12 @@ static bool parse_inkling2_args(const CommonLoadOptions& common,
     opts = Inkling2RuntimeOptions{};
     opts.max_batch          = std::max(1u, std::min(32u, common.max_batch));
     opts.max_ctx            = common.max_ctx;
-    opts.prefill_chunk      = std::min(2048u, std::max(64u, common.prefill_chunk));
+    opts.prefill_chunk      = std::min(2048u, std::max(32u, common.prefill_chunk));
     opts.paged_kv           = common.paged_kv;
     opts.kv_pool_pages      = common.kv_pool_pages;
     opts.use_cuda_graph     = common.use_cuda_graph;
+    opts.enable_vision      = true; /* Enabled by default in server path unless --no-vision */
+    opts.vision_fp8         = false;
     opts.steering_vec_paths = common.steering_vec_paths;
 
     for (size_t i = 0u; i < args.size(); ++i) {
@@ -286,6 +353,46 @@ static bool parse_inkling2_args(const CommonLoadOptions& common,
         } else if (args[i] == "--dspark-nvfp4") {
             opts.use_dspark = true;
             opts.dspark_quant = INK2_DSPARK_NVFP4;
+        } else if (args[i] == "--draft-vocab") {
+            if (i + 1u >= args.size()) {
+                err = "Missing value for --draft-vocab (expected auto|ascii|65536|32768|full)";
+                return false;
+            }
+            const std::string& mode = args[++i];
+            if (mode == "auto") {
+                opts.draft_vocab_mode  = INK2_DRAFT_VOCAB_AUTO;
+                opts.draft_vocab_limit = 0u;
+                opts.draft_vocab_auto  = true;
+            } else if (mode == "ascii") {
+                opts.draft_vocab_mode  = INK2_DRAFT_VOCAB_ASCII;
+                opts.draft_vocab_limit = 0u;
+                opts.draft_vocab_auto  = true;
+            } else if (mode == "65536") {
+                opts.draft_vocab_mode  = INK2_DRAFT_VOCAB_65536;
+                opts.draft_vocab_limit = 65536u;
+                opts.draft_vocab_auto  = true;
+            } else if (mode == "32768") {
+                opts.draft_vocab_mode  = INK2_DRAFT_VOCAB_32768;
+                opts.draft_vocab_limit = 32768u;
+                opts.draft_vocab_auto  = true;
+            } else if (mode == "full") {
+                opts.draft_vocab_mode  = INK2_DRAFT_VOCAB_FULL;
+                opts.draft_vocab_limit = INK2_VOCAB_UNPADDED;
+                opts.draft_vocab_auto  = false;
+            } else {
+                err = "Invalid --draft-vocab mode: " + mode + " (expected auto|ascii|65536|32768|full)";
+                return false;
+            }
+        } else if (args[i] == "--vision") {
+            opts.enable_vision = true;
+        } else if (args[i] == "--no-vision") {
+            opts.enable_vision = false;
+        } else if (args[i] == "--vision-fp8") {
+            opts.enable_vision = true;
+            opts.vision_fp8    = true;
+        } else if (args[i] == "--vision-bf16") {
+            opts.enable_vision = true;
+            opts.vision_fp8    = false;
         } else if (args[i] == "--no-suffix-spec" || args[i] == "--no-suffix") {
             opts.use_suffix = false;
         } else {
@@ -321,6 +428,10 @@ public:
                      "    --dspark-bf16        Enable DSpark with exact BF16 drafter weights\n"
                      "    --dspark-fp8         Enable DSpark with FP8 drafter weights\n"
                      "    --dspark-nvfp4       Enable DSpark with NVFP4 drafter weights\n"
+                     "    --draft-vocab MODE   DSpark vocab shortlist: auto|ascii|65536|32768|full (default: auto)\n"
+                     "    --vision             Enable native SM121 vision encoder (default on in server)\n"
+                     "    --no-vision          Disable vision encoder (saves ~607 MiB VRAM)\n"
+                     "    --vision-fp8         Use sensitivity-protected FP8 E4M3 vision encoder (L8..22 + proj_in)\n"
                      "    --no-suffix-spec     Disable per-slot CPU SuffixIndex n-gram speculation\n");
     }
 

@@ -310,10 +310,19 @@ static double bench_commit_batch_k_ms(
 }
 
 
+static constexpr uint32_t kVocabLimitAscii = 0xFFFFFFFFu;
+
+static uint32_t resolve_vocab_limit(const DSparkState* st, uint32_t req) {
+    if (req == kVocabLimitAscii) return dspark_ascii_vocab_limit(st);
+    return req;
+}
+
 static bool run_batch_parity_and_bench(
     const std::string& model_dir,
     const std::vector<DSparkQuantMode>& modes,
     uint32_t max_ctx,
+    uint32_t vocab_limit,
+    bool kv_fp8,
     const __nv_bfloat16* d_embed,
     const __nv_bfloat16* d_embed_norm,
     const __nv_bfloat16* d_unembed,
@@ -402,21 +411,33 @@ static bool run_batch_parity_and_bench(
         final_pos4[b] = (int32_t)(base_lens[b] + accept_lens4[b]);
     }
 
-    printf("\n=== Multi-Slot Batched & Variable-K DSpark Parity & Latency Test (B=1, 4, 8, 16, 32; K_draft=3 & 7; ring wrap C=1100..2041) ===\n");
+    printf("\n=== Multi-Slot Batched & Variable-K DSpark Parity & Latency Test (kv_fp8=%s; B=1, 4, 8, 16, 32; K_draft=3 & 7; ring wrap C=1100..2041) ===\n",
+           kv_fp8 ? "true" : "false");
     bool all_ok = true;
 
     for (DSparkQuantMode qm : modes) {
         uint64_t ref_vram = 0, bat_vram = 0;
-        DSparkState* ref = dspark_load(model_dir.c_str(), qm, true, eff_max_ctx,
-                                       d_embed, d_embed_norm, d_unembed, cublas, stream, &ref_vram);
-        DSparkState* bat = dspark_load_batched(model_dir.c_str(), qm, true, eff_max_ctx, kMaxB,
-                                               d_embed, d_embed_norm, d_unembed, cublas, stream, &bat_vram);
-        if (!ref || !bat) {
+        DSparkState* ref = dspark_load_ex(model_dir.c_str(), qm, true, eff_max_ctx,
+                                          d_embed, d_embed_norm, d_unembed, cublas, stream, &ref_vram, kv_fp8);
+        DSparkState* bat = dspark_load_batched_ex(model_dir.c_str(), qm, true, eff_max_ctx, kMaxB,
+                                                  d_embed, d_embed_norm, d_unembed, cublas, stream, &bat_vram, kv_fp8);
+        if (!ref || !bat || dspark_is_kv_fp8(ref) != kv_fp8 || dspark_is_kv_fp8(bat) != kv_fp8) {
             fprintf(stderr, "[test_dspark] failed to load DSpark (%s) for batch test\n", quant_name(qm));
             dspark_free(ref);
             dspark_free(bat);
             all_ok = false;
             break;
+        }
+        if (vocab_limit > 0u) {
+            const uint32_t eff_vlim = resolve_vocab_limit(ref, vocab_limit);
+            if (!dspark_set_vocab_limit(ref, eff_vlim, stream) ||
+                !dspark_set_vocab_limit(bat, eff_vlim, stream)) {
+                fprintf(stderr, "[test_dspark] failed to set vocab_limit=%u (%s)\n", eff_vlim, quant_name(qm));
+                dspark_free(ref);
+                dspark_free(bat);
+                all_ok = false;
+                break;
+            }
         }
 
         /* 1. Compute ground-truth single-slot reference draft tokens for all 32 sequences */
@@ -852,6 +873,926 @@ static bool run_batch_parity_and_bench(
     return all_ok;
 }
 
+static bool token_in_shortlist(const DSparkState* st, int32_t tok, uint32_t v_lim, uint32_t V) {
+    if (tok < 0 || (uint32_t)tok >= V) return false;
+    const uint32_t lim = (v_lim == 0u || v_lim >= V) ? V : v_lim;
+    return dspark_tok_to_rank(st, tok) < lim;
+}
+
+static bool verify_vocab_permutation(const DSparkState* st, uint32_t V, const char* qname) {
+    const uint32_t ascii_lim = dspark_ascii_vocab_limit(st);
+    const uint32_t* tbl = dspark_tok_to_rank_table(st);
+    if (!tbl) {
+        fprintf(stderr, "[shortlist] (%s) tok_to_rank_table is null\n", qname);
+        return false;
+    }
+    if (dspark_tok_to_rank(st, -1) != V || dspark_tok_to_rank(st, (int32_t)V) != V) {
+        fprintf(stderr, "[shortlist] (%s) OOV rank sentinel failed\n", qname);
+        return false;
+    }
+    std::vector<uint8_t> seen_rank(V, 0u);
+    for (uint32_t tok = 0u; tok < V; ++tok) {
+        const uint32_t r = tbl[tok];
+        if (r != dspark_tok_to_rank(st, (int32_t)tok) || r >= V || seen_rank[r]) {
+            fprintf(stderr, "[shortlist] (%s) bijection failed at tok=%u rank=%u\n", qname, tok, r);
+            return false;
+        }
+        seen_rank[r] = 1u;
+    }
+    if (dspark_has_vocab_perm(st)) {
+        if (ascii_lim <= 60u || ascii_lim >= V) {
+            fprintf(stderr, "[shortlist] (%s) unexpected ascii_vocab_limit=%u\n", qname, ascii_lim);
+            return false;
+        }
+        for (uint32_t sp = DSPARK_SPECIAL_TAIL_START; sp < V; ++sp) {
+            const uint32_t r = dspark_tok_to_rank(st, (int32_t)sp);
+            if (r >= (V - DSPARK_SPECIAL_TAIL_START)) {
+                fprintf(stderr, "[shortlist] (%s) special token %u placed at rank %u (expected < 60)\n", qname, sp, r);
+                return false;
+            }
+        }
+        const int32_t key_g_toks[3] = {149876, 149878, 198531}; /* Ġthe, Ġa, ĠGPU */
+        for (int32_t kt : key_g_toks) {
+            const uint32_t r = dspark_tok_to_rank(st, kt);
+            if (r >= 32768u || r >= ascii_lim) {
+                fprintf(stderr, "[shortlist] (%s) key G-prefixed token %d at rank %u (expected < 32768 & < %u)\n",
+                        qname, kt, r, ascii_lim);
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+static bool run_shortlist_parity_and_bench(
+    const std::string& model_dir,
+    const std::vector<DSparkQuantMode>& modes,
+    uint32_t max_ctx,
+    int32_t anchor,
+    bool quick_mode,
+    bool kv_fp8,
+    const __nv_bfloat16* d_embed,
+    const __nv_bfloat16* d_embed_norm,
+    const __nv_bfloat16* d_unembed,
+    cublasHandle_t cublas,
+    cudaStream_t stream)
+{
+    constexpr uint32_t kMaxB = 32u;
+    const uint32_t H = 2304u;
+    const uint32_t V = 200058u;
+    const uint32_t eff_max_ctx = std::max<uint32_t>(max_ctx, 4096u);
+
+    std::vector<uint16_t> h_taps;
+    fill_deterministic_taps(h_taps, 2048u, H, 0xfeedfacecafebeefull);
+    __nv_bfloat16* d_taps_buf = nullptr;
+    if (!check_cuda(cudaMalloc(&d_taps_buf, h_taps.size() * 2u), "shortlist d_taps_buf")) return false;
+    cudaMemcpyAsync(d_taps_buf, h_taps.data(), h_taps.size() * 2u, cudaMemcpyHostToDevice, stream);
+    const __nv_bfloat16* d_taps_long[4] = {
+        d_taps_buf + (size_t)0u * 2048u * H,
+        d_taps_buf + (size_t)1u * 2048u * H,
+        d_taps_buf + (size_t)2u * 2048u * H,
+        d_taps_buf + (size_t)3u * 2048u * H
+    };
+
+    /* Packed taps for batched B=32 (C=256) */
+    std::vector<uint16_t> h_pool;
+    fill_deterministic_taps(h_pool, 512u, H, 0x9e3779b97f4a7c15ull);
+    __nv_bfloat16* d_pool = nullptr;
+    if (!check_cuda(cudaMalloc(&d_pool, h_pool.size() * 2u), "shortlist d_pool")) {
+        cudaFree(d_taps_buf);
+        return false;
+    }
+    cudaMemcpyAsync(d_pool, h_pool.data(), h_pool.size() * 2u, cudaMemcpyHostToDevice, stream);
+
+    uint32_t slot_ids[kMaxB];
+    int32_t  anchors[kMaxB];
+    int32_t  bench_pos[kMaxB];
+    for (uint32_t b = 0u; b < kMaxB; ++b) {
+        slot_ids[b]  = (b * 7u + 3u) % kMaxB;
+        anchors[b]   = 42 + (int32_t)(b * 997u);
+        bench_pos[b] = 256;
+    }
+
+    uint32_t* d_g_slots   = nullptr;
+    int32_t*  d_g_anchors = nullptr;
+    int32_t*  d_g_pos     = nullptr;
+    int32_t*  d_g_out     = nullptr;
+    int32_t*  d_e_out     = nullptr;
+    float*    d_dbg_logits_full = nullptr;
+    float*    d_dbg_logits_lim  = nullptr;
+    if (!check_cuda(cudaMalloc(&d_g_slots,   kMaxB * sizeof(uint32_t)), "sl d_g_slots") ||
+        !check_cuda(cudaMalloc(&d_g_anchors, kMaxB * sizeof(int32_t)),  "sl d_g_anchors") ||
+        !check_cuda(cudaMalloc(&d_g_pos,     kMaxB * sizeof(int32_t)),  "sl d_g_pos") ||
+        !check_cuda(cudaMalloc(&d_g_out,     (size_t)kMaxB * DSPARK_BLOCK_SIZE * sizeof(int32_t)), "sl d_g_out") ||
+        !check_cuda(cudaMalloc(&d_e_out,     (size_t)kMaxB * DSPARK_BLOCK_SIZE * sizeof(int32_t)), "sl d_e_out") ||
+        !check_cuda(cudaMalloc(&d_dbg_logits_full, (size_t)DSPARK_NUM_DRAFT * V * sizeof(float)), "sl dbg_full") ||
+        !check_cuda(cudaMalloc(&d_dbg_logits_lim,  (size_t)DSPARK_NUM_DRAFT * V * sizeof(float)), "sl dbg_lim")) {
+        cudaFree(d_dbg_logits_lim);
+        cudaFree(d_dbg_logits_full);
+        cudaFree(d_e_out);
+        cudaFree(d_g_out);
+        cudaFree(d_g_pos);
+        cudaFree(d_g_anchors);
+        cudaFree(d_g_slots);
+        cudaFree(d_pool);
+        cudaFree(d_taps_buf);
+        return false;
+    }
+    cudaMemcpyAsync(d_g_slots,   slot_ids,  kMaxB * sizeof(uint32_t), cudaMemcpyHostToDevice, stream);
+    cudaMemcpyAsync(d_g_anchors, anchors,   kMaxB * sizeof(int32_t),  cudaMemcpyHostToDevice, stream);
+    cudaMemcpyAsync(d_g_pos,     bench_pos, kMaxB * sizeof(int32_t),  cudaMemcpyHostToDevice, stream);
+    cudaMemsetAsync(d_e_out,     0,         (size_t)kMaxB * DSPARK_BLOCK_SIZE * sizeof(int32_t), stream);
+    cudaMemsetAsync(d_g_out,     0,         (size_t)kMaxB * DSPARK_BLOCK_SIZE * sizeof(int32_t), stream);
+    cudaStreamSynchronize(stream);
+
+    std::vector<float> h_logits_full(V);
+    std::vector<float> h_logits_lim(V);
+
+    printf("\n=== Permuted Single-Band Dynamic Shortlist (d_V_limit) Parity & Latency Benchmark (kv_fp8=%s) ===\n",
+           kv_fp8 ? "true" : "false");
+    printf("Active rows: single contiguous permuted prefix [0..v_limit-1] (60 specials at [0..59], Len3+Interleaved ASCII next)\n");
+
+    bool all_ok = true;
+    uint32_t reported_ascii_lim = 0u;
+
+    struct BenchRow {
+        DSparkQuantMode qm;
+        double b1_k7_c64[4];
+        double b1_k7_c2k[4];
+        double b1_ch16_c64[4];
+        double b32_k1[4];
+        double b32_k2[4];
+        double b32_k3[4];
+    };
+    std::vector<BenchRow> rows;
+
+    for (DSparkQuantMode qm : modes) {
+        DSparkState* st  = dspark_load_ex(model_dir.c_str(), qm, true, eff_max_ctx,
+                                          d_embed, d_embed_norm, d_unembed, cublas, stream, nullptr, kv_fp8);
+        DSparkState* bat = dspark_load_batched_ex(model_dir.c_str(), qm, true, eff_max_ctx, kMaxB,
+                                                  d_embed, d_embed_norm, d_unembed, cublas, stream, nullptr, kv_fp8);
+        if (!st || !bat || dspark_is_kv_fp8(st) != kv_fp8 || dspark_is_kv_fp8(bat) != kv_fp8) {
+            fprintf(stderr, "[shortlist] load failed for %s\n", quant_name(qm));
+            dspark_free(st);
+            dspark_free(bat);
+            all_ok = false;
+            break;
+        }
+
+        const uint32_t ascii_lim = dspark_ascii_vocab_limit(st);
+        reported_ascii_lim = ascii_lim;
+        const uint32_t v_limits[4]   = {V, ascii_lim, 65536u, 32768u};
+        const uint32_t switch_seq[5] = {V, ascii_lim, 65536u, 32768u, V};
+
+        /* Verify default vocab_limit == V, fixed device ptr != nullptr, and bijection integrity */
+        if (dspark_get_vocab_limit(st) != V || dspark_vocab_limit_device_ptr(st) == nullptr ||
+            dspark_get_vocab_limit(bat) != V || dspark_vocab_limit_device_ptr(bat) == nullptr ||
+            dspark_ascii_vocab_limit(bat) != ascii_lim ||
+            !verify_vocab_permutation(st, V, quant_name(qm)) ||
+            !verify_vocab_permutation(bat, V, quant_name(qm))) {
+            fprintf(stderr, "[shortlist] default vocab_limit / permutation check failed (%s)\n", quant_name(qm));
+            all_ok = false;
+        }
+        printf("[%s] has_vocab_perm=%s | ascii_vocab_limit=%u | ranks: EOS(199999)=%u, G_the(149876)=%u, G_a(149878)=%u, G_GPU(198531)=%u\n",
+               quant_name(qm), dspark_has_vocab_perm(st) ? "true" : "false", ascii_lim,
+               dspark_tok_to_rank(st, 199999), dspark_tok_to_rank(st, 149876),
+               dspark_tok_to_rank(st, 149878), dspark_tok_to_rank(st, 198531));
+
+        /* 1. Single-slot (B=1) exact logit + special/G-token + non-aligned boundary + dynamic graph switching */
+        dspark_reset(st, stream);
+        dspark_commit_context_tokens(st, d_taps_long, 64u, 0, stream);
+        cudaStreamSynchronize(stream);
+
+        DSparkDebugOutputs dbg_full{};
+        dbg_full.d_logits = d_dbg_logits_full;
+        if (!dspark_draft_block_debug(st, anchor, 64, dbg_full, stream)) {
+            fprintf(stderr, "[shortlist] debug full failed (%s)\n", quant_name(qm));
+            all_ok = false;
+        }
+        int32_t ref_full_b1[DSPARK_NUM_DRAFT] = {};
+        dspark_copy_drafts_to_host(st, ref_full_b1, stream);
+        cudaMemcpyAsync(h_logits_full.data(), d_dbg_logits_full, V * sizeof(float), cudaMemcpyDeviceToHost, stream);
+        cudaStreamSynchronize(stream);
+
+        /* Test exact logit parity + special/G-token parity for v_lim in {ascii_lim (103343), 65536, 32768, 32770} */
+        const uint32_t test_lims[4] = {ascii_lim, 65536u, 32768u, 32770u};
+        for (uint32_t tl : test_lims) {
+            dspark_set_vocab_limit(st, tl, stream);
+            if (dspark_get_vocab_limit(st) != tl) {
+                fprintf(stderr, "[shortlist] get_vocab_limit mismatch: got %u expected %u\n",
+                        dspark_get_vocab_limit(st), tl);
+                all_ok = false;
+            }
+            DSparkDebugOutputs dbg_lim{};
+            dbg_lim.d_logits = d_dbg_logits_lim;
+            if (!dspark_draft_block_debug(st, anchor, 64, dbg_lim, stream)) {
+                fprintf(stderr, "[shortlist] debug v_lim=%u failed (%s)\n", tl, quant_name(qm));
+                all_ok = false;
+            }
+            int32_t dbg_toks[DSPARK_NUM_DRAFT] = {};
+            dspark_copy_drafts_to_host(st, dbg_toks, stream);
+            cudaMemcpyAsync(h_logits_lim.data(), d_dbg_logits_lim, V * sizeof(float), cudaMemcpyDeviceToHost, stream);
+            cudaStreamSynchronize(stream);
+
+            /* Verify step-0 logits (original token ID indexed): exact 0.0 diff for rank < tl, -FLT_MAX for rank >= tl! */
+            float max_in_diff      = 0.0f;
+            float max_special_diff = 0.0f;
+            float max_gtok_diff    = 0.0f;
+            int   bad_skipped      = 0;
+            float ref_best_v       = -1e38f;
+            int32_t ref_best_i     = (int32_t)V;
+            for (uint32_t tok = 0u; tok < V; ++tok) {
+                const uint32_t rank = dspark_tok_to_rank(st, (int32_t)tok);
+                if (rank < tl) {
+                    const float df = fabsf(h_logits_lim[tok] - h_logits_full[tok]);
+                    if (df > max_in_diff) max_in_diff = df;
+                    if (tok >= DSPARK_SPECIAL_TAIL_START && df > max_special_diff) max_special_diff = df;
+                    if ((tok == 149876u || tok == 149878u || tok == 198531u) && df > max_gtok_diff) max_gtok_diff = df;
+                    if (h_logits_full[tok] > ref_best_v || (h_logits_full[tok] == ref_best_v && (int32_t)tok < ref_best_i)) {
+                        ref_best_v = h_logits_full[tok];
+                        ref_best_i = (int32_t)tok;
+                    }
+                } else {
+                    if (h_logits_lim[tok] > -1e30f) ++bad_skipped;
+                }
+            }
+
+            /* Run SINGLE pre-captured CUDA Graph at this v_limit (ZERO re-capture!) */
+            dspark_draft_block(st, anchor, 64, stream);
+            int32_t g_toks[DSPARK_NUM_DRAFT] = {};
+            dspark_copy_drafts_to_host(st, g_toks, stream);
+            cudaStreamSynchronize(stream);
+
+            bool ok_lim = (max_in_diff == 0.0f && max_special_diff == 0.0f && max_gtok_diff == 0.0f &&
+                           bad_skipped == 0 && dbg_toks[0] == ref_best_i && g_toks[0] == ref_best_i);
+            for (uint32_t k = 0u; k < DSPARK_NUM_DRAFT; ++k) {
+                if (!token_in_shortlist(st, g_toks[k], tl, V) || g_toks[k] != dbg_toks[k]) {
+                    /* Note: FP8/NVFP4 graph uses FP16 b_plus_d while debug uses FP32 b_plus_d, so allow tiny tie diff ONLY on non-BF16 */
+                    if (!token_in_shortlist(st, g_toks[k], tl, V) || qm == DSPARK_QUANT_BF16) {
+                        ok_lim = false;
+                    }
+                }
+            }
+            if (!ok_lim) {
+                fprintf(stderr, "[shortlist] (%s) v_lim=%u PARITY FAIL: in_diff=%g sp_diff=%g gtok_diff=%g bad_skip=%d step0(g=%d dbg=%d ref=%d)\n",
+                        quant_name(qm), tl, max_in_diff, max_special_diff, max_gtok_diff, bad_skipped,
+                        g_toks[0], dbg_toks[0], ref_best_i);
+                all_ok = false;
+            }
+        }
+
+        /* Dynamic switching sequence on SINGLE captured B=1 graph + Chained-16 graph: 200058 -> ascii -> 65536 -> 32768 -> 200058 */
+        int32_t b1_seq[5][DSPARK_NUM_DRAFT] = {};
+        int32_t ch_seq[5][DSPARK_CHAINED_BLOCK_SIZE] = {};
+        for (int si = 0; si < 5; ++si) {
+            dspark_set_vocab_limit(st, switch_seq[si], stream);
+            dspark_draft_block(st, anchor, 64, stream);
+            dspark_copy_drafts_to_host(st, b1_seq[si], stream);
+            dspark_draft_block_chained16(st, anchor, 64, stream);
+            dspark_copy_chained16_to_host(st, ch_seq[si], stream);
+            cudaStreamSynchronize(stream);
+            for (uint32_t k = 0u; k < DSPARK_NUM_DRAFT; ++k) {
+                if (!token_in_shortlist(st, b1_seq[si][k], switch_seq[si], V) ||
+                    ch_seq[si][1u + k] != b1_seq[si][k]) {
+                    fprintf(stderr, "[shortlist] (%s) B=1/Ch16 switch step %d (v=%u) FAIL at k=%u\n",
+                            quant_name(qm), si, switch_seq[si], k);
+                    all_ok = false;
+                }
+            }
+            for (uint32_t k = 0u; k < DSPARK_CHAINED_NUM_DRAFT; ++k) {
+                if (!token_in_shortlist(st, ch_seq[si][1u + k], switch_seq[si], V)) {
+                    fprintf(stderr, "[shortlist] (%s) Ch16 B2 token out of shortlist at step %d k=%u: %d\n",
+                            quant_name(qm), si, k, ch_seq[si][1u + k]);
+                    all_ok = false;
+                }
+            }
+        }
+        bool b1_roundtrip_ok = true;
+        for (uint32_t k = 0u; k < DSPARK_NUM_DRAFT; ++k) {
+            if (b1_seq[0][k] != b1_seq[4][k]) b1_roundtrip_ok = false;
+        }
+        for (uint32_t k = 0u; k < DSPARK_CHAINED_BLOCK_SIZE; ++k) {
+            if (ch_seq[0][k] != ch_seq[4][k]) b1_roundtrip_ok = false;
+        }
+        if (!b1_roundtrip_ok) {
+            fprintf(stderr, "[shortlist] (%s) B=1/Ch16 dynamic graph round-trip 200058->%u->65536->32768->200058 FAILED!\n",
+                    quant_name(qm), ascii_lim);
+            all_ok = false;
+        }
+
+        /* Stochastic exact probability & shortlist bounds test at v_limit in {V, ascii_lim, 32768} */
+        {
+            const uint32_t stoch_lims[3] = {V, ascii_lim, 32768u};
+            const float temp = 0.7f;
+            float* d_probs = nullptr;
+            cudaMalloc(&d_probs, DSPARK_NUM_DRAFT * sizeof(float));
+            std::vector<float> h_slogits((size_t)DSPARK_NUM_DRAFT * V);
+            for (uint32_t slim : stoch_lims) {
+                dspark_set_vocab_limit(st, slim, stream);
+                bool sok = dspark_draft_block_stochastic(
+                    st, anchor, 64, temp, 1.0f, 0, 54321ull, d_probs, stream, d_dbg_logits_lim);
+                float h_probs[DSPARK_NUM_DRAFT] = {};
+                int32_t stoks[DSPARK_NUM_DRAFT] = {};
+                cudaMemcpyAsync(h_probs, d_probs, sizeof(h_probs), cudaMemcpyDeviceToHost, stream);
+                cudaMemcpyAsync(h_slogits.data(), d_dbg_logits_lim, (size_t)DSPARK_NUM_DRAFT * V * sizeof(float), cudaMemcpyDeviceToHost, stream);
+                dspark_copy_drafts_to_host(st, stoks, stream);
+                cudaStreamSynchronize(stream);
+                for (uint32_t k = 0u; k < DSPARK_NUM_DRAFT; ++k) {
+                    const int32_t tok = stoks[k];
+                    if (!sok || !token_in_shortlist(st, tok, slim, V) || !(h_probs[k] > 0.0f && h_probs[k] <= 1.0001f)) {
+                        fprintf(stderr, "[shortlist] (%s) stochastic v_lim=%u FAIL at k=%u tok=%d p=%f\n",
+                                quant_name(qm), slim, k, tok, h_probs[k]);
+                        all_ok = false;
+                        continue;
+                    }
+                    /* Verify exact q(tok) against unpermuted d_draft_logits_out */
+                    const float* row = h_slogits.data() + (size_t)k * V;
+                    float mx = -1e38f;
+                    for (uint32_t t = 0u; t < V; ++t) {
+                        if (dspark_tok_to_rank(st, (int32_t)t) < slim) mx = std::max(mx, row[t]);
+                    }
+                    double sum = 0.0;
+                    for (uint32_t t = 0u; t < V; ++t) {
+                        if (dspark_tok_to_rank(st, (int32_t)t) < slim) sum += exp(((double)row[t] - (double)mx) / (double)temp);
+                    }
+                    const double q_ref = exp(((double)row[tok] - (double)mx) / (double)temp) / sum;
+                    if (fabs((double)h_probs[k] - q_ref) > 1e-4) {
+                        fprintf(stderr, "[shortlist] (%s) stochastic q(tok) mismatch v_lim=%u k=%u tok=%d gpu=%.6f ref=%.6f\n",
+                                quant_name(qm), slim, k, tok, h_probs[k], q_ref);
+                        all_ok = false;
+                    }
+                }
+            }
+            cudaFree(d_probs);
+            dspark_set_vocab_limit(st, V, stream);
+        }
+
+        /* 2. B=1 Latency benchmarks at v_limit in {200058, ascii_lim, 65536, 32768} (SINGLE graph, dynamic switch!) */
+        BenchRow br{};
+        br.qm = qm;
+        const int b1_warm = quick_mode ? 1 : 10;
+        const int b1_iter = quick_mode ? 1 : 40;
+        const int ch_warm = quick_mode ? 1 : 6;
+        const int ch_iter = quick_mode ? 1 : 25;
+        for (int vi = 0; vi < 4; ++vi) {
+            dspark_set_vocab_limit(st, v_limits[vi], stream);
+            br.b1_k7_c64[vi]   = bench_draft_ms(st, anchor, 64, b1_warm, b1_iter, stream);
+            br.b1_ch16_c64[vi] = bench_chained16_ms(st, anchor, 64, ch_warm, ch_iter, stream);
+        }
+        dspark_reset(st, stream);
+        dspark_commit_context_tokens(st, d_taps_long, 2048u, 0, stream);
+        cudaStreamSynchronize(stream);
+        for (int vi = 0; vi < 4; ++vi) {
+            dspark_set_vocab_limit(st, v_limits[vi], stream);
+            br.b1_k7_c2k[vi] = bench_draft_ms(st, anchor, 2048, b1_warm, b1_iter, stream);
+        }
+
+        /* 3. Batched B=32 (K=1, 2, 3) SINGLE-graph dynamic switch (200058->ascii->65536->32768->200058) + latency! */
+        for (uint32_t b = 0u; b < kMaxB; ++b) {
+            dspark_reset_slot(bat, slot_ids[b], stream);
+            dspark_commit_context_tokens_packed_slot(bat, slot_ids[b], d_pool + (size_t)(b * 4u) * DSPARK_NUM_TAPS * H, 252u, 0, stream);
+        }
+        /* Exercise batched commit_context_batch_k (+4 tokens -> C=256) so FP8-G32 batch write is verified too */
+        {
+            uint32_t alens4[kMaxB];
+            int32_t  spos4[kMaxB];
+            for (uint32_t b = 0u; b < kMaxB; ++b) { alens4[b] = 4u; spos4[b] = 252; }
+            if (!dspark_commit_context_batch_k(bat, kMaxB, 4u, slot_ids, d_pool, alens4, spos4, stream)) {
+                fprintf(stderr, "[shortlist] (%s) commit_context_batch_k failed\n", quant_name(qm));
+                all_ok = false;
+            }
+        }
+        cudaStreamSynchronize(stream);
+
+        /* Snapshot save / corrupt / restore bit-exact round-trip check (covers FP8-G32 KV + scales for initcheck/memcheck!) */
+        {
+            const uint32_t snap_sid = slot_ids[0];
+            const size_t snap_nb = dspark_snapshot_bytes(bat);
+            std::vector<uint8_t> h_snap(snap_nb, 0u);
+            int32_t h_before[DSPARK_BLOCK_SIZE] = {};
+            int32_t h_after[DSPARK_BLOCK_SIZE]  = {};
+            dspark_set_vocab_limit(bat, V, stream);
+            if (!dspark_draft_block_batch_k(bat, 1u, DSPARK_NUM_DRAFT, &snap_sid, &anchors[0], &bench_pos[0], d_e_out, stream) ||
+                !check_cuda(cudaMemcpyAsync(h_before, d_e_out, sizeof(h_before), cudaMemcpyDeviceToHost, stream), "sl snap before") ||
+                !dspark_save_slot_snapshot(bat, snap_sid, h_snap.data(), stream)) {
+                fprintf(stderr, "[shortlist] (%s) snapshot save failed\n", quant_name(qm));
+                all_ok = false;
+            }
+            cudaStreamSynchronize(stream);
+            /* Overwrite slot with unrelated context, then restore */
+            dspark_reset_slot(bat, snap_sid, stream);
+            dspark_commit_context_tokens_packed_slot(bat, snap_sid, d_pool + (size_t)128u * DSPARK_NUM_TAPS * H, 32u, 0, stream);
+            if (!dspark_restore_slot_snapshot(bat, snap_sid, h_snap.data(), bench_pos[0], stream) ||
+                !dspark_draft_block_batch_k(bat, 1u, DSPARK_NUM_DRAFT, &snap_sid, &anchors[0], &bench_pos[0], d_e_out, stream) ||
+                !check_cuda(cudaMemcpyAsync(h_after, d_e_out, sizeof(h_after), cudaMemcpyDeviceToHost, stream), "sl snap after")) {
+                fprintf(stderr, "[shortlist] (%s) snapshot restore failed\n", quant_name(qm));
+                all_ok = false;
+            }
+            cudaStreamSynchronize(stream);
+            for (uint32_t k = 0u; k < DSPARK_BLOCK_SIZE; ++k) {
+                if (h_before[k] != h_after[k]) {
+                    fprintf(stderr, "[shortlist] (%s) snapshot round-trip mismatch at k=%u: %d vs %d\n",
+                            quant_name(qm), k, h_before[k], h_after[k]);
+                    all_ok = false;
+                }
+            }
+        }
+
+        const uint32_t ks[3] = {1u, 2u, 3u};
+        bool b32_dyn_ok = true;
+        bool b32_prefix_ok = true;
+
+        /* Precompute K=3 reference tokens at each v_limit for K=1,2 exact prefix verification */
+        std::vector<int32_t> h_k3_ref[4];
+        for (int vi = 0; vi < 4; ++vi) {
+            h_k3_ref[vi].assign((size_t)kMaxB * DSPARK_BLOCK_SIZE, -1);
+            dspark_set_vocab_limit(bat, v_limits[vi], stream);
+            dspark_draft_block_batch_k(bat, kMaxB, 3u, slot_ids, anchors, bench_pos, d_e_out, stream);
+            cudaMemcpyAsync(h_k3_ref[vi].data(), d_e_out, h_k3_ref[vi].size() * sizeof(int32_t), cudaMemcpyDeviceToHost, stream);
+            cudaStreamSynchronize(stream);
+        }
+        dspark_set_vocab_limit(bat, V, stream);
+
+        for (int ki = 0; ki < 3; ++ki) {
+            const uint32_t K_d = ks[ki];
+            /* Warmup once, then capture ONE CUDA Graph for (B=32, K_d) */
+            dspark_draft_block_batch_k_device(bat, kMaxB, K_d, d_g_slots, d_g_anchors, d_g_pos, d_g_out, stream);
+            cudaStreamSynchronize(stream);
+
+            cudaGraph_t     g_b32  = nullptr;
+            cudaGraphExec_t ge_b32 = nullptr;
+            bool cap_ok = check_cuda(cudaStreamBeginCapture(stream, cudaStreamCaptureModeRelaxed), "sl begin b32");
+            if (cap_ok) {
+                cap_ok = dspark_draft_block_batch_k_device(bat, kMaxB, K_d, d_g_slots, d_g_anchors, d_g_pos, d_g_out, stream);
+                if (cudaStreamEndCapture(stream, &g_b32) != cudaSuccess) cap_ok = false;
+            }
+            if (!cap_ok || !check_cuda(cudaGraphInstantiate(&ge_b32, g_b32, nullptr, nullptr, 0), "sl inst b32")) {
+                fprintf(stderr, "[shortlist] (%s) B=32 K=%u graph capture failed\n", quant_name(qm), K_d);
+                all_ok = false;
+                b32_dyn_ok = false;
+                if (ge_b32) cudaGraphExecDestroy(ge_b32);
+                if (g_b32)  cudaGraphDestroy(g_b32);
+                continue;
+            }
+
+            /* Dynamic switch 200058 -> ascii -> 65536 -> 32768 -> 200058 on the SINGLE captured graph ge_b32! */
+            std::vector<int32_t> h_seq[5];
+            for (int si = 0; si < 5; ++si) {
+                h_seq[si].assign((size_t)kMaxB * DSPARK_BLOCK_SIZE, -2);
+                dspark_set_vocab_limit(bat, switch_seq[si], stream);
+                cudaMemsetAsync(d_g_out, 0xff, h_seq[si].size() * sizeof(int32_t), stream);
+                cudaGraphLaunch(ge_b32, stream);
+                cudaMemcpyAsync(h_seq[si].data(), d_g_out, h_seq[si].size() * sizeof(int32_t), cudaMemcpyDeviceToHost, stream);
+                cudaStreamSynchronize(stream);
+
+                /* Compare against K=3 reference (prefix parity) & shortlist bounds */
+                const int ref_vi = (si == 0 || si == 4) ? 0 : si;
+                for (uint32_t b = 0u; b < kMaxB; ++b) {
+                    if (h_seq[si][b * DSPARK_BLOCK_SIZE + 0u] != anchors[b]) b32_dyn_ok = false;
+                    for (uint32_t k = 0u; k < K_d; ++k) {
+                        const int32_t tok = h_seq[si][b * DSPARK_BLOCK_SIZE + 1u + k];
+                        if (!token_in_shortlist(bat, tok, switch_seq[si], V)) b32_dyn_ok = false;
+                        if (tok != h_k3_ref[ref_vi][b * DSPARK_BLOCK_SIZE + 1u + k]) b32_prefix_ok = false;
+                    }
+                }
+            }
+            for (size_t i = 0; i < h_seq[0].size(); ++i) {
+                if (h_seq[0][i] != h_seq[4][i]) b32_dyn_ok = false;
+            }
+
+            /* Time this SINGLE graph at v_limit in {200058, ascii_lim, 65536, 32768} (ZERO re-capture!) */
+            const int g_warm = quick_mode ? 1 : 6;
+            const int g_iter = quick_mode ? 1 : 25;
+            for (int vi = 0; vi < 4; ++vi) {
+                dspark_set_vocab_limit(bat, v_limits[vi], stream);
+                for (int w = 0; w < g_warm; ++w) cudaGraphLaunch(ge_b32, stream);
+                cudaStreamSynchronize(stream);
+                cudaEvent_t e0, e1;
+                cudaEventCreate(&e0);
+                cudaEventCreate(&e1);
+                cudaEventRecord(e0, stream);
+                for (int it = 0; it < g_iter; ++it) cudaGraphLaunch(ge_b32, stream);
+                cudaEventRecord(e1, stream);
+                cudaEventSynchronize(e1);
+                float gms = 0.0f;
+                cudaEventElapsedTime(&gms, e0, e1);
+                cudaEventDestroy(e0);
+                cudaEventDestroy(e1);
+                const double ms = (double)gms / (double)g_iter;
+                if (K_d == 1u) br.b32_k1[vi] = ms;
+                else if (K_d == 2u) br.b32_k2[vi] = ms;
+                else br.b32_k3[vi] = ms;
+            }
+
+            cudaGraphExecDestroy(ge_b32);
+            cudaGraphDestroy(g_b32);
+        }
+
+        if (!b32_dyn_ok || !b32_prefix_ok) {
+            fprintf(stderr, "[shortlist] (%s) B=32 dynamic switch (%s) / K=1..3 prefix (%s) FAILED!\n",
+                    quant_name(qm), b32_dyn_ok ? "PASS" : "FAIL", b32_prefix_ok ? "PASS" : "FAIL");
+            all_ok = false;
+        } else {
+            printf("[%s] Dynamic single-graph switch 200058->%u->65536->32768->200058: B=1/Ch16 PASS | B=32(K=1,2,3) PASS | 0-diff in-shortlist+special+Gtok PASS | stoch q(tok) PASS\n",
+                   quant_name(qm), ascii_lim);
+            printf("  B=1 tokens @200058: [%d,%d,%d,%d,%d,%d,%d] | @%u(ascii): [%d,%d,%d,%d,%d,%d,%d] | @65536: [%d,%d,%d,%d,%d,%d,%d] | @32768: [%d,%d,%d,%d,%d,%d,%d]\n",
+                   b1_seq[0][0], b1_seq[0][1], b1_seq[0][2], b1_seq[0][3], b1_seq[0][4], b1_seq[0][5], b1_seq[0][6],
+                   ascii_lim,
+                   b1_seq[1][0], b1_seq[1][1], b1_seq[1][2], b1_seq[1][3], b1_seq[1][4], b1_seq[1][5], b1_seq[1][6],
+                   b1_seq[2][0], b1_seq[2][1], b1_seq[2][2], b1_seq[2][3], b1_seq[2][4], b1_seq[2][5], b1_seq[2][6],
+                   b1_seq[3][0], b1_seq[3][1], b1_seq[3][2], b1_seq[3][3], b1_seq[3][4], b1_seq[3][5], b1_seq[3][6]);
+            fflush(stdout);
+        }
+
+        rows.push_back(br);
+        dspark_free(st);
+        dspark_free(bat);
+    }
+
+    printf("\n=== Permuted Single-Band Shortlist Latency Table (ms, SINGLE CUDA Graph per shape, ZERO re-capture) ===\n");
+    printf("%-6s | %-12s | %10s | %19s | %18s | %18s\n",
+           "Quant", "Shape", "V=200058", "V=ascii (vs full)", "V=65536 (vs full)", "V=32768 (vs full)");
+    printf("       |              |            |   (V=%u)        |                    |\n", reported_ascii_lim);
+    printf("-------+--------------+------------+---------------------+--------------------+--------------------\n");
+    for (const auto& r : rows) {
+        auto print_row = [&](const char* shape, const double v[4]) {
+            printf("%-6s | %-12s | %7.3f ms | %7.3f ms (%5.2fx) | %7.3f ms (%4.2fx) | %7.3f ms (%4.2fx)\n",
+                   quant_name(r.qm), shape,
+                   v[0],
+                   v[1], v[0] / std::max(v[1], 1e-6),
+                   v[2], v[0] / std::max(v[2], 1e-6),
+                   v[3], v[0] / std::max(v[3], 1e-6));
+        };
+        print_row("B=1  K=7 C64", r.b1_k7_c64);
+        print_row("B=1  K=7 C2K", r.b1_k7_c2k);
+        print_row("B=1  Ch16",    r.b1_ch16_c64);
+        print_row("B=32 K=1",     r.b32_k1);
+        print_row("B=32 K=2",     r.b32_k2);
+        print_row("B=32 K=3",     r.b32_k3);
+    }
+
+    cudaFree(d_dbg_logits_lim);
+    cudaFree(d_dbg_logits_full);
+    cudaFree(d_e_out);
+    cudaFree(d_g_out);
+    cudaFree(d_g_pos);
+    cudaFree(d_g_anchors);
+    cudaFree(d_g_slots);
+    cudaFree(d_pool);
+    cudaFree(d_taps_buf);
+    return all_ok;
+}
+
+static void commit_long_deterministic(
+    DSparkState* st,
+    const __nv_bfloat16* d_taps_chunk_buf, /* [4, chunk_len, H] */
+    uint32_t chunk_len,
+    uint32_t H,
+    uint32_t from_pos,
+    uint32_t to_pos,
+    cudaStream_t stream)
+{
+    uint32_t pos = from_pos;
+    while (pos < to_pos) {
+        const uint32_t rem = to_pos - pos;
+        const uint32_t off = (pos / chunk_len * 37u) % (chunk_len / 2u);
+        const uint32_t step = std::min<uint32_t>(rem, chunk_len - off);
+        const __nv_bfloat16* d_taps[4] = {
+            d_taps_chunk_buf + ((size_t)0u * chunk_len + off) * H,
+            d_taps_chunk_buf + ((size_t)1u * chunk_len + off) * H,
+            d_taps_chunk_buf + ((size_t)2u * chunk_len + off) * H,
+            d_taps_chunk_buf + ((size_t)3u * chunk_len + off) * H
+        };
+        dspark_commit_context_tokens(st, d_taps, step, (int32_t)pos, stream);
+        pos += step;
+    }
+}
+
+static void compute_logit_stats(
+    const std::vector<float>& ref,
+    const std::vector<float>& cand,
+    double& out_cos,
+    float& out_max_abs)
+{
+    double dot = 0.0, na = 0.0, nb = 0.0;
+    float mx = 0.0f;
+    const size_t n = std::min(ref.size(), cand.size());
+    for (size_t i = 0; i < n; ++i) {
+        const double a = (double)ref[i];
+        const double b = (double)cand[i];
+        dot += a * b;
+        na  += a * a;
+        nb  += b * b;
+        const float d = fabsf(ref[i] - cand[i]);
+        if (d > mx) mx = d;
+    }
+    out_cos = (na > 0.0 && nb > 0.0) ? (dot / (sqrt(na) * sqrt(nb))) : 0.0;
+    out_max_abs = mx;
+}
+
+static bool run_longctx_fp8kv_parity_and_bench(
+    const std::string& model_dir,
+    const std::vector<DSparkQuantMode>& modes,
+    int32_t anchor,
+    bool quick_mode,
+    const __nv_bfloat16* d_embed,
+    const __nv_bfloat16* d_embed_norm,
+    const __nv_bfloat16* d_unembed,
+    cublasHandle_t cublas,
+    cudaStream_t stream)
+{
+    const uint32_t H = 2304u;
+    const uint32_t V = 200058u;
+    const uint32_t chunk_len = 2048u;
+    constexpr uint32_t kBatchB = 32u;
+
+    /* 36 MiB deterministic taps pool reused cleanly across up to 1M context commits */
+    std::vector<uint16_t> h_taps;
+    fill_deterministic_taps(h_taps, chunk_len, H, 0xfeedfacecafebeefull);
+    __nv_bfloat16* d_taps_chunk = nullptr;
+    if (!check_cuda(cudaMalloc(&d_taps_chunk, h_taps.size() * 2u), "longctx d_taps_chunk")) return false;
+    cudaMemcpyAsync(d_taps_chunk, h_taps.data(), h_taps.size() * 2u, cudaMemcpyHostToDevice, stream);
+
+    /* Packed taps pool for B=32 K=3 parity */
+    std::vector<uint16_t> h_pool;
+    fill_deterministic_taps(h_pool, 2048u, H, 0x9e3779b97f4a7c15ull);
+    __nv_bfloat16* d_pool = nullptr;
+    float* d_logits_bf16 = nullptr;
+    float* d_logits_fp8  = nullptr;
+    int32_t* d_bat_bf16  = nullptr;
+    int32_t* d_bat_fp8   = nullptr;
+    if (!check_cuda(cudaMalloc(&d_pool, h_pool.size() * 2u), "longctx d_pool") ||
+        !check_cuda(cudaMalloc(&d_logits_bf16, (size_t)DSPARK_NUM_DRAFT * V * sizeof(float)), "longctx logits_bf16") ||
+        !check_cuda(cudaMalloc(&d_logits_fp8,  (size_t)DSPARK_NUM_DRAFT * V * sizeof(float)), "longctx logits_fp8") ||
+        !check_cuda(cudaMalloc(&d_bat_bf16, (size_t)kBatchB * DSPARK_BLOCK_SIZE * sizeof(int32_t)), "longctx bat_bf16") ||
+        !check_cuda(cudaMalloc(&d_bat_fp8,  (size_t)kBatchB * DSPARK_BLOCK_SIZE * sizeof(int32_t)), "longctx bat_fp8")) {
+        cudaFree(d_bat_fp8);
+        cudaFree(d_bat_bf16);
+        cudaFree(d_logits_fp8);
+        cudaFree(d_logits_bf16);
+        cudaFree(d_pool);
+        cudaFree(d_taps_chunk);
+        return false;
+    }
+    cudaMemcpyAsync(d_pool, h_pool.data(), h_pool.size() * 2u, cudaMemcpyHostToDevice, stream);
+    cudaStreamSynchronize(stream);
+
+    std::vector<float> h_log_bf16(V);
+    std::vector<float> h_log_fp8(V);
+
+    bool all_ok = true;
+
+    /* =====================================================================
+     * Part 1: FP8-G32 KV vs BF16 KV Parity (C=64, 2K, 32K, 128K + Ch16 + B=32 K=3 + Snapshot)
+     * ===================================================================== */
+    const uint32_t parity_ctxs[4] = {64u, 2048u, 32768u, 131072u};
+    const uint32_t parity_max_ctx = 131072u;
+
+    printf("\n=== Layer-1 Group-32 FP8 KV vs BF16 KV Parity (C=64, 2K, 32K, 128K | B=1 K=7, Ch16, B=32 K=3, Snapshot) ===\n");
+    printf("%-6s | %7s | %8s | %8s | %11s | %10s | %s\n",
+           "Quant", "Ctx", "B1 K=7", "Ch16", "Step0 Cos", "MaxAbs", "Snapshot RT");
+    printf("-------+---------+----------+----------+-------------+------------+------------\n");
+
+    for (DSparkQuantMode qm : modes) {
+        uint64_t vram_bf16 = 0, vram_fp8 = 0;
+        const auto t_l0 = std::chrono::steady_clock::now();
+        DSparkState* st_bf16 = dspark_load_ex(model_dir.c_str(), qm, true, parity_max_ctx,
+                                              d_embed, d_embed_norm, d_unembed, cublas, stream, &vram_bf16, false);
+        const double load_bf16_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_l0).count();
+        const auto t_l1 = std::chrono::steady_clock::now();
+        DSparkState* st_fp8  = dspark_load_ex(model_dir.c_str(), qm, true, parity_max_ctx,
+                                              d_embed, d_embed_norm, d_unembed, cublas, stream, &vram_fp8, true);
+        const double load_fp8_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_l1).count();
+        if (!st_bf16 || !st_fp8 || dspark_is_kv_fp8(st_bf16) || !dspark_is_kv_fp8(st_fp8)) {
+            fprintf(stderr, "[longctx] load failed for %s\n", quant_name(qm));
+            dspark_free(st_bf16);
+            dspark_free(st_fp8);
+            all_ok = false;
+            continue;
+        }
+
+        uint32_t cur_pos = 0u;
+        for (int ci = 0; ci < 4; ++ci) {
+            const uint32_t C = parity_ctxs[ci];
+            commit_long_deterministic(st_bf16, d_taps_chunk, chunk_len, H, cur_pos, C, stream);
+            commit_long_deterministic(st_fp8,  d_taps_chunk, chunk_len, H, cur_pos, C, stream);
+            cur_pos = C;
+
+            int32_t tok_bf16[DSPARK_NUM_DRAFT] = {}, tok_fp8[DSPARK_NUM_DRAFT] = {};
+            int32_t ch_bf16[DSPARK_CHAINED_BLOCK_SIZE] = {}, ch_fp8[DSPARK_CHAINED_BLOCK_SIZE] = {};
+            dspark_draft_block(st_bf16, anchor, (int32_t)C, stream);
+            dspark_copy_drafts_to_host(st_bf16, tok_bf16, stream);
+            dspark_draft_block(st_fp8, anchor, (int32_t)C, stream);
+            dspark_copy_drafts_to_host(st_fp8, tok_fp8, stream);
+
+            dspark_draft_block_chained16(st_bf16, anchor, (int32_t)C, stream);
+            dspark_copy_chained16_to_host(st_bf16, ch_bf16, stream);
+            dspark_draft_block_chained16(st_fp8, anchor, (int32_t)C, stream);
+            dspark_copy_chained16_to_host(st_fp8, ch_fp8, stream);
+
+            DSparkDebugOutputs dbg_b{}, dbg_f{};
+            dbg_b.d_logits = d_logits_bf16;
+            dbg_f.d_logits = d_logits_fp8;
+            dspark_draft_block_debug(st_bf16, anchor, (int32_t)C, dbg_b, stream);
+            dspark_draft_block_debug(st_fp8,  anchor, (int32_t)C, dbg_f, stream);
+            cudaMemcpyAsync(h_log_bf16.data(), d_logits_bf16, V * sizeof(float), cudaMemcpyDeviceToHost, stream);
+            cudaMemcpyAsync(h_log_fp8.data(),  d_logits_fp8,  V * sizeof(float), cudaMemcpyDeviceToHost, stream);
+            cudaStreamSynchronize(stream);
+
+            int m_k7 = 0, m_ch = 0;
+            for (uint32_t k = 0u; k < DSPARK_NUM_DRAFT; ++k) {
+                if (tok_bf16[k] == tok_fp8[k]) ++m_k7;
+            }
+            for (uint32_t k = 0u; k < DSPARK_CHAINED_NUM_DRAFT; ++k) {
+                if (ch_bf16[1u + k] == ch_fp8[1u + k]) ++m_ch;
+            }
+            double cos_sim = 0.0;
+            float max_abs = 0.0f;
+            compute_logit_stats(h_log_bf16, h_log_fp8, cos_sim, max_abs);
+            if (cos_sim < 0.999) {
+                fprintf(stderr, "[longctx] (%s) C=%u low cosine_sim=%.6f\n", quant_name(qm), C, cos_sim);
+                all_ok = false;
+            }
+
+            const char* snap_str = "-";
+            if (C == 32768u) {
+                const size_t snap_nb = dspark_snapshot_bytes(st_fp8);
+                std::vector<uint8_t> h_snap(snap_nb, 0u);
+                dspark_save_slot_snapshot(st_fp8, 0u, h_snap.data(), stream);
+                cudaStreamSynchronize(stream);
+                dspark_reset(st_fp8, stream);
+                commit_long_deterministic(st_fp8, d_taps_chunk, chunk_len, H, 0u, 64u, stream);
+                dspark_restore_slot_snapshot(st_fp8, 0u, h_snap.data(), (int32_t)C, stream);
+                int32_t tok_rt[DSPARK_NUM_DRAFT] = {};
+                dspark_draft_block(st_fp8, anchor, (int32_t)C, stream);
+                dspark_copy_drafts_to_host(st_fp8, tok_rt, stream);
+                cudaStreamSynchronize(stream);
+                int rt_match = 0;
+                for (uint32_t k = 0u; k < DSPARK_NUM_DRAFT; ++k) {
+                    if (tok_rt[k] == tok_fp8[k]) ++rt_match;
+                }
+                snap_str = (rt_match == 7) ? "7/7 EXACT" : "FAIL";
+                if (rt_match != 7) all_ok = false;
+            }
+
+            printf("%-6s | %7u |    %d/7   |   %2d/15  |  %.8f | %10.5f | %s\n",
+                   quant_name(qm), C, m_k7, m_ch, cos_sim, max_abs, snap_str);
+            fflush(stdout);
+        }
+
+        printf("  [%s @ max_ctx=128K] load: BF16-KV=%.1f ms (%.1f MiB) | FP8-KV=%.1f ms (%.1f MiB, saved %.1f MiB)\n",
+               quant_name(qm), load_bf16_ms, (double)vram_bf16 / (1024.0 * 1024.0),
+               load_fp8_ms, (double)vram_fp8 / (1024.0 * 1024.0),
+               (double)(vram_bf16 - vram_fp8) / (1024.0 * 1024.0));
+
+        dspark_free(st_bf16);
+        dspark_free(st_fp8);
+
+        /* Batched B=32 K=3 parity (kv_fp8=true vs kv_fp8=false) + c32 @ 16K VRAM savings check */
+        uint64_t b_vram_bf16 = 0, b_vram_fp8 = 0;
+        const uint32_t bat_ctx_cap = 16384u;
+        DSparkState* bat_bf16 = dspark_load_batched_ex(model_dir.c_str(), qm, true, bat_ctx_cap, kBatchB,
+                                                       d_embed, d_embed_norm, d_unembed, cublas, stream, &b_vram_bf16, false);
+        DSparkState* bat_fp8  = dspark_load_batched_ex(model_dir.c_str(), qm, true, bat_ctx_cap, kBatchB,
+                                                       d_embed, d_embed_norm, d_unembed, cublas, stream, &b_vram_fp8, true);
+        if (!bat_bf16 || !bat_fp8) {
+            fprintf(stderr, "[longctx] batched load failed for %s\n", quant_name(qm));
+            dspark_free(bat_bf16);
+            dspark_free(bat_fp8);
+            all_ok = false;
+            continue;
+        }
+        uint32_t slot_ids[kBatchB];
+        int32_t  anchors[kBatchB];
+        int32_t  pos_b[kBatchB];
+        for (uint32_t b = 0u; b < kBatchB; ++b) {
+            slot_ids[b] = (b * 5u + 1u) % kBatchB;
+            anchors[b]  = 42 + (int32_t)(b * 733u);
+            pos_b[b]    = (int32_t)(64u + b * 60u); /* 64 .. 1924 */
+            dspark_commit_context_tokens_packed_slot(bat_bf16, slot_ids[b], d_pool, (uint32_t)pos_b[b], 0, stream);
+            dspark_commit_context_tokens_packed_slot(bat_fp8,  slot_ids[b], d_pool, (uint32_t)pos_b[b], 0, stream);
+        }
+        dspark_draft_block_batch_k(bat_bf16, kBatchB, 3u, slot_ids, anchors, pos_b, d_bat_bf16, stream);
+        dspark_draft_block_batch_k(bat_fp8,  kBatchB, 3u, slot_ids, anchors, pos_b, d_bat_fp8,  stream);
+        std::vector<int32_t> hb_bf16((size_t)kBatchB * DSPARK_BLOCK_SIZE);
+        std::vector<int32_t> hb_fp8((size_t)kBatchB * DSPARK_BLOCK_SIZE);
+        cudaMemcpyAsync(hb_bf16.data(), d_bat_bf16, hb_bf16.size() * sizeof(int32_t), cudaMemcpyDeviceToHost, stream);
+        cudaMemcpyAsync(hb_fp8.data(),  d_bat_fp8,  hb_fp8.size() * sizeof(int32_t),  cudaMemcpyDeviceToHost, stream);
+        cudaStreamSynchronize(stream);
+        int bm = 0;
+        for (uint32_t b = 0u; b < kBatchB; ++b) {
+            for (uint32_t k = 0u; k < 3u; ++k) {
+                if (hb_bf16[b * DSPARK_BLOCK_SIZE + 1u + k] == hb_fp8[b * DSPARK_BLOCK_SIZE + 1u + k]) ++bm;
+            }
+        }
+        printf("  [%s B=32 K=3 @ max_ctx=16K] match=%d/96 (%.1f%%) | VRAM: BF16=%.1f MiB vs FP8=%.1f MiB (saved %.1f MiB / %.2f GiB)\n",
+               quant_name(qm), bm, 100.0 * bm / 96.0,
+               (double)b_vram_bf16 / (1024.0 * 1024.0), (double)b_vram_fp8 / (1024.0 * 1024.0),
+               (double)(b_vram_bf16 - b_vram_fp8) / (1024.0 * 1024.0),
+               (double)(b_vram_bf16 - b_vram_fp8) / (1024.0 * 1024.0 * 1024.0));
+        fflush(stdout);
+        dspark_free(bat_bf16);
+        dspark_free(bat_fp8);
+    }
+
+    /* =====================================================================
+     * Part 2: Long-Context Latency & Bandwidth Table (NVFP4 B=1 K=7 up to 1M!)
+     * ===================================================================== */
+    const uint32_t all_ctxs[7] = {64u, 2048u, 32768u, 131072u, 262144u, 524288u, 1048576u};
+    const int n_ctxs = quick_mode ? 4 : 7;
+    const uint32_t sweep_max_ctx = all_ctxs[n_ctxs - 1];
+    const DSparkQuantMode sweep_qm = (modes.size() == 1u) ? modes[0] : DSPARK_QUANT_NVFP4;
+    const int warmup = quick_mode ? 2 : 5;
+    const int iters  = quick_mode ? 4 : 15;
+
+    double bf16_full_ms[7]  = {}, bf16_ascii_ms[7] = {};
+    double fp8_full_ms[7]   = {}, fp8_ascii_ms[7]  = {};
+    uint64_t vram_1m_bf16 = 0, vram_1m_fp8 = 0;
+    double load_1m_bf16_ms = 0.0, load_1m_fp8_ms = 0.0;
+    uint32_t ascii_lim_rep = 0u;
+
+    auto run_sweep = [&](bool use_fp8, uint64_t& out_vram, double& out_load_ms,
+                         double out_full[7], double out_ascii[7]) -> bool {
+        const auto t0 = std::chrono::steady_clock::now();
+        DSparkState* st = dspark_load_ex(model_dir.c_str(), sweep_qm, true, sweep_max_ctx,
+                                         d_embed, d_embed_norm, d_unembed, cublas, stream, &out_vram, use_fp8);
+        out_load_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        if (!st) return false;
+        const uint32_t alim = dspark_ascii_vocab_limit(st);
+        ascii_lim_rep = alim;
+        uint32_t cur_pos = 0u;
+        for (int ci = 0; ci < n_ctxs; ++ci) {
+            const uint32_t C = all_ctxs[ci];
+            commit_long_deterministic(st, d_taps_chunk, chunk_len, H, cur_pos, C, stream);
+            cur_pos = C;
+            cudaStreamSynchronize(stream);
+
+            dspark_set_vocab_limit(st, V, stream);
+            out_full[ci] = bench_draft_ms(st, anchor, (int32_t)C, warmup, iters, stream);
+
+            dspark_set_vocab_limit(st, alim, stream);
+            out_ascii[ci] = bench_draft_ms(st, anchor, (int32_t)C, warmup, iters, stream);
+        }
+        dspark_free(st);
+        return true;
+    };
+
+    if (!run_sweep(false, vram_1m_bf16, load_1m_bf16_ms, bf16_full_ms, bf16_ascii_ms) ||
+        !run_sweep(true,  vram_1m_fp8,  load_1m_fp8_ms,  fp8_full_ms,  fp8_ascii_ms)) {
+        fprintf(stderr, "[longctx] sweep failed\n");
+        all_ok = false;
+    } else {
+        const double saved_gib = (double)(vram_1m_bf16 - vram_1m_fp8) / (1024.0 * 1024.0 * 1024.0);
+        const double l1_bf16_gib = (double)sweep_max_ctx * 8.0 * 128.0 * 2.0 * 2.0 / (1024.0 * 1024.0 * 1024.0);
+        const double l1_fp8_gib  = (double)sweep_max_ctx * 8.0 * (128.0 + 8.0) * 2.0 / (1024.0 * 1024.0 * 1024.0);
+        printf("\n=== Long-Context B=1 K=7 %s Latency & Bandwidth Table (max_ctx=%u) ===\n",
+               quant_name(sweep_qm), sweep_max_ctx);
+        printf("Total VRAM: BF16-KV=%.2f MiB (%.2f GiB) | FP8-G32-KV=%.2f MiB (%.2f GiB) | Saved=%.2f GiB (L1 KV: %.3f -> %.3f GiB, -%.1f%%)\n",
+               (double)vram_1m_bf16 / (1024.0 * 1024.0), (double)vram_1m_bf16 / (1024.0 * 1024.0 * 1024.0),
+               (double)vram_1m_fp8  / (1024.0 * 1024.0), (double)vram_1m_fp8  / (1024.0 * 1024.0 * 1024.0),
+               saved_gib, l1_bf16_gib, l1_fp8_gib, 100.0 * (1.0 - l1_fp8_gib / l1_bf16_gib));
+        printf("Load time (FP32 fold): BF16-KV=%.1f ms | FP8-G32-KV=%.1f ms\n", load_1m_bf16_ms, load_1m_fp8_ms);
+
+        auto print_table = [&](const char* label, const double b_ms[7], const double f_ms[7]) {
+            printf("\n--- %s ---\n", label);
+            printf("%8s | %10s | %10s | %7s | %12s | %12s\n",
+                   "Context", "BF16-KV", "FP8-G32-KV", "Speedup", "BF16 GB/s*", "FP8 GB/s*");
+            printf("---------+------------+------------+---------+--------------+--------------\n");
+            for (int ci = 0; ci < n_ctxs; ++ci) {
+                const uint32_t C = all_ctxs[ci];
+                const double sp = b_ms[ci] / std::max(f_ms[ci], 1e-6);
+                const double b_bytes = (double)C * 8.0 * 128.0 * 2.0 * 2.0; /* K+V BF16 */
+                const double f_bytes = (double)C * 8.0 * (128.0 + 8.0) * 2.0; /* K+V FP8+scales */
+                const double b_dt = b_ms[ci] - b_ms[0];
+                const double f_dt = f_ms[ci] - f_ms[0];
+                if (ci >= 2 && b_dt > 0.05 && f_dt > 0.05) {
+                    const double b_gbs = (b_bytes / 1e9) / (b_dt / 1e3);
+                    const double f_gbs = (f_bytes / 1e9) / (f_dt / 1e3);
+                    printf("%8u | %7.3f ms | %7.3f ms |  %5.2fx | %8.1f GB/s | %8.1f GB/s\n",
+                           C, b_ms[ci], f_ms[ci], sp, b_gbs, f_gbs);
+                } else {
+                    printf("%8u | %7.3f ms | %7.3f ms |  %5.2fx | %12s | %12s\n",
+                           C, b_ms[ci], f_ms[ci], sp, "-", "-");
+                }
+            }
+        };
+
+        char lbl_ascii[128];
+        snprintf(lbl_ascii, sizeof(lbl_ascii), "V=%u (ascii shortlist)", ascii_lim_rep);
+        print_table(lbl_ascii, bf16_ascii_ms, fp8_ascii_ms);
+        print_table("V=200058 (full vocab)", bf16_full_ms, fp8_full_ms);
+        printf("(* GB/s estimated from Layer-1 delta time draft_ms(C) - draft_ms(64))\n");
+    }
+
+    cudaFree(d_bat_fp8);
+    cudaFree(d_bat_bf16);
+    cudaFree(d_logits_fp8);
+    cudaFree(d_logits_bf16);
+    cudaFree(d_pool);
+    cudaFree(d_taps_chunk);
+    return all_ok;
+}
+
 } /* anonymous namespace */
 
 int main(int argc, char** argv) {
@@ -863,6 +1804,9 @@ int main(int argc, char** argv) {
     uint32_t ctx_len = 64u;
     int32_t  anchor  = 42;
     uint32_t max_ctx = 4096u;
+    uint32_t vocab_limit = 0u; /* 0 = full unpadded_vocab_size (200058) */
+    bool     quick_mode  = false;
+    bool     kv_fp8      = false;
 
     for (int i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "--model-dir") == 0 && i + 1 < argc) model_dir = argv[++i];
@@ -873,6 +1817,12 @@ int main(int argc, char** argv) {
         else if (strcmp(argv[i], "--ctx-len") == 0 && i + 1 < argc) ctx_len = (uint32_t)strtoul(argv[++i], nullptr, 10);
         else if (strcmp(argv[i], "--anchor") == 0 && i + 1 < argc) anchor = (int32_t)strtol(argv[++i], nullptr, 10);
         else if (strcmp(argv[i], "--max-ctx") == 0 && i + 1 < argc) max_ctx = (uint32_t)strtoul(argv[++i], nullptr, 10);
+        else if (strcmp(argv[i], "--vocab-limit") == 0 && i + 1 < argc) {
+            const char* vs = argv[++i];
+            vocab_limit = (strcmp(vs, "ascii") == 0) ? kVocabLimitAscii : (uint32_t)strtoul(vs, nullptr, 10);
+        }
+        else if (strcmp(argv[i], "--quick") == 0) quick_mode = true;
+        else if (strcmp(argv[i], "--kv-fp8") == 0) kv_fp8 = true;
     }
 
     cudaStream_t stream = nullptr;
@@ -913,11 +1863,13 @@ int main(int argc, char** argv) {
 
         uint64_t vram = 0;
         const uint32_t eff_max_ctx = std::max<uint32_t>(max_ctx, ctx_len + 64u);
-        DSparkState* st = dspark_load(model_dir.c_str(), qm, true, eff_max_ctx,
-                                      d_embed, d_embed_norm, d_unembed, cublas, stream, &vram);
+        DSparkState* st = dspark_load_ex(model_dir.c_str(), qm, true, eff_max_ctx,
+                                         d_embed, d_embed_norm, d_unembed, cublas, stream, &vram, kv_fp8);
         if (!st) return 1;
-        printf("[test_dspark] Loaded DSpark (%s), VRAM = %.2f MiB, ctx_len = %u, anchor = %d\n",
-               quant_name(qm), (double)vram / (1024.0 * 1024.0), ctx_len, anchor);
+        if (vocab_limit > 0u) dspark_set_vocab_limit(st, resolve_vocab_limit(st, vocab_limit), stream);
+        printf("[test_dspark] Loaded DSpark (%s), VRAM = %.2f MiB, ctx_len = %u, anchor = %d, vocab_limit = %u (ascii=%u, perm=%s)\n",
+               quant_name(qm), (double)vram / (1024.0 * 1024.0), ctx_len, anchor, dspark_get_vocab_limit(st),
+               dspark_ascii_vocab_limit(st), dspark_has_vocab_perm(st) ? "true" : "false");
 
         /* Load or generate taps [4, ctx_len, H] BF16 */
         std::vector<uint8_t> taps_bytes;
@@ -1032,8 +1984,50 @@ int main(int argc, char** argv) {
             }
             modes.push_back(qm);
         }
-        if (!run_batch_parity_and_bench(model_dir, modes, max_ctx, d_embed, d_embed_norm, d_unembed, cublas, stream)) {
+        if (!run_batch_parity_and_bench(model_dir, modes, max_ctx, vocab_limit, kv_fp8, d_embed, d_embed_norm, d_unembed, cublas, stream)) {
             fprintf(stderr, "[test_dspark] BATCH PARITY FAILED!\n");
+            cudaFree(d_embed);
+            cudaFree(d_embed_norm);
+            cudaFree(d_unembed);
+            cublasDestroy(cublas);
+            cudaStreamDestroy(stream);
+            return 2;
+        }
+    } else if (mode == "shortlist") {
+        std::vector<DSparkQuantMode> modes;
+        if (quant_str == "all") {
+            modes = {DSPARK_QUANT_BF16, DSPARK_QUANT_FP8, DSPARK_QUANT_NVFP4};
+        } else {
+            DSparkQuantMode qm = DSPARK_QUANT_BF16;
+            if (!parse_quant(quant_str.c_str(), qm)) {
+                fprintf(stderr, "[test_dspark] invalid --quant %s\n", quant_str.c_str());
+                return 1;
+            }
+            modes.push_back(qm);
+        }
+        if (!run_shortlist_parity_and_bench(model_dir, modes, max_ctx, anchor, quick_mode, kv_fp8, d_embed, d_embed_norm, d_unembed, cublas, stream)) {
+            fprintf(stderr, "[test_dspark] SHORTLIST PARITY FAILED!\n");
+            cudaFree(d_embed);
+            cudaFree(d_embed_norm);
+            cudaFree(d_unembed);
+            cublasDestroy(cublas);
+            cudaStreamDestroy(stream);
+            return 2;
+        }
+    } else if (mode == "longctx") {
+        std::vector<DSparkQuantMode> modes;
+        if (quant_str == "all") {
+            modes = {DSPARK_QUANT_BF16, DSPARK_QUANT_FP8, DSPARK_QUANT_NVFP4};
+        } else {
+            DSparkQuantMode qm = DSPARK_QUANT_BF16;
+            if (!parse_quant(quant_str.c_str(), qm)) {
+                fprintf(stderr, "[test_dspark] invalid --quant %s\n", quant_str.c_str());
+                return 1;
+            }
+            modes.push_back(qm);
+        }
+        if (!run_longctx_fp8kv_parity_and_bench(model_dir, modes, anchor, quick_mode, d_embed, d_embed_norm, d_unembed, cublas, stream)) {
+            fprintf(stderr, "[test_dspark] LONGCTX FP8-KV PARITY/BENCH FAILED!\n");
             cudaFree(d_embed);
             cudaFree(d_embed_norm);
             cudaFree(d_unembed);
@@ -1069,7 +2063,7 @@ int main(int argc, char** argv) {
             d_taps_buf + (size_t)3u * C_long * H
         };
 
-        printf("\n=== Inkling-2-Mini DSpark GB10 Standalone Benchmark ===\n");
+        printf("\n=== Inkling-2-Mini DSpark GB10 Standalone Benchmark (kv_fp8=%s) ===\n", kv_fp8 ? "true" : "false");
         printf("%-6s | %8s | %8s | %11s | %11s | %10s | %10s | %s\n",
                "Mode", "Load(s)", "VRAM(MB)", "Draft@C=64", "Draft@C=2K", "Commit(1)", "Commit(8)", "Draft@C=64 Tokens");
         printf("-------+----------+----------+-------------+-------------+------------+------------+----------------------------------\n");
@@ -1081,9 +2075,10 @@ int main(int argc, char** argv) {
         for (DSparkQuantMode qm : modes) {
             const auto t0 = std::chrono::steady_clock::now();
             uint64_t vram = 0;
-            DSparkState* st = dspark_load(model_dir.c_str(), qm, true, std::max<uint32_t>(max_ctx, 4096u),
-                                          d_embed, d_embed_norm, d_unembed, cublas, stream, &vram);
+            DSparkState* st = dspark_load_ex(model_dir.c_str(), qm, true, std::max<uint32_t>(max_ctx, 4096u),
+                                             d_embed, d_embed_norm, d_unembed, cublas, stream, &vram, kv_fp8);
             if (!st) return 1;
+            if (vocab_limit > 0u) dspark_set_vocab_limit(st, resolve_vocab_limit(st, vocab_limit), stream);
             const double load_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
 
             /* Commit C = 64 */
@@ -1193,8 +2188,17 @@ int main(int argc, char** argv) {
         }
         cudaFree(d_taps_buf);
         if (mode == "all") {
-            if (!run_batch_parity_and_bench(model_dir, modes, max_ctx, d_embed, d_embed_norm, d_unembed, cublas, stream)) {
+            if (!run_batch_parity_and_bench(model_dir, modes, max_ctx, vocab_limit, kv_fp8, d_embed, d_embed_norm, d_unembed, cublas, stream)) {
                 fprintf(stderr, "[test_dspark] BATCH PARITY FAILED!\n");
+                cudaFree(d_embed);
+                cudaFree(d_embed_norm);
+                cudaFree(d_unembed);
+                cublasDestroy(cublas);
+                cudaStreamDestroy(stream);
+                return 2;
+            }
+            if (!run_shortlist_parity_and_bench(model_dir, modes, max_ctx, anchor, quick_mode, kv_fp8, d_embed, d_embed_norm, d_unembed, cublas, stream)) {
+                fprintf(stderr, "[test_dspark] SHORTLIST PARITY FAILED!\n");
                 cudaFree(d_embed);
                 cudaFree(d_embed_norm);
                 cudaFree(d_unembed);

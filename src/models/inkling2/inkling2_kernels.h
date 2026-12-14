@@ -67,6 +67,15 @@ void launch_message_gate_prep(const float* d_h,
                               uint32_t M,
                               cudaStream_t stream);
 
+/* Fused MessageGate prep (RMSNorm [h; m]) + c.down ([64, 4608]) -> d_z [M, 64] FP32.
+ * Eliminates d_cat_normed DRAM R/W and 1 kernel launch per call (48-SM Split-K TC for M <= 16). */
+void launch_message_gate_fused(const float* d_h,
+                               const float* d_m,
+                               const __nv_bfloat16* d_w_down, /* [64, 4608] BF16 */
+                               float* d_z,                    /* [M, 64] FP32 */
+                               uint32_t M,
+                               cudaStream_t stream);
+
 void launch_message_gate_apply(const float* d_h,
                                const float* d_m,
                                const float* d_z,           /* [M, 64] FP32 */

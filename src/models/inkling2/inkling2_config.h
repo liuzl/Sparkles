@@ -76,18 +76,31 @@ enum Inkling2DSparkQuant : uint8_t {
     INK2_DSPARK_NVFP4 = 2u
 };
 
+enum Inkling2DraftVocabMode : uint8_t {
+    INK2_DRAFT_VOCAB_AUTO  = 0u, /* Permuted ASCII+special shortlist (103343) + automatic per-slot OOV escalation */
+    INK2_DRAFT_VOCAB_ASCII = 1u, /* Explicit alias for permuted ASCII+special shortlist (103343) + OOV escalation */
+    INK2_DRAFT_VOCAB_65536 = 2u, /* 65536 permuted shortlist + automatic per-slot OOV escalation to full 200058 */
+    INK2_DRAFT_VOCAB_32768 = 3u, /* 32768 permuted shortlist + automatic per-slot OOV escalation to full 200058 */
+    INK2_DRAFT_VOCAB_FULL  = 4u  /* Always full unpadded 200058 (bypasses gating) */
+};
+
 struct Inkling2RuntimeOptions {
-    uint32_t                 max_batch      = 1u;
-    uint32_t                 max_ctx        = 16384u;
-    uint32_t                 prefill_chunk  = 1024u;
-    bool                     paged_kv       = false;
-    uint32_t                 kv_pool_pages  = 0u;
-    bool                     use_cuda_graph = true;
-    bool                     kv_fp8         = false; /* Phase 0B default BF16 for exact parity */
-    Inkling2DenseMode        dense_mode     = INK2_DENSE_BF16;
-    bool                     use_dspark     = false;
-    Inkling2DSparkQuant      dspark_quant   = INK2_DSPARK_FP8;
-    bool                     use_suffix     = true;
+    uint32_t                 max_batch         = 1u;
+    uint32_t                 max_ctx           = 16384u;
+    uint32_t                 prefill_chunk     = 1024u;
+    bool                     paged_kv          = false;
+    uint32_t                 kv_pool_pages     = 0u;
+    bool                     use_cuda_graph    = true;
+    bool                     kv_fp8            = false; /* Phase 0B default BF16 for exact parity */
+    Inkling2DenseMode        dense_mode        = INK2_DENSE_BF16;
+    bool                     use_dspark        = false;
+    Inkling2DSparkQuant      dspark_quant      = INK2_DSPARK_FP8;
+    Inkling2DraftVocabMode   draft_vocab_mode  = INK2_DRAFT_VOCAB_AUTO;
+    uint32_t                 draft_vocab_limit = 0u;    /* 0 = use dspark_ascii_vocab_limit(dspark) */
+    bool                     draft_vocab_auto  = true;
+    bool                     use_suffix        = true;
+    bool                     enable_vision     = false; /* true by default in server backend; false in standalone CLI */
+    bool                     vision_fp8        = false; /* opt-in sensitivity-protected FP8 ViT (L8..22 + proj_in) */
     std::vector<std::string> steering_vec_paths; /* Up to 8 preloaded .svec files (num_layers=48, H=2304) */
 };
 
@@ -113,8 +126,17 @@ Inkling2DenseMode   inkling2_engine_dense_mode(const Inkling2Engine* eng);
 const char*         inkling2_dense_mode_name(Inkling2DenseMode mode);
 bool                inkling2_engine_has_dspark(const Inkling2Engine* eng);
 bool                inkling2_engine_use_suffix(const Inkling2Engine* eng);
-Inkling2DSparkQuant inkling2_engine_dspark_quant(const Inkling2Engine* eng);
-const char*         inkling2_dspark_quant_name(Inkling2DSparkQuant q);
+Inkling2DSparkQuant    inkling2_engine_dspark_quant(const Inkling2Engine* eng);
+bool                   inkling2_engine_dspark_kv_fp8(const Inkling2Engine* eng);
+const char*            inkling2_dspark_quant_name(Inkling2DSparkQuant q);
+Inkling2DraftVocabMode inkling2_engine_draft_vocab_mode(const Inkling2Engine* eng);
+const char*            inkling2_draft_vocab_mode_name(Inkling2DraftVocabMode mode);
+uint32_t               inkling2_engine_draft_vocab_base_limit(const Inkling2Engine* eng);
+uint32_t               inkling2_engine_draft_vocab_active_limit(const Inkling2Engine* eng);
+uint64_t               inkling2_engine_draft_vocab_escalations(const Inkling2Engine* eng);
+bool                   inkling2_engine_has_vision(const Inkling2Engine* eng);
+bool                   inkling2_engine_vision_is_fp8(const Inkling2Engine* eng);
+size_t                 inkling2_engine_vision_vram_bytes(const Inkling2Engine* eng);
 bool                inkling2_engine_dspark_slot0_valid(const Inkling2Engine* eng);
 bool                inkling2_engine_dspark_slot_valid(const Inkling2Engine* eng, uint32_t sess);
 bool                inkling2_engine_warmup_serving_graphs(Inkling2Engine* eng, double* out_warmup_ms);
@@ -177,6 +199,18 @@ bool inkling2_engine_prefill_chunk_ex(Inkling2Engine* eng,
                                       const Inkling2SamplingParams* sampling,
                                       int32_t* next_token_out,
                                       bool init_spec_slot0);
+
+bool inkling2_engine_prefill_chunk_multimodal(Inkling2Engine* eng,
+                                              uint32_t sess,
+                                              const int32_t* tokens,
+                                              uint32_t T,
+                                              const sparkles::ImageSpanPayload* images,
+                                              uint32_t num_images,
+                                              uint32_t prompt_tok_offset,
+                                              bool compute_next_token,
+                                              const Inkling2SamplingParams* sampling,
+                                              int32_t* next_token_out,
+                                              bool init_spec_slot0);
 
 bool inkling2_engine_prefill_ragged(Inkling2Engine* eng,
                                     uint32_t n_items,

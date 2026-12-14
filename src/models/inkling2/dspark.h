@@ -10,7 +10,7 @@
  *   - DFlare 4-tap softmax fusion (`fuse_weight [4, 4]`) + plain-w RMSNorm
  *   - 3-layer Block-8 bidirectional draft transformer (layers 0,2 local W=1024;
  *     layer 1 full context; GQA 24/8, D=128, NeoX RoPE theta=1e6, SwiGLU I=9216)
- *   - 1-gate Markov RNN head (`markov_rank=256`) with load-time FP64 folded
+ *   - 1-gate Markov RNN head (`markov_rank=256`) with load-time FP32 folded
  *     unembed (`F = U @ hidden_out.weight`, `d = U @ hidden_out.bias`)
  *   - Supports exact BF16, on-load FP8_ROW, and on-load NVFP4 drafter modes
  *   - Full CUDA Graph capture for 7-token `draft_block()` cycles
@@ -31,6 +31,7 @@ static constexpr uint32_t DSPARK_NUM_LAYERS         = 3u;
 static constexpr uint32_t DSPARK_MAX_COMMIT_STRIDE  = 16u; /* max tap_stride / accept_len for K_ver <= 16 */
 static constexpr uint32_t DSPARK_CHAINED_BLOCK_SIZE = 16u; /* anchor + 15 chained draft tokens */
 static constexpr uint32_t DSPARK_CHAINED_NUM_DRAFT  = 15u; /* 7 (block 1) + 8 (block 2) */
+static constexpr uint32_t DSPARK_SPECIAL_TAIL_START = 199998u; /* 60 special/control tokens [199998..200057] */
 
 enum DSparkQuantMode : uint32_t {
     DSPARK_QUANT_BF16  = 0u,
@@ -93,7 +94,7 @@ struct DSparkState;
  *   - d_target_embed_norm : [hidden_size] BF16             (model.llm.embed_norm.weight)
  *   - d_target_unembed    : [unpadded_vocab_size, hidden_size] BF16 (model.llm.unembed.weight[:200058])
  *
- * Folds F = U @ hidden_out.weight and d = U @ hidden_out.bias in FP64 on load,
+ * Folds F = U @ hidden_out.weight and d = U @ hidden_out.bias in exact FP32 on load,
  * optionally quantizes drafter projections + U_draft + F_draft to FP8 or NVFP4,
  * and captures the full 7-token draft_block() CUDA Graph when use_cuda_graph is true.
  */
@@ -109,6 +110,20 @@ DSparkState* dspark_load(
     cudaStream_t stream,
     uint64_t* out_gpu_bytes = nullptr);
 
+/* Extended single-slot loader with opt-in Layer-1 Group-32 FP8 E4M3 KV cache (`kv_fp8`). */
+DSparkState* dspark_load_ex(
+    const char* model_dir,
+    DSparkQuantMode quant_mode,
+    bool use_cuda_graph,
+    uint32_t max_ctx,
+    const __nv_bfloat16* d_target_embed,
+    const __nv_bfloat16* d_target_embed_norm,
+    const __nv_bfloat16* d_target_unembed,
+    cublasHandle_t cublas,
+    cudaStream_t stream,
+    uint64_t* out_gpu_bytes,
+    bool kv_fp8);
+
 void dspark_free(DSparkState* st);
 
 /* Reset context length and f_rnn state for a fresh sequence. */
@@ -117,6 +132,26 @@ void dspark_reset(DSparkState* st, cudaStream_t stream);
 const DSparkConfig& dspark_config(const DSparkState* st);
 DSparkQuantMode     dspark_quant_mode(const DSparkState* st);
 uint64_t            dspark_gpu_bytes(const DSparkState* st);
+bool                dspark_is_kv_fp8(const DSparkState* st);
+
+/* Dynamic zero-extra-graph single-band vocabulary shortlist API:
+ * At load time, DSpark permutes its output head rows (U_draft, F_draft, d_draft) into a
+ * deterministic bijection `rank -> orig_tok_id` built from `<model_dir>/tokenizer.json`:
+ *   - Ranks [0 .. 60)                     : all 60 special/control tokens [199998..200057]
+ *   - Ranks [60 .. ascii_vocab_limit)     : all ASCII/space/newline/tab tokens sorted by
+ *                                           Len3+Interleaved priority (103,343 total on Inkling-2-Mini)
+ *   - Ranks [ascii_vocab_limit .. V)      : non-ASCII tokens in original ID order
+ * Setting `v_limit` restricts DSpark unembed & Markov argmax to the single contiguous prefix
+ * [0, v_limit) via a fixed-address device scalar read inside captured CUDA Graphs (ZERO re-capture,
+ * ZERO extra VRAM), while always outputting original token IDs.
+ * Default v_limit = unpadded_vocab_size (200058, 100% bit-exact with unpermuted full-vocab). */
+uint32_t*       dspark_vocab_limit_device_ptr(DSparkState* st);
+bool            dspark_set_vocab_limit(DSparkState* st, uint32_t v_limit, cudaStream_t stream);
+uint32_t        dspark_get_vocab_limit(const DSparkState* st);
+uint32_t        dspark_ascii_vocab_limit(const DSparkState* st);
+uint32_t        dspark_tok_to_rank(const DSparkState* st, int32_t tok_id);
+const uint32_t* dspark_tok_to_rank_table(const DSparkState* st);
+bool            dspark_has_vocab_perm(const DSparkState* st);
 
 /* Project & append `count` committed target tokens starting at `start_pos` into
  * DSpark's context KV caches (local ring W=1024 on layers 0 & 2; full cache on layer 1)
@@ -211,6 +246,22 @@ DSparkState* dspark_load_batched(
     cublasHandle_t cublas,
     cudaStream_t stream,
     uint64_t* out_gpu_bytes = nullptr);
+
+/* Extended multi-slot loader with opt-in Layer-1 Group-32 FP8 E4M3 KV cache (`kv_fp8`).
+ * Layers 0 & 2 (local W=1024 rings) remain BF16; Layer 1 (full context) uses Group-32 FP8 + FP16 scales. */
+DSparkState* dspark_load_batched_ex(
+    const char* model_dir,
+    DSparkQuantMode quant_mode,
+    bool use_cuda_graph,
+    uint32_t max_ctx,
+    uint32_t max_slots,
+    const __nv_bfloat16* d_target_embed,
+    const __nv_bfloat16* d_target_embed_norm,
+    const __nv_bfloat16* d_target_unembed,
+    cublasHandle_t cublas,
+    cudaStream_t stream,
+    uint64_t* out_gpu_bytes,
+    bool kv_fp8);
 
 uint32_t dspark_max_slots(const DSparkState* st);
 

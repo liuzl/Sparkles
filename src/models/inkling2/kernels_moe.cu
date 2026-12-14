@@ -27,6 +27,23 @@ namespace {
  * 0. SM121 Device Helpers for Coherent Loads, MXFP8/NVFP4 BF16 TC Unpack, Subwarps
  * ============================================================================ */
 
+/* Belady final-pass L2 cache policy selector (branchless in K-loop!):
+ *   - evict_w == true  (final or single pass over expert): L2::evict_first (streaming, zero L2 pollution)
+ *   - evict_w == false (earlier pass of multi-tile expert): L2::evict_normal (keep L2-warm for next tile) */
+__device__ __forceinline__ uint64_t l2_policy_for_tile(bool evict_w) {
+    unsigned long long pol = 0;
+#if SPARKLES_HAS_L2_CACHE_HINT
+    if (evict_w) {
+        asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(pol));
+    } else {
+        asm("createpolicy.fractional.L2::evict_normal.b64 %0, 1.0;" : "=l"(pol));
+    }
+#else
+    (void)evict_w;
+#endif
+    return (uint64_t)pol;
+}
+
 __device__ __forceinline__ float ld_coherent_f32(const float* ptr) {
     float v;
     asm volatile("ld.global.cg.f32 %0, [%1];" : "=f"(v) : "l"(ptr) : "memory");
@@ -663,7 +680,7 @@ __global__ void __launch_bounds__(256) k_moe_build_tiles(
             for (uint32_t off = 0u; off < c; off += BM) {
                 const uint32_t cnt = (c - off < BM) ? (c - off) : BM;
                 TileMeta tm;
-                tm.expert    = (uint16_t)e;
+                tm.expert    = (uint16_t)(e | ((off + BM >= c) ? 0x8000u : 0u));
                 tm.tok_cnt   = (uint16_t)cnt;
                 tm.tok_start = acc + off;
                 d_tiles[n_tiles++] = tm;
@@ -674,8 +691,8 @@ __global__ void __launch_bounds__(256) k_moe_build_tiles(
     }
 }
 
-/* Fused single-CTA tile builder + SMEM-atomic token scatter for small/medium batches (P <= 512, M <= 64).
- * Zero host syncs, zero global atomic contention, saves 1 kernel launch per layer (48 launches/step). */
+/* Fused single-CTA tile builder + SMEM-atomic token scatter for small/medium batches (P <= 1024).
+ * Encodes per-tile Belady final-pass L2::evict_first flag in bit 15 of TileMeta::expert. */
 template <uint32_t BM>
 __global__ void __launch_bounds__(256) k_moe_build_and_scatter(
     const int32_t* __restrict__ top_idx,
@@ -734,7 +751,7 @@ __global__ void __launch_bounds__(256) k_moe_build_and_scatter(
             for (uint32_t off = 0u; off < c; off += BM) {
                 const uint32_t cnt = (c - off < BM) ? (c - off) : BM;
                 TileMeta tm;
-                tm.expert    = (uint16_t)e;
+                tm.expert    = (uint16_t)(e | ((off + BM >= c) ? 0x8000u : 0u));
                 tm.tok_cnt   = (uint16_t)cnt;
                 tm.tok_start = acc + off;
                 d_tiles[n_tiles++] = tm;
@@ -757,7 +774,7 @@ __global__ void __launch_bounds__(256) k_moe_build_and_scatter(
 
 /* Hybrid single-CTA tile builder + SMEM-atomic token scatter:
  * Splits experts by token count:
- *   - c > K_GEMV      -> TC tiles written to d_tiles[0 .. d_num_tiles[0]-1]
+ *   - c > K_GEMV      -> TC tiles written to d_tiles[0 .. d_num_tiles[0]-1] (bit 15 = final-pass evict_first)
  *   - 1 <= c <= K_GEMV -> multi-token GEMV tiles written to d_tiles[tc_cap .. tc_cap + d_num_tiles[1]-1]
  * Zero host syncs, CUDA-Graph safe! */
 template <uint32_t BM, uint32_t K_GEMV>
@@ -827,7 +844,7 @@ __global__ void __launch_bounds__(256) k_moe_build_and_scatter_hybrid(
                 for (uint32_t off = 0u; off < c; off += BM) {
                     const uint32_t cnt = (c - off < BM) ? (c - off) : BM;
                     TileMeta tm;
-                    tm.expert    = (uint16_t)e;
+                    tm.expert    = (uint16_t)(e | ((off + BM >= c) ? 0x8000u : 0u));
                     tm.tok_cnt   = (uint16_t)cnt;
                     tm.tok_start = acc + off;
                     d_tiles[n_tc++] = tm;
@@ -1104,7 +1121,7 @@ __device__ __forceinline__ void moe_nvfp4_mma_block_k128(
     moe_nvfp4_mma_step8_k128<NS_RUN>(d0, d1, d2, d3, q0.w, q1.w, s0b, s1b, s_x, g, t, 3u);
 }
 
-template <uint32_t BM, bool EVICT_FIRST>
+template <uint32_t BM>
 __global__ void __launch_bounds__(128) k_moe_nvfp4_w13_tc_k256(
     const __nv_bfloat16* __restrict__ d_x,
     const TileMeta* __restrict__ d_tiles,
@@ -1120,9 +1137,10 @@ __global__ void __launch_bounds__(128) k_moe_nvfp4_w13_tc_k256(
     const uint32_t tile_id = blockIdx.y;
     if (tile_id >= d_num_tiles[0]) return;
 
-    const TileMeta tm = d_tiles[tile_id];
-    const uint32_t e = tm.expert;
-    const uint32_t batch = tm.tok_cnt;
+    const TileMeta tm        = d_tiles[tile_id];
+    const uint32_t e         = (uint32_t)tm.expert & 0x7fffu;
+    const bool     evict_w   = (((uint32_t)tm.expert & 0x8000u) != 0u);
+    const uint32_t batch     = tm.tok_cnt;
     const uint32_t tok_start = tm.tok_start;
 
     const uint32_t tid  = threadIdx.x;
@@ -1155,28 +1173,24 @@ __global__ void __launch_bounds__(128) k_moe_nvfp4_w13_tc_k256(
         d0[ns] = 0.0f; d1[ns] = 0.0f; d2[ns] = 0.0f; d3[ns] = 0.0f;
     }
 
-    const uint64_t pol = l2_evict_first_policy();
+    const uint64_t pol = l2_policy_for_tile(evict_w);
     const uint32_t c8_load = tid & 31u;
     const uint32_t row_off = tid >> 5; /* 0..3 */
     /* INK2_H = 2304 = 9 * 256 exact! */
     for (uint32_t k0 = 0u; k0 < INK2_H; k0 += 256u) {
         const uint32_t k_lane = k0 + t * 64u;
         uint4 q0a, q0b, q1a, q1b;
-        if constexpr (EVICT_FIRST) {
-            ld_evict_first_256b_u8(wr0 + (k_lane >> 1), pol, q0a, q0b);
-            ld_evict_first_256b_u8(wr1 + (k_lane >> 1), pol, q1a, q1b);
-        } else {
-            ld_stream_256b_u8(wr0 + (k_lane >> 1), q0a, q0b);
-            ld_stream_256b_u8(wr1 + (k_lane >> 1), q1a, q1b);
-        }
+        ld_evict_first_256b_u8(wr0 + (k_lane >> 1), pol, q0a, q0b);
+        ld_evict_first_256b_u8(wr1 + (k_lane >> 1), pol, q1a, q1b);
         const uint32_t raw_sc0 = ld_nc_u32(sr0 + (k_lane >> 4));
         const uint32_t raw_sc1 = ld_nc_u32(sr1 + (k_lane >> 4));
 
         #pragma unroll
         for (uint32_t rb = 0u; rb < BM; rb += 4u) {
-            if constexpr (NS == 2u) {
+            if constexpr (NS >= 2u) {
                 if (rb >= 8u && batch <= 8u) break;
-            } else if constexpr (NS == 4u) {
+            }
+            if constexpr (NS == 4u) {
                 if (rb >= 16u && batch <= 16u) break;
             }
             const uint32_t tok = rb + row_off;
@@ -1196,7 +1210,9 @@ __global__ void __launch_bounds__(128) k_moe_nvfp4_w13_tc_k256(
                 moe_nvfp4_mma_block_k256<2u>(d0, d1, d2, d3, q0a, q0b, q1a, q1b, raw_sc0, raw_sc1, s_x, g, t);
             }
         } else if constexpr (NS == 4u) {
-            if (batch <= 16u) {
+            if (batch <= 8u) {
+                moe_nvfp4_mma_block_k256<1u>(d0, d1, d2, d3, q0a, q0b, q1a, q1b, raw_sc0, raw_sc1, s_x, g, t);
+            } else if (batch <= 16u) {
                 moe_nvfp4_mma_block_k256<2u>(d0, d1, d2, d3, q0a, q0b, q1a, q1b, raw_sc0, raw_sc1, s_x, g, t);
             } else {
                 moe_nvfp4_mma_block_k256<4u>(d0, d1, d2, d3, q0a, q0b, q1a, q1b, raw_sc0, raw_sc1, s_x, g, t);
@@ -1227,19 +1243,19 @@ __global__ void __launch_bounds__(128) k_moe_nvfp4_w13_tc_k256(
             const uint32_t tb = ta + 1u;
             if (ta < batch) {
                 __nv_bfloat16* dst = d_act_buf + (size_t)(tok_start + ta) * INK2_I;
-                dst[i0] = f32_to_bf16(dev_softcapped_swiglu(v0, p0));
-                dst[i1] = f32_to_bf16(dev_softcapped_swiglu(v2, p2));
+                dst[i0] = f32_to_bf16(fast_softcapped_swiglu(v0, p0));
+                dst[i1] = f32_to_bf16(fast_softcapped_swiglu(v2, p2));
             }
             if (tb < batch) {
                 __nv_bfloat16* dst = d_act_buf + (size_t)(tok_start + tb) * INK2_I;
-                dst[i0] = f32_to_bf16(dev_softcapped_swiglu(v1, p1));
-                dst[i1] = f32_to_bf16(dev_softcapped_swiglu(v3, p3));
+                dst[i0] = f32_to_bf16(fast_softcapped_swiglu(v1, p1));
+                dst[i1] = f32_to_bf16(fast_softcapped_swiglu(v3, p3));
             }
         }
     }
 }
 
-template <uint32_t BM, bool EVICT_FIRST, bool OUT_F32>
+template <uint32_t BM, bool OUT_F32>
 __global__ void __launch_bounds__(128) k_moe_nvfp4_w2_tc_k256(
     const __nv_bfloat16* __restrict__ d_act_buf,
     const TileMeta* __restrict__ d_tiles,
@@ -1254,9 +1270,10 @@ __global__ void __launch_bounds__(128) k_moe_nvfp4_w2_tc_k256(
     const uint32_t tile_id = blockIdx.y;
     if (tile_id >= d_num_tiles[0]) return;
 
-    const TileMeta tm = d_tiles[tile_id];
-    const uint32_t e = tm.expert;
-    const uint32_t batch = tm.tok_cnt;
+    const TileMeta tm        = d_tiles[tile_id];
+    const uint32_t e         = (uint32_t)tm.expert & 0x7fffu;
+    const bool     evict_w   = (((uint32_t)tm.expert & 0x8000u) != 0u);
+    const uint32_t batch     = tm.tok_cnt;
     const uint32_t tok_start = tm.tok_start;
 
     const uint32_t tid  = threadIdx.x;
@@ -1283,28 +1300,24 @@ __global__ void __launch_bounds__(128) k_moe_nvfp4_w2_tc_k256(
         d0[ns] = 0.0f; d1[ns] = 0.0f; d2[ns] = 0.0f; d3[ns] = 0.0f;
     }
 
-    const uint64_t pol = l2_evict_first_policy();
+    const uint64_t pol = l2_policy_for_tile(evict_w);
     const uint32_t c8_load = tid & 31u;
     const uint32_t row_off = tid >> 5; /* 0..3 */
     /* INK2_I = 1152 = 4 * 256 + 128 */
     for (uint32_t k0 = 0u; k0 < 1024u; k0 += 256u) {
         const uint32_t k_lane = k0 + t * 64u;
         uint4 q0a, q0b, q1a, q1b;
-        if constexpr (EVICT_FIRST) {
-            ld_evict_first_256b_u8(wr0 + (k_lane >> 1), pol, q0a, q0b);
-            ld_evict_first_256b_u8(wr1 + (k_lane >> 1), pol, q1a, q1b);
-        } else {
-            ld_stream_256b_u8(wr0 + (k_lane >> 1), q0a, q0b);
-            ld_stream_256b_u8(wr1 + (k_lane >> 1), q1a, q1b);
-        }
+        ld_evict_first_256b_u8(wr0 + (k_lane >> 1), pol, q0a, q0b);
+        ld_evict_first_256b_u8(wr1 + (k_lane >> 1), pol, q1a, q1b);
         const uint32_t raw_sc0 = ld_nc_u32(sr0 + (k_lane >> 4));
         const uint32_t raw_sc1 = ld_nc_u32(sr1 + (k_lane >> 4));
 
         #pragma unroll
         for (uint32_t rb = 0u; rb < BM; rb += 4u) {
-            if constexpr (NS == 2u) {
+            if constexpr (NS >= 2u) {
                 if (rb >= 8u && batch <= 8u) break;
-            } else if constexpr (NS == 4u) {
+            }
+            if constexpr (NS == 4u) {
                 if (rb >= 16u && batch <= 16u) break;
             }
             const uint32_t tok = rb + row_off;
@@ -1324,7 +1337,9 @@ __global__ void __launch_bounds__(128) k_moe_nvfp4_w2_tc_k256(
                 moe_nvfp4_mma_block_k256<2u>(d0, d1, d2, d3, q0a, q0b, q1a, q1b, raw_sc0, raw_sc1, s_x, g, t);
             }
         } else if constexpr (NS == 4u) {
-            if (batch <= 16u) {
+            if (batch <= 8u) {
+                moe_nvfp4_mma_block_k256<1u>(d0, d1, d2, d3, q0a, q0b, q1a, q1b, raw_sc0, raw_sc1, s_x, g, t);
+            } else if (batch <= 16u) {
                 moe_nvfp4_mma_block_k256<2u>(d0, d1, d2, d3, q0a, q0b, q1a, q1b, raw_sc0, raw_sc1, s_x, g, t);
             } else {
                 moe_nvfp4_mma_block_k256<4u>(d0, d1, d2, d3, q0a, q0b, q1a, q1b, raw_sc0, raw_sc1, s_x, g, t);
@@ -1339,8 +1354,8 @@ __global__ void __launch_bounds__(128) k_moe_nvfp4_w2_tc_k256(
     {
         const uint32_t k0 = 1024u;
         const uint32_t k_lane = k0 + t * 32u;
-        const uint4 q0 = EVICT_FIRST ? ld_evict_first_u4(wr0 + (k_lane >> 1), pol) : ld_cs_u4(wr0 + (k_lane >> 1));
-        const uint4 q1 = EVICT_FIRST ? ld_evict_first_u4(wr1 + (k_lane >> 1), pol) : ld_cs_u4(wr1 + (k_lane >> 1));
+        const uint4 q0 = ld_evict_first_u4(wr0 + (k_lane >> 1), pol);
+        const uint4 q1 = ld_evict_first_u4(wr1 + (k_lane >> 1), pol);
         const uint16_t raw_sc0 = ld_nc_u16(sr0 + (k_lane >> 4));
         const uint16_t raw_sc1 = ld_nc_u16(sr1 + (k_lane >> 4));
 
@@ -1348,9 +1363,10 @@ __global__ void __launch_bounds__(128) k_moe_nvfp4_w2_tc_k256(
         const uint32_t ro_t = tid >> 4; /* 0..7 */
         #pragma unroll
         for (uint32_t rb = 0u; rb < BM; rb += 8u) {
-            if constexpr (NS == 2u) {
+            if constexpr (NS >= 2u) {
                 if (rb >= 8u && batch <= 8u) break;
-            } else if constexpr (NS == 4u) {
+            }
+            if constexpr (NS == 4u) {
                 if (rb >= 16u && batch <= 16u) break;
             }
             const uint32_t tok = rb + ro_t;
@@ -1370,7 +1386,9 @@ __global__ void __launch_bounds__(128) k_moe_nvfp4_w2_tc_k256(
                 moe_nvfp4_mma_block_k128<2u>(d0, d1, d2, d3, q0, q1, raw_sc0, raw_sc1, s_x, g, t);
             }
         } else if constexpr (NS == 4u) {
-            if (batch <= 16u) {
+            if (batch <= 8u) {
+                moe_nvfp4_mma_block_k128<1u>(d0, d1, d2, d3, q0, q1, raw_sc0, raw_sc1, s_x, g, t);
+            } else if (batch <= 16u) {
                 moe_nvfp4_mma_block_k128<2u>(d0, d1, d2, d3, q0, q1, raw_sc0, raw_sc1, s_x, g, t);
             } else {
                 moe_nvfp4_mma_block_k128<4u>(d0, d1, d2, d3, q0, q1, raw_sc0, raw_sc1, s_x, g, t);
@@ -1414,7 +1432,7 @@ __global__ void __launch_bounds__(128) k_moe_nvfp4_w2_tc_k256(
 }
 
 /* Medium/Large-batch (BM=32/64) K_TILE=128 zero-shuffle NVFP4 TC kernels (0 tail on 2304 & 1152, low REG!) */
-template <uint32_t BM, bool EVICT_FIRST>
+template <uint32_t BM>
 __global__ void __launch_bounds__(128) k_moe_nvfp4_w13_tc_k128(
     const __nv_bfloat16* __restrict__ d_x,
     const TileMeta* __restrict__ d_tiles,
@@ -1430,9 +1448,10 @@ __global__ void __launch_bounds__(128) k_moe_nvfp4_w13_tc_k128(
     const uint32_t tile_id = blockIdx.y;
     if (tile_id >= d_num_tiles[0]) return;
 
-    const TileMeta tm = d_tiles[tile_id];
-    const uint32_t e = tm.expert;
-    const uint32_t batch = tm.tok_cnt;
+    const TileMeta tm        = d_tiles[tile_id];
+    const uint32_t e         = (uint32_t)tm.expert & 0x7fffu;
+    const bool     evict_w   = (((uint32_t)tm.expert & 0x8000u) != 0u);
+    const uint32_t batch     = tm.tok_cnt;
     const uint32_t tok_start = tm.tok_start;
 
     const uint32_t tid  = threadIdx.x;
@@ -1465,13 +1484,13 @@ __global__ void __launch_bounds__(128) k_moe_nvfp4_w13_tc_k128(
         d0[ns] = 0.0f; d1[ns] = 0.0f; d2[ns] = 0.0f; d3[ns] = 0.0f;
     }
 
-    const uint64_t pol = l2_evict_first_policy();
+    const uint64_t pol = l2_policy_for_tile(evict_w);
     const uint32_t c8_load = tid & 15u;
     const uint32_t row_off = tid >> 4; /* 0..7 */
     for (uint32_t k0 = 0u; k0 < INK2_H; k0 += 128u) {
         const uint32_t k_lane = k0 + t * 32u;
-        const uint4 q0 = EVICT_FIRST ? ld_evict_first_u4(wr0 + (k_lane >> 1), pol) : ld_cs_u4(wr0 + (k_lane >> 1));
-        const uint4 q1 = EVICT_FIRST ? ld_evict_first_u4(wr1 + (k_lane >> 1), pol) : ld_cs_u4(wr1 + (k_lane >> 1));
+        const uint4 q0 = ld_evict_first_u4(wr0 + (k_lane >> 1), pol);
+        const uint4 q1 = ld_evict_first_u4(wr1 + (k_lane >> 1), pol);
         const uint16_t raw_sc0 = ld_nc_u16(sr0 + (k_lane >> 4));
         const uint16_t raw_sc1 = ld_nc_u16(sr1 + (k_lane >> 4));
 
@@ -1542,7 +1561,7 @@ __global__ void __launch_bounds__(128) k_moe_nvfp4_w13_tc_k128(
     }
 }
 
-template <uint32_t BM, bool EVICT_FIRST>
+template <uint32_t BM>
 __global__ void __launch_bounds__(128) k_moe_nvfp4_w2_tc_k128(
     const __nv_bfloat16* __restrict__ d_act_buf,
     const TileMeta* __restrict__ d_tiles,
@@ -1557,9 +1576,10 @@ __global__ void __launch_bounds__(128) k_moe_nvfp4_w2_tc_k128(
     const uint32_t tile_id = blockIdx.y;
     if (tile_id >= d_num_tiles[0]) return;
 
-    const TileMeta tm = d_tiles[tile_id];
-    const uint32_t e = tm.expert;
-    const uint32_t batch = tm.tok_cnt;
+    const TileMeta tm        = d_tiles[tile_id];
+    const uint32_t e         = (uint32_t)tm.expert & 0x7fffu;
+    const bool     evict_w   = (((uint32_t)tm.expert & 0x8000u) != 0u);
+    const uint32_t batch     = tm.tok_cnt;
     const uint32_t tok_start = tm.tok_start;
 
     const uint32_t tid  = threadIdx.x;
@@ -1586,13 +1606,13 @@ __global__ void __launch_bounds__(128) k_moe_nvfp4_w2_tc_k128(
         d0[ns] = 0.0f; d1[ns] = 0.0f; d2[ns] = 0.0f; d3[ns] = 0.0f;
     }
 
-    const uint64_t pol = l2_evict_first_policy();
+    const uint64_t pol = l2_policy_for_tile(evict_w);
     const uint32_t c8_load = tid & 15u;
     const uint32_t row_off = tid >> 4; /* 0..7 */
     for (uint32_t k0 = 0u; k0 < INK2_I; k0 += 128u) {
         const uint32_t k_lane = k0 + t * 32u;
-        const uint4 q0 = EVICT_FIRST ? ld_evict_first_u4(wr0 + (k_lane >> 1), pol) : ld_cs_u4(wr0 + (k_lane >> 1));
-        const uint4 q1 = EVICT_FIRST ? ld_evict_first_u4(wr1 + (k_lane >> 1), pol) : ld_cs_u4(wr1 + (k_lane >> 1));
+        const uint4 q0 = ld_evict_first_u4(wr0 + (k_lane >> 1), pol);
+        const uint4 q1 = ld_evict_first_u4(wr1 + (k_lane >> 1), pol);
         const uint16_t raw_sc0 = ld_nc_u16(sr0 + (k_lane >> 4));
         const uint16_t raw_sc1 = ld_nc_u16(sr1 + (k_lane >> 4));
 
@@ -2181,24 +2201,22 @@ static void dispatch_moe_nvfp4_hybrid(
         d_top_idx, g_moe_scratch.d_tiles, g_moe_scratch.d_num_tiles,
         g_moe_scratch.d_sorted_tok, g_moe_scratch.d_tok_to_sorted, P, tc_cap);
 
-    /* 1. Sparse experts (1 <= tok_cnt <= K_GEMV): Zero-sync 256B-burst multi-token GEMV */
+    /* 1. Sparse experts (1 <= tok_cnt <= K_GEMV): w13 -> w2 back-to-back keeps d_act_buf[cold] L2-hot! */
     k_moe_nvfp4_w13_multitok<K_GEMV><<<dim3(INK2_I / 8u, gemv_gy), 128, 0, stream>>>(
         d_x, g_moe_scratch.d_tiles, g_moe_scratch.d_num_tiles, g_moe_scratch.d_sorted_tok,
         d_w13, d_w13_scale, d_w13_factor, d_act_buf, tc_cap, 1u);
-
-    /* 2. Hot experts (tok_cnt > K_GEMV): BF16-TC grouped GEMM */
-    if (need_tc && tc_cap > 0u) {
-        k_moe_nvfp4_w13_tc_k256<BM, true><<<dim3(INK2_W13_ROWS / 64u, tc_cap), 128, 0, stream>>>(
-            d_x, g_moe_scratch.d_tiles, g_moe_scratch.d_num_tiles, g_moe_scratch.d_sorted_tok,
-            d_w13, d_w13_scale, d_w13_factor, d_act_buf);
-    }
 
     k_moe_nvfp4_w2_multitok<K_GEMV, OUT_F32><<<dim3(INK2_H / 16u, gemv_gy), 128, 0, stream>>>(
         d_act_buf, g_moe_scratch.d_tiles, g_moe_scratch.d_num_tiles,
         d_w2, d_w2_scale, d_w2_factor, g_moe_scratch.d_sorted_out, tc_cap, 1u);
 
+    /* 2. Hot experts (tok_cnt > K_GEMV): w13 -> w2 back-to-back keeps d_act_buf[hot] & d_sorted_out[hot] L2-hot! */
     if (need_tc && tc_cap > 0u) {
-        k_moe_nvfp4_w2_tc_k256<BM, true, OUT_F32><<<dim3(INK2_H / 64u, tc_cap), 128, 0, stream>>>(
+        k_moe_nvfp4_w13_tc_k256<BM><<<dim3(INK2_W13_ROWS / 64u, tc_cap), 128, 0, stream>>>(
+            d_x, g_moe_scratch.d_tiles, g_moe_scratch.d_num_tiles, g_moe_scratch.d_sorted_tok,
+            d_w13, d_w13_scale, d_w13_factor, d_act_buf);
+
+        k_moe_nvfp4_w2_tc_k256<BM, OUT_F32><<<dim3(INK2_H / 64u, tc_cap), 128, 0, stream>>>(
             d_act_buf, g_moe_scratch.d_tiles, g_moe_scratch.d_num_tiles,
             d_w2, d_w2_scale, d_w2_factor, g_moe_scratch.d_sorted_out);
     }
@@ -2216,7 +2234,7 @@ static void dispatch_moe_nvfp4_hybrid(
     }
 }
 
-template <uint32_t BM, bool EVICT_FIRST, bool OUT_F32>
+template <uint32_t BM, bool OUT_F32>
 static void dispatch_moe_nvfp4_tc(
     const __nv_bfloat16* d_x,
     const int32_t* d_top_idx,
@@ -2254,24 +2272,27 @@ static void dispatch_moe_nvfp4_tc(
     dim3 g_w2(INK2_H / 64u, max_tiles);
 
     if constexpr (BM <= 32u) {
-        k_moe_nvfp4_w13_tc_k256<BM, EVICT_FIRST><<<g_w13, 128, 0, stream>>>(
+        k_moe_nvfp4_w13_tc_k256<BM><<<g_w13, 128, 0, stream>>>(
             d_x, g_moe_scratch.d_tiles, g_moe_scratch.d_num_tiles, g_moe_scratch.d_sorted_tok,
             d_w13, d_w13_scale, d_w13_factor, d_act_buf);
 
-        k_moe_nvfp4_w2_tc_k256<BM, EVICT_FIRST, OUT_F32><<<g_w2, 128, 0, stream>>>(
+        k_moe_nvfp4_w2_tc_k256<BM, OUT_F32><<<g_w2, 128, 0, stream>>>(
             d_act_buf, g_moe_scratch.d_tiles, g_moe_scratch.d_num_tiles,
             d_w2, d_w2_scale, d_w2_factor, g_moe_scratch.d_sorted_out);
     } else {
-        k_moe_nvfp4_w13_tc_k128<BM, EVICT_FIRST><<<g_w13, 128, 0, stream>>>(
+        k_moe_nvfp4_w13_tc_k128<BM><<<g_w13, 128, 0, stream>>>(
             d_x, g_moe_scratch.d_tiles, g_moe_scratch.d_num_tiles, g_moe_scratch.d_sorted_tok,
             d_w13, d_w13_scale, d_w13_factor, d_act_buf);
 
-        k_moe_nvfp4_w2_tc_k128<BM, EVICT_FIRST><<<g_w2, 128, 0, stream>>>(
+        k_moe_nvfp4_w2_tc_k128<BM><<<g_w2, 128, 0, stream>>>(
             d_act_buf, g_moe_scratch.d_tiles, g_moe_scratch.d_num_tiles,
             d_w2, d_w2_scale, d_w2_factor, g_moe_scratch.d_sorted_out);
     }
 
-    if constexpr (OUT_F32) {
+    if (M <= 32u) {
+        k_moe_scatter_reduce_warp<OUT_F32><<<dim3(9u, M), 32, 0, stream>>>(
+            g_moe_scratch.d_sorted_out, g_moe_scratch.d_tok_to_sorted, d_top_w, d_out, M);
+    } else if constexpr (OUT_F32) {
         k_moe_scatter_reduce_f32<<<M, 288, 0, stream>>>(
             reinterpret_cast<const float*>(g_moe_scratch.d_sorted_out),
             g_moe_scratch.d_tok_to_sorted, d_top_w, d_out, M);
@@ -2708,6 +2729,62 @@ static void dispatch_moe_nvfp4_prefill(
         g_moe_scratch.d_sorted_out, g_moe_scratch.d_tok_to_sorted, d_top_w, d_out, M);
 }
 
+/* Hybrid Prefill-TC + Multi-Token GEMV for batched decode/verify (M = 9..160):
+ *   - Cold experts (1 <= cnt <= K_GEMV): zero-sync 256B-burst multitok GEMV (~250 GB/s, 6-7 CTAs/SM!)
+ *   - Hot experts (cnt > K_GEMV): 2D warp-tiled cp.async + LDG.256 TC + Belady final-pass evict_first! */
+template <uint32_t BN, uint32_t BM, uint32_t NW, uint32_t MW, uint32_t K_GEMV>
+static void dispatch_moe_nvfp4_hybrid_prefill(
+    const __nv_bfloat16* d_x,
+    const int32_t* d_top_idx,
+    const float* d_top_w,
+    const uint8_t* d_w13,
+    const uint8_t* d_w13_scale,
+    const float* d_w13_factor,
+    const uint8_t* d_w2,
+    const uint8_t* d_w2_scale,
+    const float* d_w2_factor,
+    __nv_bfloat16* d_act_buf,
+    __nv_bfloat16* d_out,
+    uint32_t M,
+    cudaStream_t stream)
+{
+    constexpr uint32_t THREADS = NW * MW * 32u;
+    const uint32_t P = M * INK2_TOP_K;
+    const uint32_t max_gemv = (P < INK2_N_EXP) ? P : INK2_N_EXP;
+    const uint32_t gemv_gy  = (max_gemv < 48u) ? max_gemv : 48u;
+    const uint32_t tc_cap   = (M <= BM) ? (P / (K_GEMV + 1u)) : (P / (K_GEMV + 1u) + P / BM);
+
+    k_moe_build_and_scatter_hybrid<BM, K_GEMV><<<1, 256, 0, stream>>>(
+        d_top_idx, g_moe_scratch.d_tiles, g_moe_scratch.d_num_tiles,
+        g_moe_scratch.d_sorted_tok, g_moe_scratch.d_tok_to_sorted, P, tc_cap);
+
+    /* Cold experts (1 <= cnt <= K_GEMV): w13 -> w2 back-to-back keeps d_act_buf[cold] L2-hot */
+    k_moe_nvfp4_w13_multitok<K_GEMV><<<dim3(INK2_I / 8u, gemv_gy), 128, 0, stream>>>(
+        d_x, g_moe_scratch.d_tiles, g_moe_scratch.d_num_tiles, g_moe_scratch.d_sorted_tok,
+        d_w13, d_w13_scale, d_w13_factor, d_act_buf, tc_cap, 1u);
+
+    k_moe_nvfp4_w2_multitok<K_GEMV, false><<<dim3(INK2_H / 16u, gemv_gy), 128, 0, stream>>>(
+        d_act_buf, g_moe_scratch.d_tiles, g_moe_scratch.d_num_tiles,
+        d_w2, d_w2_scale, d_w2_factor, g_moe_scratch.d_sorted_out, tc_cap, 1u);
+
+    /* Hot experts (cnt > K_GEMV): w13 -> w2 back-to-back keeps d_act_buf[hot] & d_sorted_out[hot] L2-hot */
+    k_moe_nvfp4_prefill_tc<BN, BM, NW, MW, true><<<dim3(INK2_W13_ROWS / BN, tc_cap), THREADS, 0, stream>>>(
+        d_x, g_moe_scratch.d_tiles, g_moe_scratch.d_num_tiles, g_moe_scratch.d_sorted_tok,
+        d_w13, d_w13_scale, d_w13_factor, d_act_buf);
+
+    k_moe_nvfp4_prefill_tc<BN, BM, NW, MW, false><<<dim3(INK2_H / BN, tc_cap), THREADS, 0, stream>>>(
+        d_act_buf, g_moe_scratch.d_tiles, g_moe_scratch.d_num_tiles, nullptr,
+        d_w2, d_w2_scale, d_w2_factor, g_moe_scratch.d_sorted_out);
+
+    if (M <= 32u) {
+        k_moe_scatter_reduce_warp<false><<<dim3(9u, M), 32, 0, stream>>>(
+            g_moe_scratch.d_sorted_out, g_moe_scratch.d_tok_to_sorted, d_top_w, d_out, M);
+    } else {
+        k_moe_scatter_reduce<<<M, 288, 0, stream>>>(
+            g_moe_scratch.d_sorted_out, g_moe_scratch.d_tok_to_sorted, d_top_w, d_out, M);
+    }
+}
+
 void launch_moe_nvfp4(const __nv_bfloat16* d_x,
                       const int32_t* d_top_idx,
                       const float* d_top_w,
@@ -2727,17 +2804,19 @@ void launch_moe_nvfp4(const __nv_bfloat16* d_x,
             dispatch_moe_nvfp4_hybrid<8u, 8u, true>(d_x, d_top_idx, d_top_w, d_w13, d_w13_scale, d_w13_factor,
                                                     d_w2, d_w2_scale, d_w2_factor, d_act_buf, d_out, M, stream);
         } else if (M <= 16u) {
-            dispatch_moe_nvfp4_hybrid<16u, 4u, true>(d_x, d_top_idx, d_top_w, d_w13, d_w13_scale, d_w13_factor,
+            dispatch_moe_nvfp4_hybrid<16u, 8u, true>(d_x, d_top_idx, d_top_w, d_w13, d_w13_scale, d_w13_factor,
                                                      d_w2, d_w2_scale, d_w2_factor, d_act_buf, d_out, M, stream);
         } else if (M <= 40u) {
-            dispatch_moe_nvfp4_hybrid<16u, 4u, false>(d_x, d_top_idx, d_top_w, d_w13, d_w13_scale, d_w13_factor,
+            dispatch_moe_nvfp4_hybrid<32u, 4u, false>(d_x, d_top_idx, d_top_w, d_w13, d_w13_scale, d_w13_factor,
                                                       d_w2, d_w2_scale, d_w2_factor, d_act_buf, d_out, M, stream);
         } else if (M <= 96u) {
-            dispatch_moe_nvfp4_tc<32u, true, false>(d_x, d_top_idx, d_top_w, d_w13, d_w13_scale, d_w13_factor,
-                                                    d_w2, d_w2_scale, d_w2_factor, d_act_buf, d_out, M, stream);
-        } else if (M < 192u) {
-            dispatch_moe_nvfp4_tc<32u, false, false>(d_x, d_top_idx, d_top_w, d_w13, d_w13_scale, d_w13_factor,
-                                                     d_w2, d_w2_scale, d_w2_factor, d_act_buf, d_out, M, stream);
+            dispatch_moe_nvfp4_hybrid_prefill<128u, 64u, 4u, 2u, 4u>(
+                d_x, d_top_idx, d_top_w, d_w13, d_w13_scale, d_w13_factor,
+                d_w2, d_w2_scale, d_w2_factor, d_act_buf, d_out, M, stream);
+        } else if (M <= 160u) {
+            dispatch_moe_nvfp4_hybrid_prefill<128u, 64u, 4u, 2u, 8u>(
+                d_x, d_top_idx, d_top_w, d_w13, d_w13_scale, d_w13_factor,
+                d_w2, d_w2_scale, d_w2_factor, d_act_buf, d_out, M, stream);
         } else {
             dispatch_moe_nvfp4_prefill(d_x, d_top_idx, d_top_w, d_w13, d_w13_scale, d_w13_factor,
                                        d_w2, d_w2_scale, d_w2_factor, d_act_buf, d_out, M, stream);
@@ -2759,41 +2838,25 @@ void launch_moe_nvfp4(const __nv_bfloat16* d_x,
  * ============================================================================ */
 
 template <uint32_t NS_RUN, uint32_t NS, uint32_t BM>
-__device__ __forceinline__ void moe_mxfp8_mma_step8_k128(
+__device__ __forceinline__ void moe_mxfp8_mma_step4_k128(
     float (&d0)[NS], float (&d1)[NS], float (&d2)[NS], float (&d3)[NS],
-    uint32_t qw0a, uint32_t qw1a, uint32_t qw0b, uint32_t qw1b,
-    uint32_t sc0, uint32_t sc1,
-    const uint4 (&s_x)[BM][16], uint32_t g, uint32_t t, uint32_t p8)
+    uint32_t qw0, uint32_t qw1, uint32_t sc0, uint32_t sc1,
+    const uint4 (&s_x)[BM][16], uint32_t g, uint32_t t, uint32_t p8, uint32_t half)
 {
+    uint32_t b0, b1, b2, b3;
+    e4m3x4_to_bf16x2x2_sm121(qw0, b0, b1);
+    e4m3x4_to_bf16x2x2_sm121(qw1, b2, b3);
+    const uint32_t a0 = mul_bf16x2_sm121(b0, sc0);
+    const uint32_t a2 = mul_bf16x2_sm121(b1, sc0);
+    const uint32_t a1 = mul_bf16x2_sm121(b2, sc1);
+    const uint32_t a3 = mul_bf16x2_sm121(b3, sc1);
+
     const uint32_t c8 = t * 4u + p8;
     const uint32_t cs = swiz_k128_u4(g, c8);
-    {
-        uint32_t b0, b1, b2, b3;
-        e4m3x4_to_bf16x2x2_sm121(qw0a, b0, b1);
-        e4m3x4_to_bf16x2x2_sm121(qw1a, b2, b3);
-        const uint32_t a0 = mul_bf16x2_sm121(b0, sc0);
-        const uint32_t a2 = mul_bf16x2_sm121(b1, sc0);
-        const uint32_t a1 = mul_bf16x2_sm121(b2, sc1);
-        const uint32_t a3 = mul_bf16x2_sm121(b3, sc1);
-        #pragma unroll
-        for (uint32_t ns = 0u; ns < NS_RUN; ++ns) {
-            const uint2 xv0 = *(const uint2*)(&s_x[ns * 8u + g][cs].x);
-            mma_m16n8k16_bf16_f32(d0[ns], d1[ns], d2[ns], d3[ns], a0, a1, a2, a3, xv0.x, xv0.y);
-        }
-    }
-    {
-        uint32_t b0, b1, b2, b3;
-        e4m3x4_to_bf16x2x2_sm121(qw0b, b0, b1);
-        e4m3x4_to_bf16x2x2_sm121(qw1b, b2, b3);
-        const uint32_t a0 = mul_bf16x2_sm121(b0, sc0);
-        const uint32_t a2 = mul_bf16x2_sm121(b1, sc0);
-        const uint32_t a1 = mul_bf16x2_sm121(b2, sc1);
-        const uint32_t a3 = mul_bf16x2_sm121(b3, sc1);
-        #pragma unroll
-        for (uint32_t ns = 0u; ns < NS_RUN; ++ns) {
-            const uint2 xv1 = *(const uint2*)(&s_x[ns * 8u + g][cs].z);
-            mma_m16n8k16_bf16_f32(d0[ns], d1[ns], d2[ns], d3[ns], a0, a1, a2, a3, xv1.x, xv1.y);
-        }
+    #pragma unroll
+    for (uint32_t ns = 0u; ns < NS_RUN; ++ns) {
+        const uint2 bv = reinterpret_cast<const uint2*>(&s_x[ns * 8u + g][cs])[half];
+        mma_m16n8k16_bf16_f32(d0[ns], d1[ns], d2[ns], d3[ns], a0, a1, a2, a3, bv.x, bv.y);
     }
 }
 
@@ -2804,13 +2867,17 @@ __device__ __forceinline__ void moe_mxfp8_mma_block_k128(
     uint32_t sc0, uint32_t sc1,
     const uint4 (&s_x)[BM][16], uint32_t g, uint32_t t)
 {
-    moe_mxfp8_mma_step8_k128<NS_RUN>(d0, d1, d2, d3, w0a.x, w1a.x, w0a.y, w1a.y, sc0, sc1, s_x, g, t, 0u);
-    moe_mxfp8_mma_step8_k128<NS_RUN>(d0, d1, d2, d3, w0a.z, w1a.z, w0a.w, w1a.w, sc0, sc1, s_x, g, t, 1u);
-    moe_mxfp8_mma_step8_k128<NS_RUN>(d0, d1, d2, d3, w0b.x, w1b.x, w0b.y, w1b.y, sc0, sc1, s_x, g, t, 2u);
-    moe_mxfp8_mma_step8_k128<NS_RUN>(d0, d1, d2, d3, w0b.z, w1b.z, w0b.w, w1b.w, sc0, sc1, s_x, g, t, 3u);
+    moe_mxfp8_mma_step4_k128<NS_RUN>(d0, d1, d2, d3, w0a.x, w1a.x, sc0, sc1, s_x, g, t, 0u, 0u);
+    moe_mxfp8_mma_step4_k128<NS_RUN>(d0, d1, d2, d3, w0a.y, w1a.y, sc0, sc1, s_x, g, t, 0u, 1u);
+    moe_mxfp8_mma_step4_k128<NS_RUN>(d0, d1, d2, d3, w0a.z, w1a.z, sc0, sc1, s_x, g, t, 1u, 0u);
+    moe_mxfp8_mma_step4_k128<NS_RUN>(d0, d1, d2, d3, w0a.w, w1a.w, sc0, sc1, s_x, g, t, 1u, 1u);
+    moe_mxfp8_mma_step4_k128<NS_RUN>(d0, d1, d2, d3, w0b.x, w1b.x, sc0, sc1, s_x, g, t, 2u, 0u);
+    moe_mxfp8_mma_step4_k128<NS_RUN>(d0, d1, d2, d3, w0b.y, w1b.y, sc0, sc1, s_x, g, t, 2u, 1u);
+    moe_mxfp8_mma_step4_k128<NS_RUN>(d0, d1, d2, d3, w0b.z, w1b.z, sc0, sc1, s_x, g, t, 3u, 0u);
+    moe_mxfp8_mma_step4_k128<NS_RUN>(d0, d1, d2, d3, w0b.w, w1b.w, sc0, sc1, s_x, g, t, 3u, 1u);
 }
 
-template <uint32_t BM, bool EVICT_FIRST>
+template <uint32_t BM>
 __global__ void __launch_bounds__(128) k_moe_mxfp8_w13_tc(
     const __nv_bfloat16* __restrict__ d_x,
     const TileMeta* __restrict__ d_tiles,
@@ -2825,9 +2892,10 @@ __global__ void __launch_bounds__(128) k_moe_mxfp8_w13_tc(
     const uint32_t tile_id = blockIdx.y;
     if (tile_id >= d_num_tiles[0]) return;
 
-    const TileMeta tm = d_tiles[tile_id];
-    const uint32_t e = tm.expert;
-    const uint32_t batch = tm.tok_cnt;
+    const TileMeta tm        = d_tiles[tile_id];
+    const uint32_t e         = (uint32_t)tm.expert & 0x7fffu;
+    const bool     evict_w   = (((uint32_t)tm.expert & 0x8000u) != 0u);
+    const uint32_t batch     = tm.tok_cnt;
     const uint32_t tok_start = tm.tok_start;
 
     const uint32_t tid  = threadIdx.x;
@@ -2841,9 +2909,7 @@ __global__ void __launch_bounds__(128) k_moe_mxfp8_w13_tc(
     const uint32_t r1 = r0 + 8u;
 
     const uint8_t* wr0 = d_w13       + ((size_t)e * INK2_W13_ROWS + r0) * INK2_H;
-    const uint8_t* wr1 = d_w13       + ((size_t)e * INK2_W13_ROWS + r1) * INK2_H;
     const uint8_t* sr0 = d_w13_scale + ((size_t)e * INK2_W13_ROWS + r0) * (INK2_H / 32u);
-    const uint8_t* sr1 = d_w13_scale + ((size_t)e * INK2_W13_ROWS + r1) * (INK2_H / 32u);
 
     __shared__ uint32_t s_toks[BM];
     __shared__ uint4    s_x[BM][16];
@@ -2859,27 +2925,25 @@ __global__ void __launch_bounds__(128) k_moe_mxfp8_w13_tc(
         d0[ns] = 0.0f; d1[ns] = 0.0f; d2[ns] = 0.0f; d3[ns] = 0.0f;
     }
 
-    const uint64_t pol = l2_evict_first_policy();
+    const uint64_t pol = l2_policy_for_tile(evict_w);
     const uint32_t c8_load = tid & 15u;
     const uint32_t row_off = tid >> 4; /* 0..7 */
     /* INK2_H = 2304 = 18 * 128 exact! */
     for (uint32_t k0 = 0u; k0 < INK2_H; k0 += 128u) {
         const uint32_t k_lane = k0 + t * 32u;
         uint4 w0a, w0b, w1a, w1b;
-        if constexpr (EVICT_FIRST) {
-            ld_evict_first_256b_u8(wr0 + k_lane, pol, w0a, w0b);
-            ld_evict_first_256b_u8(wr1 + k_lane, pol, w1a, w1b);
-        } else {
-            ld_stream_256b_u8(wr0 + k_lane, w0a, w0b);
-            ld_stream_256b_u8(wr1 + k_lane, w1a, w1b);
-        }
+        ld_evict_first_256b_u8(wr0 + k_lane, pol, w0a, w0b);
+        ld_evict_first_256b_u8(wr0 + 8u * INK2_H + k_lane, pol, w1a, w1b);
         const uint8_t s0_b = __ldg(sr0 + (k_lane >> 5));
-        const uint8_t s1_b = __ldg(sr1 + (k_lane >> 5));
+        const uint8_t s1_b = __ldg(sr0 + 8u * (INK2_H / 32u) + (k_lane >> 5));
 
         #pragma unroll
         for (uint32_t rb = 0u; rb < BM; rb += 8u) {
-            if constexpr (NS == 2u) {
+            if constexpr (NS >= 2u) {
                 if (rb >= 8u && batch <= 8u) break;
+            }
+            if constexpr (NS == 4u) {
+                if (rb >= 16u && batch <= 16u) break;
             }
             const uint32_t tok = rb + row_off;
             const uint32_t cs  = swiz_k128_u4(tok, c8_load);
@@ -2899,6 +2963,14 @@ __global__ void __launch_bounds__(128) k_moe_mxfp8_w13_tc(
                 moe_mxfp8_mma_block_k128<1u>(d0, d1, d2, d3, w0a, w0b, w1a, w1b, sc0, sc1, s_x, g, t);
             } else {
                 moe_mxfp8_mma_block_k128<2u>(d0, d1, d2, d3, w0a, w0b, w1a, w1b, sc0, sc1, s_x, g, t);
+            }
+        } else if constexpr (NS == 4u) {
+            if (batch <= 8u) {
+                moe_mxfp8_mma_block_k128<1u>(d0, d1, d2, d3, w0a, w0b, w1a, w1b, sc0, sc1, s_x, g, t);
+            } else if (batch <= 16u) {
+                moe_mxfp8_mma_block_k128<2u>(d0, d1, d2, d3, w0a, w0b, w1a, w1b, sc0, sc1, s_x, g, t);
+            } else {
+                moe_mxfp8_mma_block_k128<4u>(d0, d1, d2, d3, w0a, w0b, w1a, w1b, sc0, sc1, s_x, g, t);
             }
         } else {
             moe_mxfp8_mma_block_k128<NS>(d0, d1, d2, d3, w0a, w0b, w1a, w1b, sc0, sc1, s_x, g, t);
@@ -2926,19 +2998,19 @@ __global__ void __launch_bounds__(128) k_moe_mxfp8_w13_tc(
             const uint32_t tb = ta + 1u;
             if (ta < batch) {
                 __nv_bfloat16* dst = d_act_buf + (size_t)(tok_start + ta) * INK2_I;
-                dst[i0] = f32_to_bf16(dev_softcapped_swiglu(v0, p0));
-                dst[i1] = f32_to_bf16(dev_softcapped_swiglu(v2, p2));
+                dst[i0] = f32_to_bf16(fast_softcapped_swiglu(v0, p0));
+                dst[i1] = f32_to_bf16(fast_softcapped_swiglu(v2, p2));
             }
             if (tb < batch) {
                 __nv_bfloat16* dst = d_act_buf + (size_t)(tok_start + tb) * INK2_I;
-                dst[i0] = f32_to_bf16(dev_softcapped_swiglu(v1, p1));
-                dst[i1] = f32_to_bf16(dev_softcapped_swiglu(v3, p3));
+                dst[i0] = f32_to_bf16(fast_softcapped_swiglu(v1, p1));
+                dst[i1] = f32_to_bf16(fast_softcapped_swiglu(v3, p3));
             }
         }
     }
 }
 
-template <uint32_t BM, bool EVICT_FIRST, bool OUT_F32>
+template <uint32_t BM, bool OUT_F32>
 __global__ void __launch_bounds__(128) k_moe_mxfp8_w2_tc(
     const __nv_bfloat16* __restrict__ d_act_buf,
     const TileMeta* __restrict__ d_tiles,
@@ -2952,9 +3024,10 @@ __global__ void __launch_bounds__(128) k_moe_mxfp8_w2_tc(
     const uint32_t tile_id = blockIdx.y;
     if (tile_id >= d_num_tiles[0]) return;
 
-    const TileMeta tm = d_tiles[tile_id];
-    const uint32_t e = tm.expert;
-    const uint32_t batch = tm.tok_cnt;
+    const TileMeta tm        = d_tiles[tile_id];
+    const uint32_t e         = (uint32_t)tm.expert & 0x7fffu;
+    const bool     evict_w   = (((uint32_t)tm.expert & 0x8000u) != 0u);
+    const uint32_t batch     = tm.tok_cnt;
     const uint32_t tok_start = tm.tok_start;
 
     const uint32_t tid  = threadIdx.x;
@@ -2980,27 +3053,25 @@ __global__ void __launch_bounds__(128) k_moe_mxfp8_w2_tc(
         d0[ns] = 0.0f; d1[ns] = 0.0f; d2[ns] = 0.0f; d3[ns] = 0.0f;
     }
 
-    const uint64_t pol = l2_evict_first_policy();
+    const uint64_t pol = l2_policy_for_tile(evict_w);
     const uint32_t c8_load = tid & 15u;
     const uint32_t row_off = tid >> 4; /* 0..7 */
     /* INK2_I = 1152 = 9 * 128 exact! */
     for (uint32_t k0 = 0u; k0 < INK2_I; k0 += 128u) {
         const uint32_t k_lane = k0 + t * 32u;
         uint4 w0a, w0b, w1a, w1b;
-        if constexpr (EVICT_FIRST) {
-            ld_evict_first_256b_u8(wr0 + k_lane, pol, w0a, w0b);
-            ld_evict_first_256b_u8(wr1 + k_lane, pol, w1a, w1b);
-        } else {
-            ld_stream_256b_u8(wr0 + k_lane, w0a, w0b);
-            ld_stream_256b_u8(wr1 + k_lane, w1a, w1b);
-        }
+        ld_evict_first_256b_u8(wr0 + k_lane, pol, w0a, w0b);
+        ld_evict_first_256b_u8(wr1 + k_lane, pol, w1a, w1b);
         const uint8_t s0_b = __ldg(sr0 + (k_lane >> 5));
         const uint8_t s1_b = __ldg(sr1 + (k_lane >> 5));
 
         #pragma unroll
         for (uint32_t rb = 0u; rb < BM; rb += 8u) {
-            if constexpr (NS == 2u) {
+            if constexpr (NS >= 2u) {
                 if (rb >= 8u && batch <= 8u) break;
+            }
+            if constexpr (NS == 4u) {
+                if (rb >= 16u && batch <= 16u) break;
             }
             const uint32_t tok = rb + row_off;
             const uint32_t cs  = swiz_k128_u4(tok, c8_load);
@@ -3020,6 +3091,14 @@ __global__ void __launch_bounds__(128) k_moe_mxfp8_w2_tc(
                 moe_mxfp8_mma_block_k128<1u>(d0, d1, d2, d3, w0a, w0b, w1a, w1b, sc0, sc1, s_x, g, t);
             } else {
                 moe_mxfp8_mma_block_k128<2u>(d0, d1, d2, d3, w0a, w0b, w1a, w1b, sc0, sc1, s_x, g, t);
+            }
+        } else if constexpr (NS == 4u) {
+            if (batch <= 8u) {
+                moe_mxfp8_mma_block_k128<1u>(d0, d1, d2, d3, w0a, w0b, w1a, w1b, sc0, sc1, s_x, g, t);
+            } else if (batch <= 16u) {
+                moe_mxfp8_mma_block_k128<2u>(d0, d1, d2, d3, w0a, w0b, w1a, w1b, sc0, sc1, s_x, g, t);
+            } else {
+                moe_mxfp8_mma_block_k128<4u>(d0, d1, d2, d3, w0a, w0b, w1a, w1b, sc0, sc1, s_x, g, t);
             }
         } else {
             moe_mxfp8_mma_block_k128<NS>(d0, d1, d2, d3, w0a, w0b, w1a, w1b, sc0, sc1, s_x, g, t);
@@ -3265,7 +3344,7 @@ __device__ __forceinline__ void moe_mxfp8_w13_hw_exec(
         }
     };
 
-    /* 2304 = 9 * 256 bytes EXACT! */
+    /* 2304 = 9 * 256 bytes EXACT (low-reg 7 CTAs/SM = 28 warps/SM)! */
     #pragma unroll 1
     for (uint32_t it = 0u; it < 9u; ++it) {
         const uint32_t k_base = it * 256u + hl * 16u;
@@ -3390,7 +3469,7 @@ __device__ __forceinline__ void moe_mxfp8_w2_2row_hw_exec(
         }
     };
 
-    /* 1152 = 4 * 256 + 128 bytes EXACT! */
+    /* 1152 = 4 * 256 + 128 bytes EXACT (low-reg 7 CTAs/SM = 28 warps/SM)! */
     #pragma unroll 1
     for (uint32_t it = 0u; it < 4u; ++it) {
         const uint32_t k_base = it * 256u + hl * 16u;
@@ -3502,22 +3581,22 @@ static void dispatch_moe_mxfp8_hybrid(
         d_top_idx, g_moe_scratch.d_tiles, g_moe_scratch.d_num_tiles,
         g_moe_scratch.d_sorted_tok, g_moe_scratch.d_tok_to_sorted, P, tc_cap);
 
+    /* Cold experts (1 <= cnt <= K_GEMV): w13 -> w2 back-to-back keeps d_act_buf[cold] L2-hot */
     k_moe_mxfp8_w13_multitok<K_GEMV><<<dim3(INK2_I / 8u, gemv_gy), 128, 0, stream>>>(
         d_x, g_moe_scratch.d_tiles, g_moe_scratch.d_num_tiles, g_moe_scratch.d_sorted_tok,
         d_w13, d_w13_scale, d_act_buf, tc_cap, 1u);
-
-    if (need_tc && tc_cap > 0u) {
-        k_moe_mxfp8_w13_tc<BM, true><<<dim3(INK2_W13_ROWS / 64u, tc_cap), 128, 0, stream>>>(
-            d_x, g_moe_scratch.d_tiles, g_moe_scratch.d_num_tiles, g_moe_scratch.d_sorted_tok,
-            d_w13, d_w13_scale, d_act_buf);
-    }
 
     k_moe_mxfp8_w2_multitok<K_GEMV, OUT_F32><<<dim3(INK2_H / 16u, gemv_gy), 128, 0, stream>>>(
         d_act_buf, g_moe_scratch.d_tiles, g_moe_scratch.d_num_tiles,
         d_w2, d_w2_scale, g_moe_scratch.d_sorted_out, tc_cap, 1u);
 
+    /* Hot experts (cnt > K_GEMV): w13 -> w2 back-to-back keeps d_act_buf[hot] & d_sorted_out[hot] L2-hot */
     if (need_tc && tc_cap > 0u) {
-        k_moe_mxfp8_w2_tc<BM, true, OUT_F32><<<dim3(INK2_H / 64u, tc_cap), 128, 0, stream>>>(
+        k_moe_mxfp8_w13_tc<BM><<<dim3(INK2_W13_ROWS / 64u, tc_cap), 128, 0, stream>>>(
+            d_x, g_moe_scratch.d_tiles, g_moe_scratch.d_num_tiles, g_moe_scratch.d_sorted_tok,
+            d_w13, d_w13_scale, d_act_buf);
+
+        k_moe_mxfp8_w2_tc<BM, OUT_F32><<<dim3(INK2_H / 64u, tc_cap), 128, 0, stream>>>(
             d_act_buf, g_moe_scratch.d_tiles, g_moe_scratch.d_num_tiles,
             d_w2, d_w2_scale, g_moe_scratch.d_sorted_out);
     }
@@ -3535,7 +3614,7 @@ static void dispatch_moe_mxfp8_hybrid(
     }
 }
 
-template <uint32_t BM, bool EVICT_FIRST, bool OUT_F32>
+template <uint32_t BM, bool OUT_F32>
 static void dispatch_moe_mxfp8_tc(
     const __nv_bfloat16* d_x,
     const int32_t* d_top_idx,
@@ -3568,16 +3647,19 @@ static void dispatch_moe_mxfp8_tc(
     }
 
     dim3 g_w13(INK2_W13_ROWS / 64u, max_tiles);
-    k_moe_mxfp8_w13_tc<BM, EVICT_FIRST><<<g_w13, 128, 0, stream>>>(
+    k_moe_mxfp8_w13_tc<BM><<<g_w13, 128, 0, stream>>>(
         d_x, g_moe_scratch.d_tiles, g_moe_scratch.d_num_tiles, g_moe_scratch.d_sorted_tok,
         d_w13, d_w13_scale, d_act_buf);
 
     dim3 g_w2(INK2_H / 64u, max_tiles);
-    k_moe_mxfp8_w2_tc<BM, EVICT_FIRST, OUT_F32><<<g_w2, 128, 0, stream>>>(
+    k_moe_mxfp8_w2_tc<BM, OUT_F32><<<g_w2, 128, 0, stream>>>(
         d_act_buf, g_moe_scratch.d_tiles, g_moe_scratch.d_num_tiles,
         d_w2, d_w2_scale, g_moe_scratch.d_sorted_out);
 
-    if constexpr (OUT_F32) {
+    if (M <= 32u) {
+        k_moe_scatter_reduce_warp<OUT_F32><<<dim3(9u, M), 32, 0, stream>>>(
+            g_moe_scratch.d_sorted_out, g_moe_scratch.d_tok_to_sorted, d_top_w, d_out, M);
+    } else if constexpr (OUT_F32) {
         k_moe_scatter_reduce_f32<<<M, 288, 0, stream>>>(
             reinterpret_cast<const float*>(g_moe_scratch.d_sorted_out),
             g_moe_scratch.d_tok_to_sorted, d_top_w, d_out, M);
@@ -3896,6 +3978,60 @@ static void dispatch_moe_mxfp8_prefill(
         g_moe_scratch.d_sorted_out, g_moe_scratch.d_tok_to_sorted, d_top_w, d_out, M);
 }
 
+/* Hybrid Prefill-TC + Multi-Token GEMV for batched decode/verify (M = 9..160):
+ *   - Cold experts (1 <= cnt <= K_GEMV): zero-sync 256B-burst multitok GEMV (~250 GB/s, 7 CTAs/SM!)
+ *   - Hot experts (cnt > K_GEMV): 2D warp-tiled cp.async + LDG.256 TC + Belady final-pass evict_first! */
+template <uint32_t BN, uint32_t BM, uint32_t NW, uint32_t MW, uint32_t K_GEMV>
+static void dispatch_moe_mxfp8_hybrid_prefill(
+    const __nv_bfloat16* d_x,
+    const int32_t* d_top_idx,
+    const float* d_top_w,
+    const uint8_t* d_w13,
+    const uint8_t* d_w13_scale,
+    const uint8_t* d_w2,
+    const uint8_t* d_w2_scale,
+    __nv_bfloat16* d_act_buf,
+    __nv_bfloat16* d_out,
+    uint32_t M,
+    cudaStream_t stream)
+{
+    constexpr uint32_t THREADS = NW * MW * 32u;
+    const uint32_t P = M * INK2_TOP_K;
+    const uint32_t max_gemv = (P < INK2_N_EXP) ? P : INK2_N_EXP;
+    const uint32_t gemv_gy  = (max_gemv < 48u) ? max_gemv : 48u;
+    const uint32_t tc_cap   = (M <= BM) ? (P / (K_GEMV + 1u)) : (P / (K_GEMV + 1u) + P / BM);
+
+    k_moe_build_and_scatter_hybrid<BM, K_GEMV><<<1, 256, 0, stream>>>(
+        d_top_idx, g_moe_scratch.d_tiles, g_moe_scratch.d_num_tiles,
+        g_moe_scratch.d_sorted_tok, g_moe_scratch.d_tok_to_sorted, P, tc_cap);
+
+    /* Cold experts (1 <= cnt <= K_GEMV): w13 -> w2 back-to-back keeps d_act_buf[cold] L2-hot */
+    k_moe_mxfp8_w13_multitok<K_GEMV><<<dim3(INK2_I / 8u, gemv_gy), 128, 0, stream>>>(
+        d_x, g_moe_scratch.d_tiles, g_moe_scratch.d_num_tiles, g_moe_scratch.d_sorted_tok,
+        d_w13, d_w13_scale, d_act_buf, tc_cap, 1u);
+
+    k_moe_mxfp8_w2_multitok<K_GEMV, false><<<dim3(INK2_H / 16u, gemv_gy), 128, 0, stream>>>(
+        d_act_buf, g_moe_scratch.d_tiles, g_moe_scratch.d_num_tiles,
+        d_w2, d_w2_scale, g_moe_scratch.d_sorted_out, tc_cap, 1u);
+
+    /* Hot experts (cnt > K_GEMV): w13 -> w2 back-to-back keeps d_act_buf[hot] & d_sorted_out[hot] L2-hot */
+    k_moe_mxfp8_prefill_tc<BN, BM, NW, MW, true><<<dim3(INK2_W13_ROWS / BN, tc_cap), THREADS, 0, stream>>>(
+        d_x, g_moe_scratch.d_tiles, g_moe_scratch.d_num_tiles, g_moe_scratch.d_sorted_tok,
+        d_w13, d_w13_scale, d_act_buf);
+
+    k_moe_mxfp8_prefill_tc<BN, BM, NW, MW, false><<<dim3(INK2_H / BN, tc_cap), THREADS, 0, stream>>>(
+        d_act_buf, g_moe_scratch.d_tiles, g_moe_scratch.d_num_tiles, nullptr,
+        d_w2, d_w2_scale, g_moe_scratch.d_sorted_out);
+
+    if (M <= 32u) {
+        k_moe_scatter_reduce_warp<false><<<dim3(9u, M), 32, 0, stream>>>(
+            g_moe_scratch.d_sorted_out, g_moe_scratch.d_tok_to_sorted, d_top_w, d_out, M);
+    } else {
+        k_moe_scatter_reduce<<<M, 288, 0, stream>>>(
+            g_moe_scratch.d_sorted_out, g_moe_scratch.d_tok_to_sorted, d_top_w, d_out, M);
+    }
+}
+
 void launch_moe_mxfp8(const __nv_bfloat16* d_x,
                       const int32_t* d_top_idx,
                       const float* d_top_w,
@@ -3913,17 +4049,21 @@ void launch_moe_mxfp8(const __nv_bfloat16* d_x,
             dispatch_moe_mxfp8_hybrid<8u, 8u, true>(d_x, d_top_idx, d_top_w, d_w13, d_w13_scale,
                                                     d_w2, d_w2_scale, d_act_buf, d_out, M, stream);
         } else if (M <= 16u) {
-            dispatch_moe_mxfp8_hybrid<16u, 4u, true>(d_x, d_top_idx, d_top_w, d_w13, d_w13_scale,
-                                                     d_w2, d_w2_scale, d_act_buf, d_out, M, stream);
+            dispatch_moe_mxfp8_hybrid_prefill<128u, 16u, 4u, 1u, 8u>(
+                d_x, d_top_idx, d_top_w, d_w13, d_w13_scale,
+                d_w2, d_w2_scale, d_act_buf, d_out, M, stream);
         } else if (M <= 40u) {
-            dispatch_moe_mxfp8_hybrid<16u, 4u, false>(d_x, d_top_idx, d_top_w, d_w13, d_w13_scale,
-                                                      d_w2, d_w2_scale, d_act_buf, d_out, M, stream);
+            dispatch_moe_mxfp8_hybrid_prefill<128u, 32u, 4u, 2u, 8u>(
+                d_x, d_top_idx, d_top_w, d_w13, d_w13_scale,
+                d_w2, d_w2_scale, d_act_buf, d_out, M, stream);
         } else if (M <= 96u) {
-            dispatch_moe_mxfp8_tc<32u, true, false>(d_x, d_top_idx, d_top_w, d_w13, d_w13_scale,
-                                                    d_w2, d_w2_scale, d_act_buf, d_out, M, stream);
-        } else if (M < 192u) {
-            dispatch_moe_mxfp8_tc<32u, false, false>(d_x, d_top_idx, d_top_w, d_w13, d_w13_scale,
-                                                     d_w2, d_w2_scale, d_act_buf, d_out, M, stream);
+            dispatch_moe_mxfp8_hybrid_prefill<64u, 96u, 2u, 3u, 8u>(
+                d_x, d_top_idx, d_top_w, d_w13, d_w13_scale,
+                d_w2, d_w2_scale, d_act_buf, d_out, M, stream);
+        } else if (M <= 160u) {
+            dispatch_moe_mxfp8_hybrid_prefill<128u, 32u, 4u, 2u, 8u>(
+                d_x, d_top_idx, d_top_w, d_w13, d_w13_scale,
+                d_w2, d_w2_scale, d_act_buf, d_out, M, stream);
         } else {
             dispatch_moe_mxfp8_prefill(d_x, d_top_idx, d_top_w, d_w13, d_w13_scale,
                                        d_w2, d_w2_scale, d_act_buf, d_out, M, stream);

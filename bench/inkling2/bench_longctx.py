@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Standalone Long-Context (8K / 32K / 128K / 512K) Prefill/Decode & Needle-in-a-Haystack
+"""Standalone Long-Context (8K / 32K / 128K / 512K / 1M) Prefill/Decode & Needle-in-a-Haystack
 Benchmark for thinkingmachines/Inkling-2-Mini on NVIDIA DGX Spark (GB10, sm_121a).
 
 Examples:
   python3 bench/inkling2/bench_longctx.py --ctx-lens 8192,32768,131072 --kv-fp8 --dense-int8 --dspark-nvfp4 --needle
   python3 bench/inkling2/bench_longctx.py --ctx-lens 524288 --kv-fp8 --dense-int8 --dspark-nvfp4 --needle --max-tokens 192
+  python3 bench/inkling2/bench_longctx.py --ctx-lens 1048576 --max-ctx 1052672 --prefill-chunk 1024 --kv-fp8 --dense-int8 --dspark-nvfp4 --needle
 """
 from __future__ import annotations
 
@@ -286,7 +287,7 @@ def build_longctx_prompt(
     num_needles: int,
     seed: int,
 ) -> tuple[list[int], list[str], list[float]]:
-    """Build a deterministic token-ID prompt calibrated to within ~0.5% of target_ctx."""
+    """Build a deterministic token-ID prompt calibrated cleanly right up to target_ctx."""
     rng = random.Random(seed + target_ctx)
     header = PROMPT_HEADER if needle_mode else BENCH_HEADER
     footer = PROMPT_FOOTER if needle_mode else BENCH_FOOTER
@@ -298,9 +299,9 @@ def build_longctx_prompt(
     if not needle_mode:
         depths = []
     elif num_needles == 3:
-        depths = [0.10, 0.50, 0.88]
+        depths = [0.10, 0.50, 0.90]
     elif num_needles > 1:
-        depths = [0.10 + (0.78 * i / (num_needles - 1)) for i in range(num_needles)]
+        depths = [0.10 + (0.80 * i / (num_needles - 1)) for i in range(num_needles)]
     else:
         depths = [0.50]
 
@@ -311,28 +312,35 @@ def build_longctx_prompt(
         )
         for i, code in enumerate(codes)
     ]
-    needle_tok_total = sum(len(b) for b in needle_id_blocks)
 
     # Pre-tokenize 16 diverse template entries with a counter prefix for fast O(N) assembly
-    # (even at 512K tokens, this takes < 0.5s with Rust tokenizers!).
+    # (even at 1M tokens, this takes < 1s with Rust tokenizers!).
     entry_body_ids = [tok.encode(f"] {s}\n") for s in HAYSTACK_SENTENCES]
     prefix_open = tok.encode("[Entry ")
+    newline_ids = tok.encode("\n")
+    pad_filler_ids = tok.encode(
+        "Archived instrumentation notes confirm nominal calibration across all monitoring stations.\n"
+    )
     num_digits = max(6000, min(40000, (target_ctx // 14) + 256))
     digit_ids = tok.encode_batch([f"{i:05d}" for i in range(num_digits)])
 
-    budget = max(64, target_ctx - len(header_ids) - len(footer_ids) - needle_tok_total)
+    body_target = max(64, target_ctx - len(header_ids) - len(footer_ids))
     body_ids: list[int] = []
     entry_idx = 1
     next_needle = 0
-    needle_targets = [int(budget * d) for d in depths]
+    needle_targets = [int(body_target * d) for d in depths]
+    rem_needle_toks = sum(len(b) for b in needle_id_blocks)
 
-    while len(body_ids) < budget:
+    while len(body_ids) + rem_needle_toks < body_target:
         while next_needle < len(needle_id_blocks) and len(body_ids) >= needle_targets[next_needle]:
-            body_ids.extend(needle_id_blocks[next_needle])
+            nb = needle_id_blocks[next_needle]
+            body_ids.extend(nb)
+            rem_needle_toks -= len(nb)
             next_needle += 1
         d_tok = digit_ids[entry_idx % len(digit_ids)]
         s_tok = entry_body_ids[(entry_idx - 1) % len(entry_body_ids)]
-        if len(body_ids) + len(prefix_open) + len(d_tok) + len(s_tok) > budget and len(body_ids) > 0:
+        entry_len = len(prefix_open) + len(d_tok) + len(s_tok)
+        if len(body_ids) + entry_len + rem_needle_toks > body_target and len(body_ids) > 0:
             break
         body_ids.extend(prefix_open)
         body_ids.extend(d_tok)
@@ -340,8 +348,25 @@ def build_longctx_prompt(
         entry_idx += 1
 
     while next_needle < len(needle_id_blocks):
-        body_ids.extend(needle_id_blocks[next_needle])
+        nb = needle_id_blocks[next_needle]
+        body_ids.extend(nb)
+        rem_needle_toks -= len(nb)
         next_needle += 1
+
+    # Pad cleanly right up to exact body_target (no undershoot at 1M!)
+    rem_pad = body_target - len(body_ids)
+    if rem_pad > 0 and pad_filler_ids:
+        while rem_pad >= len(pad_filler_ids):
+            body_ids.extend(pad_filler_ids)
+            rem_pad -= len(pad_filler_ids)
+        if rem_pad > 0:
+            if newline_ids and rem_pad >= len(newline_ids):
+                take = rem_pad - len(newline_ids)
+                if take > 0:
+                    body_ids.extend(pad_filler_ids[:take])
+                body_ids.extend(newline_ids)
+            else:
+                body_ids.extend(pad_filler_ids[:rem_pad])
 
     full_ids = header_ids + body_ids + footer_ids
     return full_ids, codes, depths
@@ -414,6 +439,8 @@ def main() -> int:
                     help="Path to Inkling-2-Mini model directory")
     ap.add_argument("--max-tokens", type=int, default=None,
                     help="Number of decode tokens per context length (default: 256 with --needle, else 64)")
+    ap.add_argument("--max-ctx", type=int, default=None,
+                    help="Optional explicit --max-ctx override passed to inkling2_engine")
     ap.add_argument("--prefill-chunk", type=int, default=1024,
                     help="Prefill chunk size passed to inkling2_engine (default: 1024)")
     ap.add_argument("--kv-fp8", action="store_true",
@@ -428,6 +455,8 @@ def main() -> int:
     dspark_grp.add_argument("--dspark-bf16", action="store_true", help="Enable DSpark BF16 drafter")
     dspark_grp.add_argument("--dspark-fp8", action="store_true", help="Enable DSpark FP8 drafter")
     dspark_grp.add_argument("--dspark-nvfp4", action="store_true", help="Enable DSpark NVFP4 drafter")
+    ap.add_argument("--draft-vocab", type=str, default=None,
+                    help="Optional DSpark --draft-vocab mode (auto|65536|32768|full)")
     ap.add_argument("--needle", action="store_true",
                     help="Embed secret needles across context and verify exact retrieval")
     ap.add_argument("--num-needles", type=int, default=3,
@@ -473,6 +502,8 @@ def main() -> int:
         engine_flags.append("--dspark-fp8")
     elif args.dspark_nvfp4:
         engine_flags.append("--dspark-nvfp4")
+    if args.draft_vocab:
+        engine_flags.extend(["--draft-vocab", args.draft_vocab])
     if args.engine_args:
         engine_flags.extend(shlex.split(args.engine_args))
 
@@ -494,7 +525,8 @@ def main() -> int:
             tok_file.write_text(" ".join(str(x) for x in ids) + "\n", encoding="utf-8")
             bj = td_path / f"ctx_{ctx}.json"
 
-            max_ctx_arg = len(ids) + args.max_tokens + 64
+            min_needed_ctx = len(ids) + args.max_tokens + 64
+            max_ctx_arg = max(args.max_ctx, min_needed_ctx) if args.max_ctx is not None else min_needed_ctx
             cmd = [
                 str(args.engine),
                 "--model", str(args.model),
@@ -519,7 +551,12 @@ def main() -> int:
                 })
                 continue
 
-            ctx_timeout_s = max(args.timeout_s, 1200.0) if ctx >= 262144 else args.timeout_s
+            if ctx >= 1000000:
+                ctx_timeout_s = max(args.timeout_s, 3600.0)
+            elif ctx >= 262144:
+                ctx_timeout_s = max(args.timeout_s, 1200.0)
+            else:
+                ctx_timeout_s = args.timeout_s
             log(
                 f"Running ctx={ctx} (actual_T={len(ids)}, build={t_build1 - t_build0:.2f}s, "
                 f"uma_used={used_gib:.1f}/{tot_gib:.1f} GiB, cap={args.mem_cap_gib:.1f} GiB, "
