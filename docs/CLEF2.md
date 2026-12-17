@@ -84,7 +84,7 @@ short requests totaling at most 2,032 tokens. Long inputs use causal padding
 and fixed 256-token projection tiles. Padding is excluded from the head and usage.
 
 `X-Timeout-Ms` accepts 1–60,000 ms and defaults to 5,000. For long prompts set
-`X-Timeout-Ms: 60000` and allow at least that long in the client. The budget includes
+`X-Timeout-Ms: 60000` and allow at least that long in the client. Conflicting duplicate timeout or content-type headers are rejected. The budget includes
 parsing and queueing. Socket reads retain the server read deadline. A full queue
 returns 429, an expired request 504, and an unavailable decision engine 503.
 An expired or disconnected request may finish its current GPU step.
@@ -188,3 +188,24 @@ The live check varies the payment status, receipt total or tallest bar at two
 resolutions. It thresholds noul at 0.5 and rounds score to the nearest level.
 These are correlated questions about the same visual fact. The check measures
 basic image conditioning, not general OCR accuracy or BF16 probability parity.
+
+### Scheduler and memory stress
+
+Run the following on a dedicated loopback test instance with vision enabled.
+Use the matching mode for each launch. The idle test deliberately generates
+queue saturation, deadlines and a full 65,536-token request. The test client
+requires Pillow with WebP support and the server requires libwebp.so.7.
+
+```bash
+# Start separately with SPARKLES_CLEF unset, shared + IDLE=1, or shared + IDLE=0.
+python3 tests/test_clef_stress.py --port 8000 --model qwen4-35b-a3b --mode disabled
+python3 tests/test_clef_stress.py --port 8000 --model qwen4-35b-a3b --mode idle
+python3 tests/test_clef_stress.py --port 8000 --model qwen4-35b-a3b --mode interleaved
+```
+
+Use `SPARKLES_CLEF_IDLE` to set the idle policy. Compare the printed generation
+digests for identical prompts across modes. The interleaved test checks that
+a multi-image decision made during generation matches its idle result.
+The idle test verifies recovery with the same short decision before and
+after expiry and long prefill. A timeout does not preempt an executing GPU
+kernel. This test does not inject CUDA faults into the shared process.

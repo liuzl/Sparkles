@@ -925,6 +925,7 @@ static HttpReadStatus read_http_request(int fd, HttpRequest& req) {
     }
 
     const size_t body_limit = req.path == "/v1/systemone" ? joint::body_limit : MAX_BODY_BYTES;
+    bool   has_timeout = false;
     bool   has_cl = false;
     size_t content_length = 0u;
     bool   has_te = false;
@@ -939,10 +940,17 @@ static HttpReadStatus read_http_request(int fd, HttpRequest& req) {
         std::string k = to_lower_ascii(hline.substr(0, col));
         std::string v = trim_ows(std::string_view(hline).substr(col + 1u));
         if (req.path=="/v1/systemone" && k=="x-timeout-ms") {
-            if (!parse_decimal_size(v,60000,req.timeout_ms) || !req.timeout_ms)
+            size_t timeout = 0;
+            if (!parse_decimal_size(v, 60000, timeout) || !timeout ||
+                (has_timeout && req.timeout_ms != timeout))
                 return HttpReadStatus::BAD_REQUEST;
+            req.timeout_ms = timeout;
+            has_timeout = true;
         } else if (req.path=="/v1/systemone" && k=="content-type") {
-            req.media_type=to_lower_ascii(trim_ows(v.substr(0,v.find(';'))));
+            auto type = to_lower_ascii(trim_ows(v.substr(0, v.find(';'))));
+            if (type.empty() || (!req.media_type.empty() && type != req.media_type))
+                return HttpReadStatus::BAD_REQUEST;
+            req.media_type = std::move(type);
         } else if (k == "content-length") {
             size_t cl_val = 0u;
             if (!parse_decimal_size(v, std::numeric_limits<size_t>::max(), cl_val)) {
@@ -3349,7 +3357,7 @@ static bool handle_client(int client_fd, const ServerContext* ctx, const Release
             "HTTP/1.1 204 No Content\r\n"
             "Access-Control-Allow-Origin: *\r\n"
             "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
-            "Access-Control-Allow-Headers: Content-Type, Authorization, x-api-key, anthropic-version, anthropic-beta\r\n"
+            "Access-Control-Allow-Headers: Content-Type, Authorization, x-api-key, anthropic-version, anthropic-beta, X-Timeout-Ms\r\n"
             "Connection: close\r\n\r\n");
     } else if (req.method == "GET" && (req.path == "/health" || req.path == "/healthz")) {
         handle_health(client_fd, *ctx);

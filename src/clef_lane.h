@@ -32,6 +32,9 @@ class Lane {
     std::atomic<bool> failed{false};
 
     void finish(Task& job, int status) {
+        // HTTP writers can outlive the queue slot. Drop patch buffers
+        // before admitting another request, also on cancellation/failure.
+        job->media.clear();
         count--;
         job->done.set_value(job->expired() ? 504 : status);
         job.reset();

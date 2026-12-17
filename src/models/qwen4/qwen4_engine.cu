@@ -15039,15 +15039,23 @@ static bool encode_or_lookup_vision_span(
         fprintf(stderr, "qwen4_engine: VisionEmbedCache alloc_slot failed\n");
         return false;
     }
+    // alloc_slot publishes the key before encoding. Invalidate it on any
+    // early exit, including a C++ allocation exception in the encoder.
+    struct PendingEmbedding {
+        VisionEmbedCache& cache;
+        uint64_t key;
+        bool ready = false;
+        ~PendingEmbedding() { if (!ready) cache.erase(key); }
+    } pending{eng->vision_enc.cache, key};
     std::string verr;
     bool ok = qwen4_vision_encode(
         &eng->vision_enc, sp.patches_f32, sp.grid_t, sp.grid_h, sp.grid_w,
         d_slot, eng->stream, nullptr, &verr);
     if (!ok) {
-        eng->vision_enc.cache.erase(key);
         fprintf(stderr, "qwen4_engine: vision encode failed: %s\n", verr.c_str());
         return false;
     }
+    pending.ready = true;
     return true;
 }
 

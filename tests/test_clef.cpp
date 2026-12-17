@@ -199,6 +199,17 @@ int main(int argc, char** argv) {
     }
     assert(overflow);
     auto long_job = make(long_body);
+    JsonValue numbers;
+    assert(JsonParser::parse(R"([1.00,1e3,1e-5,-0.00,0.00010,1e16,1e15,123456789012345678901])", numbers));
+    assert(joint::canonical(numbers) ==
+           "[1.0,1000.0,1e-05,-0.0,0.0001,1e+16,1000000000000000.0,123456789012345678901]");
+    auto numeric = [&](const std::string& value) {
+        auto req = body;
+        req.replace(req.find("\"确认\""), 8, "{\"amount\":" + value + "}");
+        return make(req);
+    };
+    auto decimal = numeric("1000.00"), exponent = numeric("1e3");
+    assert(decimal->ids == exponent->ids && decimal->meta == exponent->meta);
 #ifndef CLEF_TEST_VISION
     const auto visual = std::string(R"({"images":["data:image/png;base64,AQID"],)") + body.substr(1);
     auto photo = make(visual);
@@ -208,10 +219,17 @@ int main(int argc, char** argv) {
     assert(lane.enqueue(text_job) && lane.enqueue(photo) && lane.enqueue(make(body)));
     assert(lane.tick(false) && last_batch == 1 && lane.pending() == 2);
     assert(lane.tick(false) && photo->done.get_future().get() == 200);
+    assert(photo->media.empty());
     assert(lane.tick(false) && trace == "SLS");
     auto pair = make(std::string(R"({"images":["data:image/png;base64,AQID","data:image/png;base64,BAUG"],)") + body.substr(1));
     assert(pair->ids.size() == photo->ids.size() + 66 && pair->ids[102] == 248053);
     assert(lane.enqueue(pair) && lane.tick(false) && pair->done.get_future().get() == 200);
+    assert(pair->media.empty());
+    auto abandoned = make(visual);
+    assert(lane.enqueue(abandoned));
+    abandoned->cancelled = true;
+    lane.tick(true, true);
+    assert(abandoned->media.empty() && abandoned->done.get_future().get() == 504);
     auto alias = body;
     alias.replace(alias.find(joint::model), std::strlen(joint::model), joint::workers_model);
     auto w = make(alias);
@@ -284,6 +302,27 @@ int main(int argc, char** argv) {
     assert(trace.empty() && !lane.pending());
     ServerContext ctx{};
     ctx.scheduler = &scheduler;
+    auto wire_status = [&](const std::string& wire, int expected) {
+        int fd[2];
+        assert(socketpair(AF_UNIX, SOCK_STREAM, 0, fd) == 0);
+        assert(write(fd[1], wire.data(), wire.size()) == ssize_t(wire.size()));
+        shutdown(fd[1], SHUT_WR);
+        assert(!handle_client(fd[0], &ctx, [](int) {}));
+        close(fd[0]);
+        char buf[2048];
+        auto n = read(fd[1], buf, sizeof buf);
+        assert(n > 0);
+        close(fd[1]);
+        std::string response(buf, n);
+        assert(response.find("HTTP/1.1 " + std::to_string(expected)) == 0);
+        return response;
+    };
+    std::string path = " /v1/systemone HTTP/1.1\r\n";
+    assert(wire_status("OPTIONS" + path + "\r\n", 204).find("X-Timeout-Ms") != std::string::npos);
+    wire_status("POST" + path + "X-Timeout-Ms: 1\r\nX-Timeout-Ms: 5000\r\n\r\n", 400);
+    wire_status("POST" + path + "Content-Type: text/plain\r\nContent-Type: application/json\r\n\r\n", 400);
+    wire_status("POST" + path + "Content-Length: 2097153\r\n\r\n", 413);
+    wire_status("POST" + path + "Transfer-Encoding: chunked\r\n\r\n200001\r\n", 413);
     post(ctx, body, 404);
     ctx.decisions = &lane;
     // A full queue must reject before doing schema and image work.

@@ -1,3 +1,4 @@
+.DEFAULT_GOAL := all
 CUDA_HOME ?= /usr/local/cuda-13.5
 NVCC      := $(CUDA_HOME)/bin/nvcc
 ARCH_FLAG := -gencode arch=compute_121a,code=sm_121a

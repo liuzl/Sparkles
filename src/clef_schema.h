@@ -4,6 +4,7 @@
 #include "core/sparkles_image.h"
 #include <algorithm>
 #include <cmath>
+#include <charconv>
 #include <sstream>
 #include <stdexcept>
 #include <vector>
@@ -25,6 +26,20 @@ inline void check(bool ok) {
 }
 
 inline string canonical(const JsonValue& v) {
+    // Match Python json.dumps after parsing. Preserve arbitrary-precision
+    // integers and keep this normalization local to the decision prompt.
+    if (v.is_number() && v.num_raw.find_first_of(".eE") != string::npos) {
+        const double mag = std::abs(v.nval);
+        const bool scientific = mag >= 1e16 || (mag > 0 && mag < 1e-4);
+        char buf[48];
+        auto result = std::to_chars(buf, buf + sizeof buf, v.nval,
+                                    scientific ? std::chars_format::scientific : std::chars_format::fixed);
+        check(result.ec == std::errc{});
+        string value(buf, result.ptr);
+        if (!scientific && value.find('.') == string::npos)
+            value += ".0";
+        return value;
+    }
     if (!v.is_object() && !v.is_array())
         return v.to_json();
     string s = v.is_object() ? "{" : "[";

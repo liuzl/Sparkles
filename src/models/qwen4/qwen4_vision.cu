@@ -621,6 +621,8 @@ __nv_bfloat16* VisionEmbedCache::alloc_slot(
         evict_one_lru();
     }
 
+    // Grow metadata before acquiring a device allocation.
+    entries_.reserve(entries_.size() + 1);
     __nv_bfloat16* d_buf = nullptr;
     if (cudaMalloc(&d_buf, bytes) != cudaSuccess) return nullptr;
 
