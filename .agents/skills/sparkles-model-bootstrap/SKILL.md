@@ -10,7 +10,7 @@ description: >-
 
 # Sparkles model bootstrap and autoresearch
 
-Use this playbook to bring a new model from raw Hugging Face weights to a certified, canonical `sparkles_server --arch <slug>` backend on NVIDIA DGX Spark (`GB10`, `sm_121a`, 119.6 GiB unified LPDDR5X). The workflow distills the Qwen4-35B-A3B (`v1.8.0`) and Inkling-2-Mini (Sprint 10C) integrations into five phases.
+Use this playbook to bring a new model from raw Hugging Face weights to a certified, canonical `sparkles_server --arch <slug>` backend on NVIDIA DGX Spark (`GB10`, `sm_121a`, 119.6 GiB unified LPDDR5X). The workflow distills the Qwen4-35B-A3B (`v1.9.0`) and Inkling-2-Mini (Sprint 10C) integrations into five phases.
 
 Three rules govern every phase:
 
@@ -75,8 +75,8 @@ Run iterative sprints driven by `program_<slug>.md` (generated from [resources/p
 
 For each sprint, inspect the roofline gap and file dependency graph, then fan out `N` orthogonal workstreams:
 
-- **Axis 1 (`c1` decode and speculation).** `cudaMalloc` residency, 128-bit coalesced GEMV, fused MoE and attention blocks, full-step CUDA 13.5 `SWITCH` graphs, speculative drafters (`MTP`, `DFlash`, `DSpark`, `SuffixIndex`), and pruned draft shortlists.
-- **Axis 2 (prefill and long context).** Tensor Core prefill (`cuBLASLt` or native `OMMA.SF`/`QMMA.SF`/`HMMA`), paged FP8 or NVFP4 KV cache, disk prefix caching (`--kv-disk-dir`), and `8K` to `256K+` needle verification.
+- **Axis 1 (`c1` decode and speculation).** `cudaMalloc` residency, 128-bit coalesced GEMV, fused MoE and attention blocks, full-step CUDA 13.5 `SWITCH` graphs, speculative drafters (`MTP`, `DFlash`, `DSpark`, `SuffixIndex`), lossless Leviathan sampled drafting, 1-pass register-resident Top-20 sampling, and pruned draft shortlists.
+- **Axis 2 (prefill and long context).** Tensor Core prefill (`cuBLASLt` or native `OMMA.SF`/`QMMA.SF`/`HMMA`), PTX `discard.global.L2` dead-buffer eviction, mutually-exclusive phase workspace arenas (`d_phase_arena`), zero-`-lcuda` CUDA VMM demand-paged KV (`src/core/vmm_slab.h`), paged FP8 or NVFP4 KV cache, disk prefix caching (`--kv-disk-dir`), and `8K` to `256K+` needle verification.
 - **Axis 3 (live serving saturation and compiler tuning).** Batched speculative graphs (`c4` to `c32`), Sarathi prefill-decode piggybacking, Cortex-X925 P-core affinity, `opencode_stress` stability, PTXAS tuning via [../compileiq-bootstrap/SKILL.md](../compileiq-bootstrap/SKILL.md), and live telemetry via [../rex-live-board/SKILL.md](../rex-live-board/SKILL.md).
 - **Non-blocking side tracks.** Read-only architecture blueprints, cross-model numerical or SASS audits, and remote-GPU hardware-independent quantization or sanitizer sweeps that need zero local GB10 lock time.
 
@@ -89,7 +89,9 @@ Promote only production code and locked baselines to `main`:
 - **Promote to `main`.** `src/models/<slug>/`, `src/core/sparkles_registry.cpp`, `Makefile`, `nix/package.nix`, `tests/`, `tests/test-vectors/<slug>/`, `bench/baselines/<slug>_*.json`, and `README.md`, `docs/ARCHITECTURE.md`, `docs/BENCHMARKS.md`, and `docs/TESTING.md`.
 - **Keep strictly on `autoresearch/<slug>-gb10`.** `program_<slug>.md`, `results_<slug>.tsv`, `bench/<slug>/` oracle scripts, roofline notes, and raw experiment artifacts.
 
-Before merging or pushing, run `make test-cpu`, full `compute-sanitizer` (`memcheck`, `initcheck`, `synccheck`, `racecheck`), `make test-vectors-<slug>`, `make test-quality-hard`, the leak scan in [references/quality-and-cert-gates.md](references/quality-and-cert-gates.md), and [../unslop/SKILL.md](../unslop/SKILL.md) on all modified documentation.
+Before merging or pushing, run `make test-cpu`, confirm `0` `libcuda.so` `DT_NEEDED` entries (`readelf -d`) and `STACK:0 LOCAL:0`, run `compute-sanitizer` (`memcheck`, `initcheck`, `synccheck`, and UMA-safe `racecheck`), `make test-vectors-<slug>`, `make test-quality-hard`, the leak scan in [references/quality-and-cert-gates.md](references/quality-and-cert-gates.md), and [../unslop/SKILL.md](../unslop/SKILL.md) on all modified documentation.
+
+**UMA-safe `racecheck` rule on 119.6 GiB GB10.** Never run unfiltered `compute-sanitizer --tool racecheck` on full 35B resident weights on 119.6 GiB unified memory. Shadow tracking tables allocate 75+ GiB on top of 42.6 GiB weights and trigger the Linux OOM killer. Always run `racecheck` on `< 2 GiB` synthetic unit tests (`test_engine_parity`, `test_serving_engine`) or filter strictly with `--kernel-name kns=<target_substring>` plus `--ple-disk --max-ctx 2048 --prefill-chunk 512 --max-tokens 16` so total unified memory stays well below `80 GiB`.
 
 ## References and related skills
 

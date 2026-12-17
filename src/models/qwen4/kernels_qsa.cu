@@ -1921,12 +1921,15 @@ static __global__ void __launch_bounds__(256, 2) qsa_idx_select_expand_multibloc
 /* Warp-parallel 1024-thread exact Top-K block selection + ascending sort + expansion + tail append.
  * - Pass 1: vectorized coalesced float4 sweep -> 11-bit histogram (key >> 20, 2048 bins) using
  *   hardware __match_any_sync warp-aggregated atomics (32x less SMEM contention!).
+ *   When n_blocks <= 8192 (<= 32K ctx at ratio=4), Pass 1 simultaneously caches exact 32-bit
+ *   keys in SMEM (32 KiB unioned with candidate buffers -> 44.2 KiB total < 48 KiB limit) so
+ *   Pass 2 refines & collects purely from SMEM with ZERO second DRAM read of scores!
  * - Parallel reverse prefix-sum across all 1024 threads (zero serial tid==0 loops!).
- * - Pass 2 (Fast Path, cnt_bstar <= 3072): 1 coalesced float4 filter pass collects guaranteed
- *   top blocks + bstar candidates into SMEM, then refines bottom 20 bits purely in SMEM
+ * - Pass 2 (n_blocks > 8192 Fast Path, cnt_bstar <= 3072): 1 coalesced float4 filter pass collects
+ *   guaranteed top blocks + bstar candidates into SMEM, then refines bottom 20 bits purely in SMEM
  *   (exact deterministic lower-index tie-breaking!).
- * - Fallback Path (cnt_bstar > 3072, e.g. degenerate all-zero ties): 2 coalesced 10-bit
- *   radix passes + ordered warp-ballot compaction.
+ * - Fallback Path (n_blocks > 8192 && cnt_bstar > 3072, e.g. degenerate all-zero ties): 2 coalesced
+ *   10-bit radix passes + ordered warp-ballot compaction.
  * - Sorts chosen_blocks ascending in SMEM for monotonic DRAM locality in QSA attention! */
 static __global__ void __launch_bounds__(1024, 1) qsa_idx_select_expand_kernel(
     int32_t* __restrict__ sel_tokens,
@@ -1940,6 +1943,7 @@ static __global__ void __launch_bounds__(1024, 1) qsa_idx_select_expand_kernel(
 {
     constexpr uint32_t NT = 1024u;
     constexpr uint32_t MAX_CANDS = 3072u;
+    constexpr uint32_t SMEM_KEY_CAP = 8192u;
     const uint32_t t    = blockIdx.x;
     const uint32_t tid  = threadIdx.x;
     const uint32_t warp = tid >> 5;
@@ -1955,15 +1959,21 @@ static __global__ void __launch_bounds__(1024, 1) qsa_idx_select_expand_kernel(
         return;
     }
 
-    __shared__ uint32_t s_hist[2048];          /*  8.0 KiB */
-    __shared__ uint32_t s_cand_key[MAX_CANDS]; /* 12.0 KiB */
-    __shared__ int32_t  s_cand_idx[MAX_CANDS]; /* 12.0 KiB */
-    __shared__ int32_t  s_chosen[1024];        /*  4.0 KiB */
-    __shared__ uint32_t s_warp[32];            /*  0.125 KiB */
+    __shared__ uint32_t s_hist[2048];                  /*  8.0 KiB */
+    __shared__ union {
+        alignas(16) uint32_t s_keys[SMEM_KEY_CAP];     /* 32.0 KiB: exact 32-bit key cache (n_blocks <= 8192) */
+        struct {
+            uint32_t key[MAX_CANDS];                   /* 12.0 KiB: bstar candidates (n_blocks > 8192) */
+            int32_t  idx[MAX_CANDS];                   /* 12.0 KiB */
+        } cand;                                        /* 24.0 KiB */
+    } sm_buf;
+    __shared__ int32_t  s_chosen[1024];                /*  4.0 KiB */
+    __shared__ uint32_t s_warp[32];                    /*  0.125 KiB */
     __shared__ uint32_t s_bstar, s_n_gt_coarse, s_cnt_bstar;
     __shared__ uint32_t s_win_bin, s_win_excl, s_win_cnt;
     __shared__ uint32_t s_gt_cnt, s_eq_cnt, s_tie_cnt;
 
+    const bool cache_in_smem = (n_blocks <= SMEM_KEY_CAP);
     const float* row = scores + (uint64_t)t * score_stride;
     const bool aligned4 = ((((uintptr_t)row) & 15u) == 0u);
     const uint32_t n4 = aligned4 ? (n_blocks >> 2) : 0u;
@@ -1977,13 +1987,22 @@ static __global__ void __launch_bounds__(1024, 1) qsa_idx_select_expand_kernel(
 
     for (uint32_t i4 = tid; i4 < n4_full; i4 += NT) {
         const float4 v = row4[i4];
-        qsa_warp_hist_add(s_hist, min(qsa_score_to_key(v.x) >> 20, 2047u), 0xffffffffu, lane);
-        qsa_warp_hist_add(s_hist, min(qsa_score_to_key(v.y) >> 20, 2047u), 0xffffffffu, lane);
-        qsa_warp_hist_add(s_hist, min(qsa_score_to_key(v.z) >> 20, 2047u), 0xffffffffu, lane);
-        qsa_warp_hist_add(s_hist, min(qsa_score_to_key(v.w) >> 20, 2047u), 0xffffffffu, lane);
+        const uint32_t k0 = qsa_score_to_key(v.x);
+        const uint32_t k1 = qsa_score_to_key(v.y);
+        const uint32_t k2 = qsa_score_to_key(v.z);
+        const uint32_t k3 = qsa_score_to_key(v.w);
+        if (cache_in_smem) {
+            *(uint4*)&sm_buf.s_keys[i4 * 4u] = make_uint4(k0, k1, k2, k3);
+        }
+        qsa_warp_hist_add(s_hist, min(k0 >> 20, 2047u), 0xffffffffu, lane);
+        qsa_warp_hist_add(s_hist, min(k1 >> 20, 2047u), 0xffffffffu, lane);
+        qsa_warp_hist_add(s_hist, min(k2 >> 20, 2047u), 0xffffffffu, lane);
+        qsa_warp_hist_add(s_hist, min(k3 >> 20, 2047u), 0xffffffffu, lane);
     }
     for (uint32_t i = n4_full * 4u + tid; i < n_blocks; i += NT) {
-        const uint32_t bin = min(qsa_score_to_key(row[i]) >> 20, 2047u);
+        const uint32_t k = qsa_score_to_key(row[i]);
+        if (cache_in_smem) sm_buf.s_keys[i] = k;
+        const uint32_t bin = min(k >> 20, 2047u);
         atomicAdd(&s_hist[bin], 1u);
     }
     __syncthreads();
@@ -2089,8 +2108,95 @@ static __global__ void __launch_bounds__(1024, 1) qsa_idx_select_expand_kernel(
         __syncthreads();
     };
 
-    if (cnt_bstar <= MAX_CANDS) {
-        /* 3A. Fast Path: 1 coalesced sweep collects gt_coarse + bstar candidates in SMEM! */
+    if (cache_in_smem) {
+        /* 3S. SMEM-Cached Pass 2 (n_blocks <= 8192): ZERO second DRAM read of scores!
+         * All exact 32-bit keys live in sm_buf.s_keys[0..n_blocks-1]; refine bottom 20 bits
+         * + exact deterministic lower-index tie-breaker purely in SMEM! */
+        uint32_t rem = k_blocks - s_n_gt_coarse;
+        if (cnt_bstar == rem) {
+            if (tid == 0u) s_gt_cnt = 0u;
+            __syncthreads();
+            const uint32_t min_key = bstar << 20;
+            for (uint32_t i = tid; i < n_blocks; i += NT) {
+                if (sm_buf.s_keys[i] >= min_key) {
+                    const uint32_t p = atomicAdd(&s_gt_cnt, 1u);
+                    s_chosen[p] = (int32_t)i;
+                }
+            }
+            __syncthreads();
+        } else {
+            uint32_t thresh = bstar << 20;
+            #pragma unroll
+            for (uint32_t pass = 0u; pass < 2u; ++pass) {
+                const uint32_t shift = (pass == 0u) ? 10u : 0u;
+                const uint32_t mask  = (pass == 0u) ? 0xfff00000u : 0xfffffc00u;
+                s_hist[tid] = 0u;
+                __syncthreads();
+                for (uint32_t i = tid; i < n_blocks; i += NT) {
+                    const uint32_t k = sm_buf.s_keys[i];
+                    if ((k & mask) == thresh) {
+                        atomicAdd(&s_hist[(k >> shift) & 1023u], 1u);
+                    }
+                }
+                __syncthreads();
+                scan1024_desc(rem);
+                thresh |= (s_win_bin << shift);
+                rem    -= s_win_excl;
+            }
+
+            if (tid == 0u) { s_gt_cnt = 0u; s_eq_cnt = 0u; }
+            __syncthreads();
+            if (s_win_cnt == rem) {
+                for (uint32_t i = tid; i < n_blocks; i += NT) {
+                    if (sm_buf.s_keys[i] >= thresh) {
+                        const uint32_t p = atomicAdd(&s_gt_cnt, 1u);
+                        s_chosen[p] = (int32_t)i;
+                    }
+                }
+                __syncthreads();
+            } else {
+                const uint32_t gt_total = k_blocks - rem;
+                for (uint32_t base = 0u; base < n_blocks; base += NT) {
+                    const uint32_t idx = base + tid;
+                    const uint32_t key = (idx < n_blocks) ? sm_buf.s_keys[idx] : 0u;
+                    const bool is_gt = (idx < n_blocks) && (key > thresh);
+                    const bool is_eq = (idx < n_blocks) && (key == thresh);
+                    if (is_gt) {
+                        const uint32_t p = atomicAdd(&s_gt_cnt, 1u);
+                        s_chosen[p] = (int32_t)idx;
+                    }
+                    if (s_eq_cnt < rem) {
+                        const uint32_t eq_ballot = __ballot_sync(0xffffffffu, is_eq);
+                        const uint32_t eq_rank   = (uint32_t)__popc(eq_ballot & ((1u << lane) - 1u));
+                        if (lane == 0u) s_warp[warp] = (uint32_t)__popc(eq_ballot);
+                        __syncthreads();
+                        uint32_t w_off = 0u, tot_eq = 0u;
+                        if (warp == 0u) {
+                            uint32_t v = s_warp[lane];
+                            #pragma unroll
+                            for (int off = 1; off < 32; off <<= 1) {
+                                const uint32_t nv = __shfl_up_sync(0xffffffffu, v, off);
+                                if (lane >= (uint32_t)off) v += nv;
+                            }
+                            s_warp[lane] = v;
+                        }
+                        __syncthreads();
+                        w_off  = (warp > 0u) ? s_warp[warp - 1u] : 0u;
+                        tot_eq = s_warp[31];
+                        const uint32_t eq_pos = s_eq_cnt + w_off + eq_rank;
+                        if (is_eq && eq_pos < rem) {
+                            s_chosen[gt_total + eq_pos] = (int32_t)idx;
+                        }
+                        __syncthreads();
+                        if (tid == 0u) s_eq_cnt += tot_eq;
+                        __syncthreads();
+                    }
+                }
+                __syncthreads();
+            }
+        }
+    } else if (cnt_bstar <= MAX_CANDS) {
+        /* 3A. Global Fast Path (n_blocks > 8192): 1 coalesced sweep collects gt_coarse + bstar candidates in SMEM! */
         if (tid == 0u) { s_gt_cnt = 0u; s_eq_cnt = 0u; }
         __syncthreads();
 
@@ -2102,8 +2208,8 @@ static __global__ void __launch_bounds__(1024, 1) qsa_idx_select_expand_kernel(
                 s_chosen[p] = (int32_t)idx;
             } else if (bin == bstar) {
                 const uint32_t p = atomicAdd(&s_eq_cnt, 1u);
-                s_cand_key[p] = key;
-                s_cand_idx[p] = (int32_t)idx;
+                sm_buf.cand.key[p] = key;
+                sm_buf.cand.idx[p] = (int32_t)idx;
             }
         };
 
@@ -2124,7 +2230,7 @@ static __global__ void __launch_bounds__(1024, 1) qsa_idx_select_expand_kernel(
         uint32_t rem = k_blocks - s_n_gt_coarse;
         if (cnt == rem) {
             for (uint32_t c = tid; c < cnt; c += NT) {
-                s_chosen[s_n_gt_coarse + c] = s_cand_idx[c];
+                s_chosen[s_n_gt_coarse + c] = sm_buf.cand.idx[c];
             }
             __syncthreads();
         } else {
@@ -2137,7 +2243,7 @@ static __global__ void __launch_bounds__(1024, 1) qsa_idx_select_expand_kernel(
                 s_hist[tid] = 0u;
                 __syncthreads();
                 for (uint32_t c = tid; c < cnt; c += NT) {
-                    const uint32_t k = s_cand_key[c];
+                    const uint32_t k = sm_buf.cand.key[c];
                     if ((k & mask) == thresh) {
                         atomicAdd(&s_hist[(k >> shift) & 1023u], 1u);
                     }
@@ -2150,18 +2256,18 @@ static __global__ void __launch_bounds__(1024, 1) qsa_idx_select_expand_kernel(
 
             const uint32_t tie_total = s_win_cnt;
             for (uint32_t c = tid; c < cnt; c += NT) {
-                if (s_cand_key[c] > thresh) {
+                if (sm_buf.cand.key[c] > thresh) {
                     const uint32_t p = atomicAdd(&s_gt_cnt, 1u);
-                    s_chosen[p] = s_cand_idx[c];
+                    s_chosen[p] = sm_buf.cand.idx[c];
                 }
             }
             __syncthreads();
 
             if (tie_total == rem) {
                 for (uint32_t c = tid; c < cnt; c += NT) {
-                    if (s_cand_key[c] == thresh) {
+                    if (sm_buf.cand.key[c] == thresh) {
                         const uint32_t p = atomicAdd(&s_gt_cnt, 1u);
-                        s_chosen[p] = s_cand_idx[c];
+                        s_chosen[p] = sm_buf.cand.idx[c];
                     }
                 }
                 __syncthreads();
@@ -2171,7 +2277,7 @@ static __global__ void __launch_bounds__(1024, 1) qsa_idx_select_expand_kernel(
                 #pragma unroll
                 for (uint32_t r = 0u; r < 3u; ++r) {
                     const uint32_t c = tid + r * NT;
-                    if (c < cnt) eq_flags[r] = (s_cand_key[c] == thresh);
+                    if (c < cnt) eq_flags[r] = (sm_buf.cand.key[c] == thresh);
                 }
                 if (tid == 0u) s_tie_cnt = 0u;
                 __syncthreads();
@@ -2180,7 +2286,7 @@ static __global__ void __launch_bounds__(1024, 1) qsa_idx_select_expand_kernel(
                     const uint32_t c = tid + r * NT;
                     if (c < cnt && eq_flags[r]) {
                         const uint32_t p = atomicAdd(&s_tie_cnt, 1u);
-                        s_cand_key[p] = (uint32_t)s_cand_idx[c];
+                        sm_buf.cand.key[p] = (uint32_t)sm_buf.cand.idx[c];
                     }
                 }
                 __syncthreads();
@@ -2193,7 +2299,7 @@ static __global__ void __launch_bounds__(1024, 1) qsa_idx_select_expand_kernel(
                     s_hist[tid] = 0u;
                     __syncthreads();
                     for (uint32_t c = tid; c < n_ties; c += NT) {
-                        const uint32_t ix = s_cand_key[c];
+                        const uint32_t ix = sm_buf.cand.key[c];
                         if ((ix & mask) == idx_thresh) {
                             atomicAdd(&s_hist[(ix >> shift) & 1023u], 1u);
                         }
@@ -2204,7 +2310,7 @@ static __global__ void __launch_bounds__(1024, 1) qsa_idx_select_expand_kernel(
                     idx_rem    -= s_win_excl;
                 }
                 for (uint32_t c = tid; c < n_ties; c += NT) {
-                    const uint32_t ix = s_cand_key[c];
+                    const uint32_t ix = sm_buf.cand.key[c];
                     if (ix <= idx_thresh) {
                         const uint32_t p = atomicAdd(&s_gt_cnt, 1u);
                         s_chosen[p] = (int32_t)ix;
@@ -3454,7 +3560,7 @@ static __global__ void __launch_bounds__(128, 3) qsa_attention_prefill_mq4_d256_
     constexpr uint32_t D = 256u;
     constexpr uint32_t G = 8u;
     const uint32_t kh   = blockIdx.x;
-    const uint32_t g    = blockIdx.y;
+    const uint32_t g    = (gridDim.y - 1u) - blockIdx.y; /* Reverse-LPT: longest causal query blocks first */
     const uint32_t t0   = g * 4u;
     const uint32_t nq   = min(4u, T - t0);
 
@@ -3768,7 +3874,7 @@ static __global__ void __launch_bounds__(128, 3) qsa_attention_prefill_mq4_d256_
     __syncwarp();
 
     /* Coalesced 128-bit uint4 gate read + sigmoid + uint4 FP16 output store (32 lanes x 8 halfs = 256!) */
-    const uint32_t q_t_e = blockIdx.y * 4u + warp;
+    const uint32_t q_t_e = ((gridDim.y - 1u) - blockIdx.y) * 4u + warp;
     const uint32_t h_base_e = blockIdx.x * G;
     for (uint32_t qh = 0u; qh < G; ++qh) {
         const uint64_t base = ((uint64_t)q_t_e * H + h_base_e + qh) * D + lane * 8u;
@@ -3815,7 +3921,7 @@ static __global__ void __launch_bounds__(128, 3) qsa_attention_prefill_mq4_fp8_d
     constexpr float kv_unpack_mul = (KV_MODE == 2 && !KV_E5M2) ? 8.0f : 1.0f;
 
     const uint32_t kh   = blockIdx.x;
-    const uint32_t g    = blockIdx.y;
+    const uint32_t g    = (gridDim.y - 1u) - blockIdx.y; /* Reverse-LPT: longest causal query blocks first */
 
     const uint32_t tid  = threadIdx.x;
     const uint32_t warp = tid >> 5;
@@ -4174,7 +4280,7 @@ static __global__ void __launch_bounds__(128, 3) qsa_attention_prefill_mq4_fp8_d
     const uint32_t lane_e = threadIdx.x & 31u;
     const uint32_t gid_e  = lane_e >> 2;
     const uint32_t tid4_e = lane_e & 3u;
-    const uint32_t q_t_e  = blockIdx.y * 4u + warp_e;
+    const uint32_t q_t_e  = ((gridDim.y - 1u) - blockIdx.y) * 4u + warp_e;
     if (q_t_e >= T) return;
     const float inv_la = (l_a > 0.0f) ? fast_rcp_f32(l_a) : 0.0f;
     const float inv_lb = (l_b > 0.0f) ? fast_rcp_f32(l_b) : 0.0f;
@@ -5862,7 +5968,7 @@ static __global__ void __launch_bounds__(128) qsa_attention_prefill_tc_d256_g8_k
     constexpr uint32_t D = 256u;
     constexpr uint32_t G = 8u;
     const uint32_t kh   = blockIdx.x;
-    const uint32_t t    = blockIdx.y;
+    const uint32_t t    = (gridDim.y - 1u) - blockIdx.y; /* Reverse-LPT: longest causal queries first */
     const uint32_t pos  = pos0 + t;
     const bool sparse   = (is_sparse[t] != 0u);
     const uint32_t n    = sparse ? n_sel[t] : (pos + 1u);
@@ -9425,8 +9531,9 @@ static __device__ __forceinline__ void qsa_k1_unpack_chunk_smem(
 
 /* Fused K1-Shared GQA-8 D=256 Split-K Verify Attention (KV_MODE in {0=FP16, 1=FP8, 2=NVFP4}, K1 in {2,3,4}):
  * - Grid = (Hkv, B, splits), Block = 128 * K1 (K1 warp-groups of 4 warps = 1 warp-group per verify step d).
- * - ALL 128*K1 threads cooperatively load & unpack each 16-token KV tile ONCE from DRAM into shared
- *   s_K[16][264] and s_V[16][264] (zero bank conflicts!), cutting KV DRAM traffic by ~K1x!
+ * - ALL 128*K1 threads cooperatively load each 16-token KV tile ONCE from DRAM, unpacking K into aliased
+ *   s_KV[16][264] while prefetching compressed V into registers (overlapping V DRAM latency with QK^T +
+ *   softmax!), then unpacking V into s_KV[16][264] between existing barriers (-8.45 KB SMEM, 0 extra barriers!).
  * - Each warp-group holds ONLY 1 verify step's q_reg[4][2] and o[4][4] -> identical register pressure to K1=1!
  * - Dense regime (union_cnt == 0xFFFFFFFF): 1x linear sweep over 0..p0+K1-1 with exact causal guard p <= p0+d.
  * - Sparse/mixed regime: 1x sweep over deduplicated union_packed with exact ((mask >> d) & 1) && (p <= p0+d). */
@@ -9474,9 +9581,9 @@ qsa_attention_gqa8_d256_batch_verify_k1_kernel(
     const uint32_t j1      = min(n_tot, j0 + per);
     const uint32_t row_idx = step_d * B + sess;
 
-    float* part_row = partial + (uint64_t)row_idx * H * splits * (256u + 2u);
     if (splits > 1u && j0 >= j1) {
         if (sub_tid < 8u) {
+            float* part_row = partial + (uint64_t)row_idx * H * splits * (256u + 2u);
             float* dst = part_row + ((uint64_t)(kh * 8u + sub_tid) * splits + split) * (256u + 2u);
             dst[0] = -3e38f;
             dst[1] = 0.0f;
@@ -9491,14 +9598,15 @@ qsa_attention_gqa8_d256_batch_verify_k1_kernel(
     const float* v_scale    = (KV_MODE != 0) ? (pt ? v_scale_all : (v_scale_all + (uint64_t)slot * kvs_stride_elems)) : nullptr;
     const uint8_t* k_bscale = (KV_MODE == 2) ? (pt ? k_bscale_all : (k_bscale_all + (uint64_t)slot * kv_bscale_stride)) : nullptr;
     const uint8_t* v_bscale = (KV_MODE == 2) ? (pt ? v_bscale_all : (v_bscale_all + (uint64_t)slot * kv_bscale_stride)) : nullptr;
+    const void* k4_src          = (K1 == 4u && tid >= 256u) ? vc : kc;
+    const uint8_t* k4_bscale    = (K1 == 4u && tid >= 256u) ? v_bscale : k_bscale;
 
     __shared__ uint32_t s_p_phys[16];
     __shared__ uint32_t s_p_idx[16];
     __shared__ uint8_t  s_kmask[16];
     __shared__ float    s_ksc[16];
     __shared__ float    s_vsc[16];
-    __shared__ alignas(16) __half s_K[16][264];
-    __shared__ alignas(16) __half s_V[16][264];
+    __shared__ alignas(16) __half s_KV[16][264];
     __shared__ float    s_S[K1][4][16][8];
     __shared__ float    s_m[K1][8];
     __shared__ float    s_denom[K1][8];
@@ -9560,7 +9668,7 @@ qsa_attention_gqa8_d256_batch_verify_k1_kernel(
         }
         __syncthreads();
 
-        /* 2. Cooperative DRAM loads + unpack of 16 K & 16 V tokens ONCE into s_K[16][264], s_V[16][264] */
+        /* 2. Cooperative DRAM loads: unpack 16 K tokens into s_KV[16][264] while prefetching V into registers! */
         if constexpr (KV_MODE != 0) {
             if (tid < 16u) {
                 if (s_kmask[tid] != 0u) {
@@ -9574,43 +9682,42 @@ qsa_attention_gqa8_d256_batch_verify_k1_kernel(
             }
         }
 
+        uint2   v_nv4 = make_uint2(0u, 0u);
+        uint8_t v_bs  = 0u;
+        uint4   v_fp8 = make_uint4(0u, 0u, 0u, 0u);
+        uint4   v_h0  = make_uint4(0u, 0u, 0u, 0u), v_h1 = make_uint4(0u, 0u, 0u, 0u);
+
         if constexpr (K1 == 4u) {
-            /* 512 threads = exact 1:1 map to 256 K chunks (0..255) + 256 V chunks (256..511) */
-            const bool is_v = (tid >= 256u);
+            /* 512 threads = 1:1 map to 256 K chunks (0..255) + 256 V chunks (256..511);
+             * K unpacks immediately to s_KV while V stays prefetched in registers across QK^T! */
+            const bool is_v  = (tid >= 256u);
             const uint32_t tok = (tid & 255u) >> 4;
             const uint32_t c16 = tid & 15u;
-            const bool ok_t = (s_kmask[tok] != 0u);
-            uint2 nv4_r = make_uint2(0u, 0u);
-            uint8_t nv4_b = 0u;
-            uint4 fp8_r = make_uint4(0u, 0u, 0u, 0u);
-            uint4 f16_0 = make_uint4(0u, 0u, 0u, 0u), f16_1 = make_uint4(0u, 0u, 0u, 0u);
+            const bool ok_t  = (s_kmask[tok] != 0u);
             if (ok_t) {
                 const uint64_t sl = (uint64_t)s_p_phys[tok] * Hkv + kh;
-                const void* src = is_v ? vc : kc;
                 if constexpr (KV_MODE == 2) {
-                    nv4_r = *(const uint2*)((const uint8_t*)src + sl * 128ull + c16 * 8u);
-                    nv4_b = (is_v ? v_bscale : k_bscale)[sl * 16ull + c16];
+                    v_nv4 = *(const uint2*)((const uint8_t*)k4_src + sl * 128ull + c16 * 8u);
+                    v_bs  = k4_bscale[sl * 16ull + c16];
                 } else if constexpr (KV_MODE == 1) {
-                    fp8_r = *(const uint4*)((const uint8_t*)src + sl * 256ull + c16 * 16u);
+                    v_fp8 = *(const uint4*)((const uint8_t*)k4_src + sl * 256ull + c16 * 16u);
                 } else {
-                    const uint4* sp = (const uint4*)((const __half*)src + sl * 256ull + c16 * 16u);
-                    f16_0 = sp[0];
-                    f16_1 = sp[1];
+                    const uint4* sp = (const uint4*)((const __half*)k4_src + sl * 256ull + c16 * 16u);
+                    v_h0 = sp[0];
+                    if (!is_v) v_h1 = sp[1];
                 }
             }
-            qsa_k1_unpack_chunk_smem<KV_MODE>(
-                is_v ? &s_V[tok][c16 * 16u] : &s_K[tok][c16 * 16u],
-                ok_t, nv4_r, nv4_b, fp8_r, f16_0, f16_1, is_v);
+            if (!is_v) {
+                qsa_k1_unpack_chunk_smem<KV_MODE>(&s_KV[tok][c16 * 16u], ok_t, v_nv4, v_bs, v_fp8, v_h0, v_h1, false);
+            }
         } else if constexpr (K1 == 2u) {
-            /* 256 threads: each thread issues K and V loads for (tok, c16) in parallel, then unpacks both */
             const uint32_t tok = tid >> 4;
             const uint32_t c16 = tid & 15u;
             const bool ok_t = (s_kmask[tok] != 0u);
-            uint2 k_nv4 = make_uint2(0u, 0u), v_nv4 = make_uint2(0u, 0u);
-            uint8_t k_bs = 0u, v_bs = 0u;
-            uint4 k_fp8 = make_uint4(0u, 0u, 0u, 0u), v_fp8 = make_uint4(0u, 0u, 0u, 0u);
-            uint4 k_h0 = make_uint4(0u, 0u, 0u, 0u), k_h1 = make_uint4(0u, 0u, 0u, 0u);
-            uint4 v_h0 = make_uint4(0u, 0u, 0u, 0u), v_h1 = make_uint4(0u, 0u, 0u, 0u);
+            uint2   k_nv4 = make_uint2(0u, 0u);
+            uint8_t k_bs  = 0u;
+            uint4   k_fp8 = make_uint4(0u, 0u, 0u, 0u);
+            uint4   k_h0  = make_uint4(0u, 0u, 0u, 0u), k_h1 = make_uint4(0u, 0u, 0u, 0u);
             if (ok_t) {
                 const uint64_t sl = (uint64_t)s_p_phys[tok] * Hkv + kh;
                 if constexpr (KV_MODE == 2) {
@@ -9628,58 +9735,46 @@ qsa_attention_gqa8_d256_batch_verify_k1_kernel(
                     v_h0 = vp[0]; v_h1 = vp[1];
                 }
             }
-            qsa_k1_unpack_chunk_smem<KV_MODE>(&s_K[tok][c16 * 16u], ok_t, k_nv4, k_bs, k_fp8, k_h0, k_h1, false);
-            qsa_k1_unpack_chunk_smem<KV_MODE>(&s_V[tok][c16 * 16u], ok_t, v_nv4, v_bs, v_fp8, v_h0, v_h1, true);
+            qsa_k1_unpack_chunk_smem<KV_MODE>(&s_KV[tok][c16 * 16u], ok_t, k_nv4, k_bs, k_fp8, k_h0, k_h1, false);
         } else {
-            /* K1 == 3 (384 threads): issue chunk c0=tid and (if tid<128) c1=tid+384 in parallel, then unpack */
-            const bool is_v0 = (tid >= 256u);
-            const uint32_t tok0 = (tid & 255u) >> 4;
-            const uint32_t c16_0 = tid & 15u;
-            const bool ok0 = (s_kmask[tok0] != 0u);
-
-            const bool has1 = (tid < 128u);
-            const uint32_t tok1 = 8u + (tid >> 4);
-            const uint32_t c16_1 = tid & 15u;
-            const bool ok1 = has1 && (s_kmask[tok1] != 0u);
-
-            uint2 nv4_0 = make_uint2(0u, 0u), nv4_1 = make_uint2(0u, 0u);
-            uint8_t bs_0 = 0u, bs_1 = 0u;
-            uint4 fp8_0 = make_uint4(0u, 0u, 0u, 0u), fp8_1 = make_uint4(0u, 0u, 0u, 0u);
-            uint4 h0_0 = make_uint4(0u, 0u, 0u, 0u), h1_0 = make_uint4(0u, 0u, 0u, 0u);
-            uint4 h0_1 = make_uint4(0u, 0u, 0u, 0u), h1_1 = make_uint4(0u, 0u, 0u, 0u);
-
-            if (ok0) {
-                const uint64_t sl0 = (uint64_t)s_p_phys[tok0] * Hkv + kh;
-                const void* src0 = is_v0 ? vc : kc;
+            /* K1 == 3 (384 threads): tid 0..255 unpack K -> s_KV; tid 0..127 & 256..383 prefetch V into regs */
+            const uint32_t c16   = tid & 15u;
+            const bool     has_k = (tid < 256u);
+            const uint32_t k_tok = tid >> 4;
+            const bool     has_v = (tid < 128u) || (tid >= 256u);
+            const uint32_t v_tok = (tid >= 256u) ? ((tid - 256u) >> 4) : (8u + (tid >> 4));
+            const bool     ok_k  = has_k && (s_kmask[k_tok] != 0u);
+            const bool     ok_v  = has_v && (s_kmask[v_tok] != 0u);
+            uint2   k_nv4 = make_uint2(0u, 0u);
+            uint8_t k_bs  = 0u;
+            uint4   k_fp8 = make_uint4(0u, 0u, 0u, 0u);
+            uint4   k_h0  = make_uint4(0u, 0u, 0u, 0u), k_h1 = make_uint4(0u, 0u, 0u, 0u);
+            if (ok_k) {
+                const uint64_t sl_k = (uint64_t)s_p_phys[k_tok] * Hkv + kh;
                 if constexpr (KV_MODE == 2) {
-                    nv4_0 = *(const uint2*)((const uint8_t*)src0 + sl0 * 128ull + c16_0 * 8u);
-                    bs_0  = (is_v0 ? v_bscale : k_bscale)[sl0 * 16ull + c16_0];
+                    k_nv4 = *(const uint2*)((const uint8_t*)kc + sl_k * 128ull + c16 * 8u);
+                    k_bs  = k_bscale[sl_k * 16ull + c16];
                 } else if constexpr (KV_MODE == 1) {
-                    fp8_0 = *(const uint4*)((const uint8_t*)src0 + sl0 * 256ull + c16_0 * 16u);
+                    k_fp8 = *(const uint4*)((const uint8_t*)kc + sl_k * 256ull + c16 * 16u);
                 } else {
-                    const uint4* sp0 = (const uint4*)((const __half*)src0 + sl0 * 256ull + c16_0 * 16u);
-                    h0_0 = sp0[0]; h1_0 = sp0[1];
+                    const uint4* kp = (const uint4*)((const __half*)kc + sl_k * 256ull + c16 * 16u);
+                    k_h0 = kp[0]; k_h1 = kp[1];
                 }
             }
-            if (ok1) {
-                const uint64_t sl1 = (uint64_t)s_p_phys[tok1] * Hkv + kh;
+            if (ok_v) {
+                const uint64_t sl_v = (uint64_t)s_p_phys[v_tok] * Hkv + kh;
                 if constexpr (KV_MODE == 2) {
-                    nv4_1 = *(const uint2*)((const uint8_t*)vc + sl1 * 128ull + c16_1 * 8u);
-                    bs_1  = v_bscale[sl1 * 16ull + c16_1];
+                    v_nv4 = *(const uint2*)((const uint8_t*)vc + sl_v * 128ull + c16 * 8u);
+                    v_bs  = v_bscale[sl_v * 16ull + c16];
                 } else if constexpr (KV_MODE == 1) {
-                    fp8_1 = *(const uint4*)((const uint8_t*)vc + sl1 * 256ull + c16_1 * 16u);
+                    v_fp8 = *(const uint4*)((const uint8_t*)vc + sl_v * 256ull + c16 * 16u);
                 } else {
-                    const uint4* sp1 = (const uint4*)((const __half*)vc + sl1 * 256ull + c16_1 * 16u);
-                    h0_1 = sp1[0]; h1_1 = sp1[1];
+                    const uint4* vp = (const uint4*)((const __half*)vc + sl_v * 256ull + c16 * 16u);
+                    v_h0 = vp[0]; v_h1 = vp[1];
                 }
             }
-            qsa_k1_unpack_chunk_smem<KV_MODE>(
-                is_v0 ? &s_V[tok0][c16_0 * 16u] : &s_K[tok0][c16_0 * 16u],
-                ok0, nv4_0, bs_0, fp8_0, h0_0, h1_0, is_v0);
-            if (has1) {
-                qsa_k1_unpack_chunk_smem<KV_MODE>(
-                    &s_V[tok1][c16_1 * 16u],
-                    ok1, nv4_1, bs_1, fp8_1, h0_1, h1_1, true);
+            if (has_k) {
+                qsa_k1_unpack_chunk_smem<KV_MODE>(&s_KV[k_tok][c16 * 16u], ok_k, k_nv4, k_bs, k_fp8, k_h0, k_h1, false);
             }
         }
         __syncthreads();
@@ -9690,10 +9785,10 @@ qsa_attention_gqa8_d256_batch_verify_k1_kernel(
         #pragma unroll
         for (uint32_t b = 0u; b < 4u; ++b) {
             const uint32_t col = col_base + b * 16u;
-            const uint32_t a0 = *(const uint32_t*)&s_K[gid][col];
-            const uint32_t a1 = *(const uint32_t*)&s_K[gid + 8u][col];
-            const uint32_t a2 = *(const uint32_t*)&s_K[gid][col + 8u];
-            const uint32_t a3 = *(const uint32_t*)&s_K[gid + 8u][col + 8u];
+            const uint32_t a0 = *(const uint32_t*)&s_KV[gid][col];
+            const uint32_t a1 = *(const uint32_t*)&s_KV[gid + 8u][col];
+            const uint32_t a2 = *(const uint32_t*)&s_KV[gid][col + 8u];
+            const uint32_t a3 = *(const uint32_t*)&s_KV[gid + 8u][col + 8u];
             asm volatile(
                 "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
                 "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
@@ -9706,7 +9801,31 @@ qsa_attention_gqa8_d256_batch_verify_k1_kernel(
         s_S[step_d][warp][gid + 8u][tid4 * 2u + 1u] = sc3;
         __syncthreads();
 
-        /* 4. Exact per-step online softmax with bitmask + causal guard p <= pos_d */
+        /* 4a. Unpack prefetched V registers into aliased s_KV[16][264] (s_KV idle after Step 3 barrier,
+         *     frees V prefetch regs before softmax -> 0 spills & 0 extra barriers!) */
+        {
+            const bool has_v_u = (K1 == 2u) ? true
+                               : (K1 == 4u) ? (tid >= 256u)
+                                            : ((tid < 128u) || (tid >= 256u));
+            if (has_v_u) {
+                const uint32_t v_tok_u = (K1 == 2u) ? (tid >> 4)
+                                       : (K1 == 4u) ? ((tid - 256u) >> 4)
+                                                    : ((tid >= 256u) ? ((tid - 256u) >> 4) : (8u + (tid >> 4)));
+                const uint32_t v_c16_u = tid & 15u;
+                const bool     ok_v_u  = (s_kmask[v_tok_u] != 0u);
+                if constexpr (KV_MODE == 0 && K1 == 4u) {
+                    if (ok_v_u) {
+                        const uint64_t sl_v = (uint64_t)s_p_phys[v_tok_u] * Hkv + kh;
+                        v_h1 = ((const uint4*)((const __half*)k4_src + sl_v * 256ull + v_c16_u * 16u))[1];
+                    }
+                }
+                qsa_k1_unpack_chunk_smem<KV_MODE>(
+                    &s_KV[v_tok_u][v_c16_u * 16u], ok_v_u,
+                    v_nv4, v_bs, v_fp8, v_h0, v_h1, true);
+            }
+        }
+
+        /* 4b. Exact per-step online softmax with bitmask + causal guard p <= pos_d */
         const uint32_t qh_loc = warp * 2u + (lane >> 4);
         const uint32_t tk_loc = lane & 15u;
         const bool ok = (((s_kmask[tk_loc] >> step_d) & 1u) != 0u) && (s_p_idx[tk_loc] <= pos_d);
@@ -9759,10 +9878,10 @@ qsa_attention_gqa8_d256_batch_verify_k1_kernel(
         for (uint32_t b = 0u; b < 4u; ++b) {
             const uint32_t d0 = warp * 64u + b * 16u + gid;
             const uint32_t d1 = d0 + 8u;
-            const __half2 v0 = __halves2half2(s_V[t0][d0], s_V[t0 + 1u][d0]);
-            const __half2 v1 = __halves2half2(s_V[t0][d1], s_V[t0 + 1u][d1]);
-            const __half2 v2 = __halves2half2(s_V[t1][d0], s_V[t1 + 1u][d0]);
-            const __half2 v3 = __halves2half2(s_V[t1][d1], s_V[t1 + 1u][d1]);
+            const __half2 v0 = __halves2half2(s_KV[t0][d0], s_KV[t0 + 1u][d0]);
+            const __half2 v1 = __halves2half2(s_KV[t0][d1], s_KV[t0 + 1u][d1]);
+            const __half2 v2 = __halves2half2(s_KV[t1][d0], s_KV[t1 + 1u][d0]);
+            const __half2 v3 = __halves2half2(s_KV[t1][d1], s_KV[t1 + 1u][d1]);
             asm volatile(
                 "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
                 "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
@@ -9797,6 +9916,7 @@ qsa_attention_gqa8_d256_batch_verify_k1_kernel(
             out_row[idx_o1] = o3[b] * inv_o * dev_sigmoid(gate_row[idx_o1]);
         }
     } else {
+        float* part_row = partial + (uint64_t)row_idx * H * splits * (256u + 2u);
         if (sub_tid < 8u) {
             float* dst = part_row + ((uint64_t)(kh * 8u + sub_tid) * splits + split) * (256u + 2u);
             dst[0] = (s_m[step_d][sub_tid] > -1e30f) ? (s_m[step_d][sub_tid] * LN2) : -3e38f;

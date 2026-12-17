@@ -9,6 +9,7 @@ QWEN4_MK    := $(QWEN4_DIR)/model.mk
 QWEN4_HOST_HEADERS := \
 	src/core/sparkles_types.h \
 	src/core/steering_svec.h \
+	src/core/vmm_slab.h \
 	$(QWEN4_DIR)/q4gb10_format.h \
 	$(QWEN4_DIR)/qwen4_config.h \
 	$(QWEN4_DIR)/qwen4_kernels.h \

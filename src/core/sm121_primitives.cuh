@@ -150,6 +150,17 @@ __device__ __forceinline__ uint64_t l2_evict_first_policy() {
     return (uint64_t)pol;
 }
 
+/* Invalidate a 128-byte aligned L2 cache line without writeback (sm_80+ / sm_121a).
+ * SAFETY: ptr MUST be 128-byte aligned, every reader across all CTAs MUST have finished
+ * reading the entire 128-byte line, and the line MUST be overwritten before any future read. */
+__device__ __forceinline__ void l2_discard_128b(const void* ptr) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    asm volatile("discard.global.L2 [%0], 128;" :: "l"(ptr) : "memory");
+#else
+    (void)ptr;
+#endif
+}
+
 __device__ __forceinline__ uint4 ld_cs_u4(const void* ptr) {
     uint4 v;
     asm volatile("ld.global.nc.L1::no_allocate.L2::256B.v4.u32 {%0, %1, %2, %3}, [%4];"

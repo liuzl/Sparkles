@@ -1223,6 +1223,11 @@ static __global__ void __launch_bounds__(128) hc_down_scale_act_quant_kernel(
         for (int off = 16; off > 0; off >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, off));
         if ((tid & 31u) == 0u) smem[tid >> 5] = mx;
         __syncthreads();
+        if constexpr (OUT_IS_BF16) {
+            if (tid < 2u) l2_discard_128b((const uint8_t*)raw_in + (uint64_t)t * 256ull + (uint64_t)tid * 128ull);
+        } else {
+            if (tid < 4u) l2_discard_128b((const uint8_t*)raw_in + (uint64_t)t * 512ull + (uint64_t)tid * 128ull);
+        }
         if (tid == 0u) {
             const float bmx = fmaxf(fmaxf(smem[0], smem[1]), fmaxf(smem[2], smem[3]));
             const float sc = bmx * (1.0f / 448.0f);
@@ -1253,6 +1258,11 @@ static __global__ void __launch_bounds__(128) hc_down_scale_act_quant_kernel(
         for (int off = 16; off > 0; off >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, off));
         if ((tid & 31u) == 0u) smem[tid >> 5] = mx;
         __syncthreads();
+        if constexpr (OUT_IS_BF16) {
+            if (tid < 4u) l2_discard_128b((const uint8_t*)raw_in + (uint64_t)t * 512ull + (uint64_t)tid * 128ull);
+        } else {
+            if (tid < 8u) l2_discard_128b((const uint8_t*)raw_in + (uint64_t)t * 1024ull + (uint64_t)tid * 128ull);
+        }
         if (tid == 0u) {
             const float bmx = fmaxf(fmaxf(smem[0], smem[1]), fmaxf(smem[2], smem[3]));
             const float sc = bmx * (1.0f / 448.0f);
@@ -1615,6 +1625,13 @@ static __global__ void __launch_bounds__(512, 2) hc_norm_quant_inject_prefill_ke
     if (lane == 0u) s_ss[s][sw] = ss;
     __syncthreads();
 
+    /* All 4 streams of CTA t have finished reading blk[t, 0..2047]; discard dead scratch L2 lines. */
+    if constexpr (BLK_MODE == 2) {
+        if (tid < 32u) l2_discard_128b((const uint8_t*)blk + (uint64_t)t * 4096ull + (uint64_t)tid * 128ull);
+    } else if constexpr (BLK_MODE > 0) {
+        if (tid < 64u) l2_discard_128b((const uint8_t*)blk + (uint64_t)t * 8192ull + (uint64_t)tid * 128ull);
+    }
+
     const float tot_ss = s_ss[s][0] + s_ss[s][1] + s_ss[s][2] + s_ss[s][3];
     const float inv = rsqrtf(tot_ss * (1.0f / 2048.0f) + eps);
 
@@ -1861,6 +1878,15 @@ static __global__ void __launch_bounds__(128, 4) hc_up_scale_mix_fused_kernel(
         if ((tid & 31u) == 0u) s_dot[tid >> 5] = d;
     }
     __syncthreads();
+
+    /* All 128 threads of CTA t have finished reading up_raw[t, 0..8191] and xn_fp8[t, 0..8191]. */
+    if constexpr (OUT_IS_BF16) {
+        l2_discard_128b((const uint8_t*)up_raw + (uint64_t)t * 16384ull + (uint64_t)tid * 128ull);
+    } else {
+        l2_discard_128b((const uint8_t*)up_raw + (uint64_t)t * 32768ull + (uint64_t)tid * 128ull);
+        l2_discard_128b((const uint8_t*)up_raw + (uint64_t)t * 32768ull + (uint64_t)(tid + 128u) * 128ull);
+    }
+    if (tid < 64u) l2_discard_128b(xn_fp8 + (uint64_t)t * 8192ull + (uint64_t)tid * 128ull);
 
     if constexpr (WANT_SH_GATE) {
         if (tid == 0u) dst_sh_gate_logit[t] = s_dot[0] + s_dot[1] + s_dot[2] + s_dot[3];
@@ -2175,7 +2201,8 @@ static __global__ void __launch_bounds__(128, 4) hc_post_mix_quant_shgate_kernel
     float* __restrict__ dst_nvfp4_gsc,
     const __nv_bfloat16* __restrict__ sh_gate_w,
     float* __restrict__ dst_sh_gate_logit,
-    uint32_t T, uint32_t Tp)
+    uint32_t T, uint32_t Tp,
+    bool discard_src = false)
 {
     const uint32_t t = blockIdx.x;
     if (t >= Tp) return;
@@ -2237,6 +2264,15 @@ static __global__ void __launch_bounds__(128, 4) hc_post_mix_quant_shgate_kernel
         if ((tid & 31u) == 0u) s_dot[tid >> 5] = d;
     }
     __syncthreads();
+
+    /* Only discard src_mixed when caller proved it is strictly dead temporary scratch (tmp_bf16). */
+    if (discard_src) {
+        if constexpr (SRC_IS_BF16) {
+            if (tid < 32u) l2_discard_128b((const uint8_t*)src_mixed + (uint64_t)t * 4096ull + (uint64_t)tid * 128ull);
+        } else {
+            if (tid < 64u) l2_discard_128b((const uint8_t*)src_mixed + (uint64_t)t * 8192ull + (uint64_t)tid * 128ull);
+        }
+    }
 
     if constexpr (WANT_SH_GATE) {
         if (tid == 0u) dst_sh_gate_logit[t] = s_dot[0] + s_dot[1] + s_dot[2] + s_dot[3];
@@ -3100,10 +3136,15 @@ bool launch_hc_up_mix_prefill_fp8_tc(
     if (need_post) {
         const bool src_is_bf16 = (out_f32 == nullptr);
         const void* src_ptr    = src_is_bf16 ? (const void*)up_bf16 : (const void*)out_f32;
+        const bool discard_src = (tmp_bf16 != nullptr) &&
+                                 (src_ptr == (const void*)tmp_bf16) &&
+                                 (src_ptr != (const void*)dst_bf16) &&
+                                 (src_ptr != (const void*)dst_mixed_f32) &&
+                                 (((uintptr_t)src_ptr & 127u) == 0u);
 #define LAUNCH_HC_POST(BF, NV, SH) \
         hc_post_mix_quant_shgate_kernel<BF, NV, SH><<<Tp, 128, 0, stream>>>( \
             src_ptr, dst_fp8, dst_fp8_sc, post_bf16, dst_nvfp4_q, dst_nvfp4_sf, dst_nvfp4_gsc, \
-            sh_gate_w, dst_sh_gate_logit, T, Tp)
+            sh_gate_w, dst_sh_gate_logit, T, Tp, discard_src)
         if (src_is_bf16) {
             if (want_nvfp4 && want_sh)       LAUNCH_HC_POST(true, true, true);
             else if (want_nvfp4 && !want_sh) LAUNCH_HC_POST(true, true, false);

@@ -34,6 +34,56 @@ static constexpr uint32_t DFLASH2_DEFAULT_SHORTLIST = 65536u; /* L2-resident sta
 static constexpr uint32_t DFLASH2_MAX_SUPP          = 512u;   /* Per-sequence dynamic rare/CJK/code/needle supplement */
 static constexpr uint32_t DFLASH2_SPECIAL_START     = 248044u;
 static constexpr uint32_t DFLASH2_SPECIAL_END       = 248077u;
+static constexpr uint32_t DFLASH2_LEVIATHAN_MAX_K   = 20u;    /* Compact Top-Kd support for lossless Leviathan residual verify */
+
+/* Cached runtime env controls for lossless per-slot Leviathan sampled DFlash2 proposal shaping:
+ *   SPARKLES_DF2_LEVIATHAN_SHAPE (1=shaped Top-Kd stochastic Leviathan [default ON], 0=opt-out greedy point-mass)
+ *   SPARKLES_DF2_DRAFT_TAU       (slot-0 temperature multiplier on target temp, default 1.0)
+ *   SPARKLES_DF2_SLOT_TAU_SLOPE  (per-slot additive multiplier delta across slots 0..K-1, default 0.02)
+ *   SPARKLES_DF2_DRAFT_TOPK      (explicit cap K_d in [1..20], 0=auto min(target_top_k, 16) or 16)
+ *   SPARKLES_DF2_DRAFT_PRESENCE  (1=apply target presence_penalty to draft candidates, default 1) */
+struct DFlash2LeviathanEnvConfig {
+    bool     enabled        = true;
+    float    draft_tau      = 1.0f;
+    float    slot_tau_slope = 0.02f;
+    uint32_t draft_topk     = 0u;
+    bool     apply_presence = true;
+};
+
+bool                      dflash2_leviathan_shape_enabled();
+DFlash2LeviathanEnvConfig dflash2_get_leviathan_env_config();
+
+/* Exact compact Top-Kd (Kd <= 20) draft proposal distribution for one draft slot (176 B/slot).
+ * When k_eff == 0, target verification falls back to exact greedy point-mass q(x) = 1[x == dtok]. */
+struct DFlash2DraftDist {
+    int32_t  cand_id[DFLASH2_LEVIATHAN_MAX_K];
+    float    cand_prob[DFLASH2_LEVIATHAN_MAX_K];
+    uint32_t k_eff;
+    int32_t  chosen_tok;
+    float    chosen_prob;
+    uint32_t _pad;
+};
+
+/* Device-resident per-session stochastic draft-shaping control read inside captured draft CUDA graphs. */
+struct DFlash2DraftSampleCfg {
+    uint32_t        active;
+    float           target_temp;
+    float           target_top_p;
+    float           target_min_p;
+    uint32_t        target_top_k;
+    uint64_t        seed;
+    uint64_t        counter;
+    float           draft_tau;
+    float           slot_tau_slope;
+    uint32_t        draft_topk;
+    float           presence_penalty;
+    uint32_t        presence_slot;
+    uint32_t        presence_words;
+    uint32_t        apply_presence;
+    const uint32_t* d_presence_bits;
+    uint32_t        extra_pres_cnt;
+    int32_t         extra_pres_tok[DFLASH2_MAX_BLOCK];
+};
 
 /* Configure default draft shortlist vocab for newly loaded DFlash2 instances (0 = full 248K head). */
 void     dflash2_set_default_shortlist_vocab(uint32_t vocab_limit);
@@ -118,6 +168,16 @@ struct DFlash2VerifyState {
     uint32_t n_acc;                            /* accepted drafts in [0..kd] */
     int32_t  bonus_tok;                        /* ver_argmax[n_acc] */
     int32_t  rope_delta;                       /* signed M-RoPE offset for target verify */
+};
+
+/* Device-resident ping-pong state for 100% lossless lazy double-buffered GDN commit on c1 DFlash2
+ * (linear + 37-node tree + CUDA 13.5 Conditional SWITCH/IF graphs; unified 16-row stride per bank). */
+struct DFlash2LazyGdnState {
+    uint32_t pending;                           /* 0 = clean, 1..DFLASH2_MAX_TREE = pending steps to commit */
+    uint32_t bank;                              /* 0 or 1: ping-pong bank holding pending recovery */
+    uint32_t is_tree;                           /* 0 = linear 0..pending-1, 1 = tree path[bank][0..pending-1] */
+    uint32_t _pad;
+    uint8_t  path[2][DFLASH2_MAX_TREE];         /* committed tree row indices per bank */
 };
 
 struct DFlash2SwitchInput {
@@ -258,6 +318,7 @@ DFlash2State* dflash2_load(
 void dflash2_free(DFlash2State* st);
 void dflash2_reset(DFlash2State* st, cudaStream_t stream);
 void dflash2_reset_session(DFlash2State* st, uint32_t sess, cudaStream_t stream);
+void dflash2_clear_draft_dists_session(DFlash2State* st, uint32_t sess, cudaStream_t stream);
 const DFlash2Config& dflash2_config(const DFlash2State* st);
 uint32_t dflash2_shortlist_vocab(const DFlash2State* st);
 
@@ -294,6 +355,22 @@ bool dflash2_propose_batch(
     const int64_t* h_prefix_lens,
     cudaStream_t stream,
     bool allow_chain = false);
+
+/* Lossless Leviathan sampled batched B in [2, 4] DFlash2 draft pass.
+ * Per-session heterogeneous: greedy sessions (or when SPARKLES_DF2_LEVIATHAN_SHAPE=0) stay point-mass (k_eff=0);
+ * stochastic sessions sample from exact calibrated Top-Kd q_j and populate dflash2_batch_draft_dists_dev(st). */
+bool dflash2_propose_batch_sampled(
+    DFlash2State* st,
+    uint32_t B,
+    const int32_t* h_anchor_tokens,
+    const int64_t* h_prefix_lens,
+    const SamplingRowParams* h_sampling,
+    const uint32_t* d_presence_bits,
+    uint32_t presence_words,
+    cudaStream_t stream,
+    bool allow_chain = false);
+
+const DFlash2DraftDist* dflash2_batch_draft_dists_dev(const DFlash2State* st);
 
 void dflash2_get_batch_chain_stats(
     DFlash2State* st,
@@ -340,6 +417,22 @@ bool dflash2_propose(
     int64_t prefix_len,
     cudaStream_t stream,
     bool allow_chain = false);
+
+/* Lossless Leviathan sampled c1 DFlash2 draft pass (reuses captured draft CUDA Graph!).
+ * When sampling is greedy or SPARKLES_DF2_LEVIATHAN_SHAPE=0, behaves identically to dflash2_propose (0% greedy overhead).
+ * Otherwise samples per-slot from calibrated Top-Kd q_j and writes exact q_j into dflash2_draft_dists_dev(st). */
+bool dflash2_propose_sampled(
+    DFlash2State* st,
+    int32_t anchor_token,
+    int64_t prefix_len,
+    const SamplingRowParams* sampling,
+    const uint32_t* d_presence_bits,
+    uint32_t presence_words,
+    cudaStream_t stream,
+    bool allow_chain = false);
+
+/* Device pointer to c1 per-slot draft proposal distributions [DFLASH2_MAX_DRAFT]. */
+const DFlash2DraftDist* dflash2_draft_dists_dev(const DFlash2State* st);
 
 /* Query chained 2-step DFlash2 enablement & cumulative GPU trigger counters. */
 bool dflash2_chain_enabled(const DFlash2State* st);
@@ -457,6 +550,56 @@ bool launch_dflash2_gdn_commit_recovery(
     const float* rec_k,     /* [num_gdn_layers, 8, Hk, D] */
     const float* rec_decay, /* [num_gdn_layers, 8, Hv] */
     const uint32_t* d_n_acc,
+    uint32_t num_gdn_layers,
+    uint32_t Hk,
+    uint32_t Hv,
+    uint32_t Dl,
+    cudaStream_t stream,
+    bool state_bf16 = false);
+
+/* Lossless lazy-commit-aware linear GDN scan for c1 DFlash2 verify (T<=8 or T=1 commit_inplace).
+ * Commits any pending recovery from d_lazy_gdn->bank in FP32 registers before scanning into wr_bank = rd_bank ^ 1. */
+bool launch_dflash2_gdn_scan_verify(
+    float* d_lin_o,
+    void* d_lin_state,
+    const float* d_qkv,
+    const float* d_ga,
+    const float* d_gb,
+    float* d_rec_delta_layer,        /* [2, DFLASH2_MAX_TREE, Hv, Dl] */
+    float* d_rec_k_layer,            /* [2, DFLASH2_MAX_TREE, Hk, Dl] */
+    float* d_rec_decay_layer,        /* [2, DFLASH2_MAX_TREE, Hv] */
+    const DFlash2LazyGdnState* d_lazy_gdn,
+    uint32_t T,
+    uint32_t Hk,
+    uint32_t Hv,
+    uint32_t Dl,
+    bool vhead_tiled,
+    bool commit_inplace,
+    cudaStream_t stream,
+    bool state_bf16 = false);
+
+/* 1-block 32-thread device-side lazy GDN pending markers & boundary flush launchers (CUDA-Graph safe). */
+void launch_dflash2_mark_gdn_pending_linear(
+    DFlash2LazyGdnState* d_lazy_gdn,
+    const uint32_t* d_n_acc,
+    cudaStream_t stream);
+
+void launch_dflash2_mark_gdn_pending_tree(
+    DFlash2LazyGdnState* d_lazy_gdn,
+    const DFlash2TreeVerifyState* d_tvst,
+    cudaStream_t stream);
+
+void launch_dflash2_clear_gdn_pending(
+    DFlash2LazyGdnState* d_lazy_gdn,
+    cudaStream_t stream);
+
+bool launch_dflash2_gdn_flush_pending(
+    void* const* state_ptrs,
+    const uint8_t* vhead_tiled,
+    const float* rec_delta,          /* [num_gdn_layers, 2, DFLASH2_MAX_TREE, Hv, Dl] */
+    const float* rec_k,              /* [num_gdn_layers, 2, DFLASH2_MAX_TREE, Hk, Dl] */
+    const float* rec_decay,          /* [num_gdn_layers, 2, DFLASH2_MAX_TREE, Hv] */
+    const DFlash2LazyGdnState* d_lazy_gdn,
     uint32_t num_gdn_layers,
     uint32_t Hk,
     uint32_t Hv,
@@ -685,7 +828,7 @@ void launch_dflash2_tree_gdn_conv_silu_verify(
 
 bool launch_dflash2_tree_gdn_scan_verify(
     float* d_lin_o,
-    const void* d_lin_state,
+    void* d_lin_state,
     const float* d_qkv,
     const float* d_ga,
     const float* d_gb,
@@ -699,7 +842,8 @@ bool launch_dflash2_tree_gdn_scan_verify(
     uint32_t Dl,
     bool vhead_tiled,
     cudaStream_t stream,
-    bool state_bf16 = false);
+    bool state_bf16 = false,
+    const DFlash2LazyGdnState* d_lazy_gdn = nullptr);
 
 void launch_dflash2_tree_qsa_prep(
     int kv_mode,
@@ -829,5 +973,33 @@ bool dflash2_commit_taps_tree_from_vst_and_prep(
     const DFlash2TreeVerifyState* d_tvst,
     const __nv_bfloat16* d_taps,
     cudaStream_t stream);
+
+/* ============================================================================
+ * Lossless Leviathan Sampled Target Verify Kernel (c1 & Batched B=1..4, CUDA-Graph Safe)
+ *   - 1-pass Top-20 fast path (top_k in [2..20] + greedy): 1 DRAM pass, exact FP64
+ *     min(1, p_target(x_j) / q_j(x_j)) accept + exact inverse-CDF max(0, p - q) / Z residual.
+ *   - Full-vocab radix fallback (top_k == 0 or top_k > 20): exact streaming 248K Gumbel-Max
+ *     over max(0, p_target(v) - q_j(v)) with 2-word 64-bit register bloom filter and ZERO extra DRAM.
+ *   - Point-mass fallback (d_draft_dists == nullptr, mask bit 0, k_eff == 0, or chosen_tok != dtok)
+ *     and all-accept bonus row (d == spec_kd) match kernels_sampler.cu bit-for-bit.
+ *   - Standard serialized launches only (NO PDL on SM121).
+ * ============================================================================ */
+bool launch_dflash2_verify_sampled(
+    int32_t* d_out_tokens,
+    const float* d_logits,
+    const SamplingRowParams* d_params,
+    const SamplingRowParams* h_params,
+    const int32_t* d_vtoks,
+    const DFlash2DraftDist* d_draft_dists,
+    uint32_t spec_B,
+    uint32_t spec_kd,
+    RadixSamplerState* d_state,
+    uint32_t B_rows,
+    uint32_t vocab_size,
+    cudaStream_t stream,
+    const uint32_t* d_presence_bits = nullptr,
+    uint32_t presence_words = 0u,
+    uint32_t spec_row_base = 0u,
+    uint32_t draft_dist_sess_mask = 0xFFFFFFFFu);
 
 } /* namespace qwen4 */

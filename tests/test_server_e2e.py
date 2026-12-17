@@ -1217,11 +1217,18 @@ def run_zero_flag_and_mixed_ctx_e2e() -> None:
             f"Expected 32K auto kv_pages ({h_32k['kv_pages_total']}) << 1M ({pages_1m})"
         )
         ram_saved_gb = gpu_1m - h_32k["gpu_allocated_gb"]
-        assert ram_saved_gb >= 6.0, (
-            f"Expected --max-ctx 32768 to save >= 6 GB GPU RAM vs 1M (1M={gpu_1m:.2f}GB, 32K={h_32k['gpu_allocated_gb']:.2f}GB)"
-        )
+        if gpu_1m > 56.0:
+            # Eager (non-VMM) KV allocation: 32K auto-sizing must save >= 6 GB vs 1M
+            assert ram_saved_gb >= 6.0, (
+                f"Expected --max-ctx 32768 to save >= 6 GB GPU RAM vs 1M (1M={gpu_1m:.2f}GB, 32K={h_32k['gpu_allocated_gb']:.2f}GB)"
+            )
+        else:
+            # VMM demand-paged KV (Sprint 22C): 1M startup is already compact (<= 54 GB vs ~61.7 GB eager)
+            assert gpu_1m <= 54.0 and h_32k["gpu_allocated_gb"] <= gpu_1m + 0.05, (
+                f"Expected VMM 1M/32K compact GPU RAM <= 54 GB (1M={gpu_1m:.2f}GB, 32K={h_32k['gpu_allocated_gb']:.2f}GB)"
+            )
         print(f"  [21] Smart --max-ctx 32768 Auto-Sizing OK: kv_pages {pages_1m} -> {h_32k['kv_pages_total']}, "
-              f"GPU RAM {gpu_1m:.2f}GB -> {h_32k['gpu_allocated_gb']:.2f}GB (-{ram_saved_gb:.2f}GB saved!)")
+              f"GPU RAM {gpu_1m:.2f}GB -> {h_32k['gpu_allocated_gb']:.2f}GB (delta={-ram_saved_gb:+.2f}GB)")
     finally:
         stop_server_clean(proc_32k, "autosize-32k")
 

@@ -914,6 +914,15 @@ static __global__ void __launch_bounds__(128, 8) gdn_conv_silu_prep_f16_scaled_s
 
     for (uint32_t lt = lt0; lt < lt1; ++lt) {
         const float4 cur = decode_raw(b_cur, u_cur, xs_cur);
+        if (lt + 3u < lt1) {
+            __syncwarp();
+            if (lane < (IN_IS_BF16 ? 2u : 4u)) {
+                constexpr uint64_t elem_b = IN_IS_BF16 ? 2ull : 4ull;
+                l2_discard_128b((const uint8_t*)in_raw_seq +
+                                ((uint64_t)(t_strip + lt) * C + (uint64_t)head * 128ull) * elem_b +
+                                (uint64_t)lane * 128ull);
+            }
+        }
         if (lt + 1u < lt1) load_raw(t_strip + lt + 1u, (lt + 4u >= lt1), b_cur, u_cur, xs_cur);
         float y0 = dev_silu(fmaf(tw0.w, cur.x, fmaf(tw0.z, h2.x, fmaf(tw0.y, h1.x, tw0.x * h0.x))));
         float y1 = dev_silu(fmaf(tw1.w, cur.y, fmaf(tw1.z, h2.y, fmaf(tw1.y, h1.y, tw1.x * h0.y))));
@@ -2554,22 +2563,30 @@ static __global__ void __launch_bounds__(128, 3) gdn_wy_recurrence_tc_f16_kernel
         sparkles::sm121::cp_async_wait_all();
         __syncthreads();
 
-        /* 2. Compute U = U0 - W @ S^T via hardware ldmatrix.x4 + ldmatrix.x2 */
+        /* 2. Compute U = U0 - W @ S^T via hardware ldmatrix ping-pong across ks=0..7 */
         if (tid < 32u) {
             const float g_end = s_G[valid - 1u];
             s_expGend[tid] = (tid < valid) ? expf(g_end - s_G[tid]) : 0.0f;
         }
         #pragma unroll
-        for (uint32_t tm = 0; tm < 2u; ++tm) {
+        for (uint32_t tm = 0u; tm < 2u; ++tm) {
             const uint32_t r0 = tm * 16u + gid;
             const uint32_t r1 = r0 + 8u;
             float p0 = 0.0f, p1 = 0.0f, p2 = 0.0f, p3 = 0.0f;
+            uint32_t a0, a1, a2, a3, b0, b1;
+            gdn_ldmatrix_x4(a0, a1, a2, a3, (uint32_t)__cvta_generic_to_shared(&u_sm.m.s_mat[tm * 16u + ldm_a_row][ldm_a_c8]));
+            gdn_ldmatrix_x2(b0, b1,         (uint32_t)__cvta_generic_to_shared(&u_sm.m.s_S[warp * 8u + ldm_b_row][ldm_b_c8]));
             #pragma unroll
-            for (uint32_t ks = 0; ks < 8u; ++ks) {
-                uint32_t a0, a1, a2, a3, b0, b1;
-                gdn_ldmatrix_x4(a0, a1, a2, a3, (uint32_t)__cvta_generic_to_shared(&u_sm.m.s_mat[tm * 16u + ldm_a_row][ks * 16u + ldm_a_c8]));
-                gdn_ldmatrix_x2(b0, b1,         (uint32_t)__cvta_generic_to_shared(&u_sm.m.s_S[warp * 8u + ldm_b_row][ks * 16u + ldm_b_c8]));
+            for (uint32_t ks = 0u; ks < 8u; ++ks) {
+                uint32_t na0, na1, na2, na3, nb0, nb1;
+                if (ks + 1u < 8u) {
+                    gdn_ldmatrix_x4(na0, na1, na2, na3, (uint32_t)__cvta_generic_to_shared(&u_sm.m.s_mat[tm * 16u + ldm_a_row][(ks + 1u) * 16u + ldm_a_c8]));
+                    gdn_ldmatrix_x2(nb0, nb1,           (uint32_t)__cvta_generic_to_shared(&u_sm.m.s_S[warp * 8u + ldm_b_row][(ks + 1u) * 16u + ldm_b_c8]));
+                }
                 mma_m16n8k16_f16_f32(p0, p1, p2, p3, a0, a1, a2, a3, b0, b1);
+                if (ks + 1u < 8u) {
+                    a0 = na0; a1 = na1; a2 = na2; a3 = na3; b0 = nb0; b1 = nb1;
+                }
             }
             const float u0_0 = (r0 < valid) ? (__half2float(s_A[r0][lv_a]) - p0) : 0.0f;
             const float u0_1 = (r0 < valid) ? (__half2float(s_A[r0][lv_b]) - p1) : 0.0f;
@@ -2582,7 +2599,7 @@ static __global__ void __launch_bounds__(128, 3) gdn_wy_recurrence_tc_f16_kernel
         }
         __syncthreads();
 
-        /* 3. Async DMA Q -> s_mat and QK_dec -> s_A + pack s_expGend_h2, compute O! */
+        /* 3. Async DMA Q -> s_mat and QK_dec -> s_A + pack s_expGend_h2! */
         for (uint32_t idx = tid; idx < 32u * 16u; idx += 128u) {
             const uint32_t r  = idx >> 4;
             const uint32_t k8 = idx & 15u;
@@ -2598,37 +2615,36 @@ static __global__ void __launch_bounds__(128, 3) gdn_wy_recurrence_tc_f16_kernel
         sparkles::sm121::cp_async_wait_all();
         __syncthreads();
 
-        uint32_t o_pack_0[2], o_pack_1[2];
+        /* Phase 3(a): Inter-chunk Q @ S^T via ldmatrix ping-pong -> frees s_mat & s_S! */
+        float o0[2], o1[2], o2[2], o3[2];
         #pragma unroll
-        for (uint32_t tm = 0; tm < 2u; ++tm) {
+        for (uint32_t tm = 0u; tm < 2u; ++tm) {
             const uint32_t r0 = tm * 16u + gid;
             const uint32_t r1 = r0 + 8u;
             float inter0 = 0.0f, inter1 = 0.0f, inter2 = 0.0f, inter3 = 0.0f;
+            uint32_t a0, a1, a2, a3, b0, b1;
+            gdn_ldmatrix_x4(a0, a1, a2, a3, (uint32_t)__cvta_generic_to_shared(&u_sm.m.s_mat[tm * 16u + ldm_a_row][ldm_a_c8]));
+            gdn_ldmatrix_x2(b0, b1,         (uint32_t)__cvta_generic_to_shared(&u_sm.m.s_S[warp * 8u + ldm_b_row][ldm_b_c8]));
             #pragma unroll
-            for (uint32_t ks = 0; ks < 8u; ++ks) {
-                uint32_t a0, a1, a2, a3, b0, b1;
-                gdn_ldmatrix_x4(a0, a1, a2, a3, (uint32_t)__cvta_generic_to_shared(&u_sm.m.s_mat[tm * 16u + ldm_a_row][ks * 16u + ldm_a_c8]));
-                gdn_ldmatrix_x2(b0, b1,         (uint32_t)__cvta_generic_to_shared(&u_sm.m.s_S[warp * 8u + ldm_b_row][ks * 16u + ldm_b_c8]));
+            for (uint32_t ks = 0u; ks < 8u; ++ks) {
+                uint32_t na0, na1, na2, na3, nb0, nb1;
+                if (ks + 1u < 8u) {
+                    gdn_ldmatrix_x4(na0, na1, na2, na3, (uint32_t)__cvta_generic_to_shared(&u_sm.m.s_mat[tm * 16u + ldm_a_row][(ks + 1u) * 16u + ldm_a_c8]));
+                    gdn_ldmatrix_x2(nb0, nb1,           (uint32_t)__cvta_generic_to_shared(&u_sm.m.s_S[warp * 8u + ldm_b_row][(ks + 1u) * 16u + ldm_b_c8]));
+                }
                 mma_m16n8k16_f16_f32(inter0, inter1, inter2, inter3, a0, a1, a2, a3, b0, b1);
+                if (ks + 1u < 8u) {
+                    a0 = na0; a1 = na1; a2 = na2; a3 = na3; b0 = nb0; b1 = nb1;
+                }
             }
             const float eg0 = s_expG[r0];
             const float eg1 = s_expG[r1];
-            float o0 = inter0 * eg0, o1 = inter1 * eg0;
-            float o2 = inter2 * eg1, o3 = inter3 * eg1;
-
-            #pragma unroll
-            for (uint32_t kt = 0; kt < 2u; ++kt) {
-                uint32_t a0, a1, a2, a3, b0, b1;
-                gdn_ldmatrix_x4(a0, a1, a2, a3, (uint32_t)__cvta_generic_to_shared(&s_A[tm * 16u + ldm_a_row][kt * 16u + ldm_a_c8]));
-                gdn_ldmatrix_x2(b0, b1,         (uint32_t)__cvta_generic_to_shared(&s_U[warp * 8u + ldm_b_row][kt * 16u + ldm_b_c8]));
-                mma_m16n8k16_f16_f32(o0, o1, o2, o3, a0, a1, a2, a3, b0, b1);
-            }
-            o_pack_0[tm] = pack_f16x2_clamped(o0, o1);
-            o_pack_1[tm] = pack_f16x2_clamped(o2, o3);
+            o0[tm] = inter0 * eg0; o1[tm] = inter1 * eg0;
+            o2[tm] = inter2 * eg1; o3[tm] = inter3 * eg1;
         }
         __syncthreads();
 
-        /* Async DMA K -> s_mat overlapped with O staging, state decay, and vectorized HMUL2 s_U scaling! */
+        /* Async DMA K -> s_mat overlapped with Phase 3(b) QK_dec @ U^T + O staging (into dead s_S) + state decay + s_U scaling! */
         for (uint32_t idx = tid; idx < 32u * 16u; idx += 128u) {
             const uint32_t j  = idx >> 4;
             const uint32_t k8 = idx & 15u;
@@ -2637,16 +2653,31 @@ static __global__ void __launch_bounds__(128, 3) gdn_wy_recurrence_tc_f16_kernel
                 qkv_f16 + (uint64_t)t * C + (uint64_t)(Hk + kh) * 128u + k8 * 8u, (j < valid) ? 16 : 0);
         }
         sparkles::sm121::cp_async_commit();
-        #pragma unroll
-        for (uint32_t tm = 0; tm < 2u; ++tm) {
-            *(uint32_t*)&s_A[tm * 16u + gid     ][lv_a] = o_pack_0[tm];
-            *(uint32_t*)&s_A[tm * 16u + gid + 8u][lv_a] = o_pack_1[tm];
+
+        /* Phase 3(b): Intra-chunk O += QK_dec @ U^T (overlapped with K DMA; s_U loaded once!) */
+        {
+            uint32_t qb0_0, qb1_0, qb0_1, qb1_1;
+            gdn_ldmatrix_x2(qb0_0, qb1_0, (uint32_t)__cvta_generic_to_shared(&s_U[warp * 8u + ldm_b_row][ldm_b_c8]));
+            gdn_ldmatrix_x2(qb0_1, qb1_1, (uint32_t)__cvta_generic_to_shared(&s_U[warp * 8u + ldm_b_row][16u + ldm_b_c8]));
+            #pragma unroll
+            for (uint32_t tm = 0u; tm < 2u; ++tm) {
+                uint32_t qa0, qa1, qa2, qa3, qa4, qa5, qa6, qa7;
+                gdn_ldmatrix_x4(qa0, qa1, qa2, qa3, (uint32_t)__cvta_generic_to_shared(&s_A[tm * 16u + ldm_a_row][ldm_a_c8]));
+                gdn_ldmatrix_x4(qa4, qa5, qa6, qa7, (uint32_t)__cvta_generic_to_shared(&s_A[tm * 16u + ldm_a_row][16u + ldm_a_c8]));
+                mma_m16n8k16_f16_f32(o0[tm], o1[tm], o2[tm], o3[tm], qa0, qa1, qa2, qa3, qb0_0, qb1_0);
+                mma_m16n8k16_f16_f32(o0[tm], o1[tm], o2[tm], o3[tm], qa4, qa5, qa6, qa7, qb0_1, qb1_1);
+                *(uint32_t*)&u_sm.m.s_S[tm * 16u + gid     ][lv_a] = pack_f16x2_clamped(o0[tm], o1[tm]);
+                *(uint32_t*)&u_sm.m.s_S[tm * 16u + gid + 8u][lv_a] = pack_f16x2_clamped(o2[tm], o3[tm]);
+            }
         }
+
         const float c_dec = s_expG[valid - 1u];
         #pragma unroll
         for (uint32_t ks = 0; ks < 8u; ++ks) {
             s0[ks] *= c_dec; s1[ks] *= c_dec; s2[ks] *= c_dec; s3[ks] *= c_dec;
         }
+        /* s_U rows [warp*8 .. warp*8+7] are strictly warp-private between Phase 3(b) and scaling! */
+        __syncwarp();
         {
             const uint32_t lv = tid >> 2;
             const uint32_t j8 = (tid & 3u) * 8u;
@@ -2662,20 +2693,28 @@ static __global__ void __launch_bounds__(128, 3) gdn_wy_recurrence_tc_f16_kernel
         sparkles::sm121::cp_async_wait_all();
         __syncthreads();
 
-        /* Coalesced 64-byte uint4 burst store to out_f16 (4 consecutive threads = 32 FP16 = 64B/row!) */
+        /* Coalesced 64-byte uint4 burst store to out_f16 from dead s_S (4 consecutive threads = 64B/row!) */
         if (u_r < valid) {
-            *(uint4*)(out_f16 + ((uint64_t)(t0 + u_r) * Hv + h) * 128ull + v0 + u_c8) = *(const uint4*)&s_A[u_r][u_c8];
+            *(uint4*)(out_f16 + ((uint64_t)(t0 + u_r) * Hv + h) * 128ull + v0 + u_c8) = *(const uint4*)&u_sm.m.s_S[u_r][u_c8];
         }
 
-        /* 4. Update FP32 State S = exp(G_end) * S + K^T @ (exp(G_end - G) * U) via hardware ldmatrix.x4.trans! */
-        #pragma unroll
-        for (uint32_t ks = 0; ks < 8u; ++ks) {
+        /* 4. Update FP32 State S = exp(G_end) * S + K^T @ (exp(G_end - G) * U):
+         * Hoist both s_U ldmatrix.x2 once (16 -> 2!) + ping-pong K ldmatrix.x4.trans across ks=0..7! */
+        {
+            uint32_t bu0_0, bu1_0, bu0_1, bu1_1;
+            gdn_ldmatrix_x2(bu0_0, bu1_0, (uint32_t)__cvta_generic_to_shared(&s_U[warp * 8u + ldm_b_row][ldm_b_c8]));
+            gdn_ldmatrix_x2(bu0_1, bu1_1, (uint32_t)__cvta_generic_to_shared(&s_U[warp * 8u + ldm_b_row][16u + ldm_b_c8]));
+            uint32_t ka0, ka1, ka2, ka3;
+            gdn_ldmatrix_x4_trans(ka0, ka1, ka2, ka3, (uint32_t)__cvta_generic_to_shared(&u_sm.m.s_mat[ldm_at_row][ldm_at_c8]));
             #pragma unroll
-            for (uint32_t kt = 0; kt < 2u; ++kt) {
-                uint32_t a0, a1, a2, a3, b0, b1;
-                gdn_ldmatrix_x4_trans(a0, a1, a2, a3, (uint32_t)__cvta_generic_to_shared(&u_sm.m.s_mat[kt * 16u + ldm_at_row][ks * 16u + ldm_at_c8]));
-                gdn_ldmatrix_x2(b0, b1,               (uint32_t)__cvta_generic_to_shared(&s_U[warp * 8u + ldm_b_row][kt * 16u + ldm_b_c8]));
-                mma_m16n8k16_f16_f32(s0[ks], s1[ks], s2[ks], s3[ks], a0, a1, a2, a3, b0, b1);
+            for (uint32_t ks = 0u; ks < 8u; ++ks) {
+                uint32_t kb0, kb1, kb2, kb3;
+                gdn_ldmatrix_x4_trans(kb0, kb1, kb2, kb3, (uint32_t)__cvta_generic_to_shared(&u_sm.m.s_mat[16u + ldm_at_row][ks * 16u + ldm_at_c8]));
+                mma_m16n8k16_f16_f32(s0[ks], s1[ks], s2[ks], s3[ks], ka0, ka1, ka2, ka3, bu0_0, bu1_0);
+                if (ks + 1u < 8u) {
+                    gdn_ldmatrix_x4_trans(ka0, ka1, ka2, ka3, (uint32_t)__cvta_generic_to_shared(&u_sm.m.s_mat[ldm_at_row][(ks + 1u) * 16u + ldm_at_c8]));
+                }
+                mma_m16n8k16_f16_f32(s0[ks], s1[ks], s2[ks], s3[ks], kb0, kb1, kb2, kb3, bu0_1, bu1_1);
             }
         }
         __syncthreads();
@@ -3174,16 +3213,24 @@ static __global__ void __launch_bounds__(128, 3) gdn_wy_recurrence_tc_f16_ragged
             s_expGend[tid] = (tid < valid) ? expf(g_end - s_G[tid]) : 0.0f;
         }
         #pragma unroll
-        for (uint32_t tm = 0; tm < 2u; ++tm) {
+        for (uint32_t tm = 0u; tm < 2u; ++tm) {
             const uint32_t r0 = tm * 16u + gid;
             const uint32_t r1 = r0 + 8u;
             float p0 = 0.0f, p1 = 0.0f, p2 = 0.0f, p3 = 0.0f;
+            uint32_t a0, a1, a2, a3, b0, b1;
+            gdn_ldmatrix_x4(a0, a1, a2, a3, (uint32_t)__cvta_generic_to_shared(&u_sm.m.s_mat[tm * 16u + ldm_a_row][ldm_a_c8]));
+            gdn_ldmatrix_x2(b0, b1,         (uint32_t)__cvta_generic_to_shared(&u_sm.m.s_S[warp * 8u + ldm_b_row][ldm_b_c8]));
             #pragma unroll
-            for (uint32_t ks = 0; ks < 8u; ++ks) {
-                uint32_t a0, a1, a2, a3, b0, b1;
-                gdn_ldmatrix_x4(a0, a1, a2, a3, (uint32_t)__cvta_generic_to_shared(&u_sm.m.s_mat[tm * 16u + ldm_a_row][ks * 16u + ldm_a_c8]));
-                gdn_ldmatrix_x2(b0, b1,         (uint32_t)__cvta_generic_to_shared(&u_sm.m.s_S[warp * 8u + ldm_b_row][ks * 16u + ldm_b_c8]));
+            for (uint32_t ks = 0u; ks < 8u; ++ks) {
+                uint32_t na0, na1, na2, na3, nb0, nb1;
+                if (ks + 1u < 8u) {
+                    gdn_ldmatrix_x4(na0, na1, na2, na3, (uint32_t)__cvta_generic_to_shared(&u_sm.m.s_mat[tm * 16u + ldm_a_row][(ks + 1u) * 16u + ldm_a_c8]));
+                    gdn_ldmatrix_x2(nb0, nb1,           (uint32_t)__cvta_generic_to_shared(&u_sm.m.s_S[warp * 8u + ldm_b_row][(ks + 1u) * 16u + ldm_b_c8]));
+                }
                 mma_m16n8k16_f16_f32(p0, p1, p2, p3, a0, a1, a2, a3, b0, b1);
+                if (ks + 1u < 8u) {
+                    a0 = na0; a1 = na1; a2 = na2; a3 = na3; b0 = nb0; b1 = nb1;
+                }
             }
             const float u0_0 = (r0 < valid) ? (__half2float(s_A[r0][lv_a]) - p0) : 0.0f;
             const float u0_1 = (r0 < valid) ? (__half2float(s_A[r0][lv_b]) - p1) : 0.0f;
@@ -3211,33 +3258,31 @@ static __global__ void __launch_bounds__(128, 3) gdn_wy_recurrence_tc_f16_ragged
         sparkles::sm121::cp_async_wait_all();
         __syncthreads();
 
-        uint32_t o_pack_0[2], o_pack_1[2];
+        float o0[2], o1[2], o2[2], o3[2];
         #pragma unroll
-        for (uint32_t tm = 0; tm < 2u; ++tm) {
+        for (uint32_t tm = 0u; tm < 2u; ++tm) {
             const uint32_t r0 = tm * 16u + gid;
             const uint32_t r1 = r0 + 8u;
             float inter0 = 0.0f, inter1 = 0.0f, inter2 = 0.0f, inter3 = 0.0f;
+            uint32_t a0, a1, a2, a3, b0, b1;
+            gdn_ldmatrix_x4(a0, a1, a2, a3, (uint32_t)__cvta_generic_to_shared(&u_sm.m.s_mat[tm * 16u + ldm_a_row][ldm_a_c8]));
+            gdn_ldmatrix_x2(b0, b1,         (uint32_t)__cvta_generic_to_shared(&u_sm.m.s_S[warp * 8u + ldm_b_row][ldm_b_c8]));
             #pragma unroll
-            for (uint32_t ks = 0; ks < 8u; ++ks) {
-                uint32_t a0, a1, a2, a3, b0, b1;
-                gdn_ldmatrix_x4(a0, a1, a2, a3, (uint32_t)__cvta_generic_to_shared(&u_sm.m.s_mat[tm * 16u + ldm_a_row][ks * 16u + ldm_a_c8]));
-                gdn_ldmatrix_x2(b0, b1,         (uint32_t)__cvta_generic_to_shared(&u_sm.m.s_S[warp * 8u + ldm_b_row][ks * 16u + ldm_b_c8]));
+            for (uint32_t ks = 0u; ks < 8u; ++ks) {
+                uint32_t na0, na1, na2, na3, nb0, nb1;
+                if (ks + 1u < 8u) {
+                    gdn_ldmatrix_x4(na0, na1, na2, na3, (uint32_t)__cvta_generic_to_shared(&u_sm.m.s_mat[tm * 16u + ldm_a_row][(ks + 1u) * 16u + ldm_a_c8]));
+                    gdn_ldmatrix_x2(nb0, nb1,           (uint32_t)__cvta_generic_to_shared(&u_sm.m.s_S[warp * 8u + ldm_b_row][(ks + 1u) * 16u + ldm_b_c8]));
+                }
                 mma_m16n8k16_f16_f32(inter0, inter1, inter2, inter3, a0, a1, a2, a3, b0, b1);
+                if (ks + 1u < 8u) {
+                    a0 = na0; a1 = na1; a2 = na2; a3 = na3; b0 = nb0; b1 = nb1;
+                }
             }
             const float eg0 = s_expG[r0];
             const float eg1 = s_expG[r1];
-            float o0 = inter0 * eg0, o1 = inter1 * eg0;
-            float o2 = inter2 * eg1, o3 = inter3 * eg1;
-
-            #pragma unroll
-            for (uint32_t kt = 0; kt < 2u; ++kt) {
-                uint32_t a0, a1, a2, a3, b0, b1;
-                gdn_ldmatrix_x4(a0, a1, a2, a3, (uint32_t)__cvta_generic_to_shared(&s_A[tm * 16u + ldm_a_row][kt * 16u + ldm_a_c8]));
-                gdn_ldmatrix_x2(b0, b1,         (uint32_t)__cvta_generic_to_shared(&s_U[warp * 8u + ldm_b_row][kt * 16u + ldm_b_c8]));
-                mma_m16n8k16_f16_f32(o0, o1, o2, o3, a0, a1, a2, a3, b0, b1);
-            }
-            o_pack_0[tm] = pack_f16x2_clamped(o0, o1);
-            o_pack_1[tm] = pack_f16x2_clamped(o2, o3);
+            o0[tm] = inter0 * eg0; o1[tm] = inter1 * eg0;
+            o2[tm] = inter2 * eg1; o3[tm] = inter3 * eg1;
         }
         __syncthreads();
 
@@ -3249,16 +3294,29 @@ static __global__ void __launch_bounds__(128, 3) gdn_wy_recurrence_tc_f16_ragged
                 qkv_f16 + (uint64_t)(t_base + t) * C + (uint64_t)(Hk + kh) * 128u + k8 * 8u, (j < valid) ? 16 : 0);
         }
         sparkles::sm121::cp_async_commit();
-        #pragma unroll
-        for (uint32_t tm = 0; tm < 2u; ++tm) {
-            *(uint32_t*)&s_A[tm * 16u + gid     ][lv_a] = o_pack_0[tm];
-            *(uint32_t*)&s_A[tm * 16u + gid + 8u][lv_a] = o_pack_1[tm];
+
+        {
+            uint32_t qb0_0, qb1_0, qb0_1, qb1_1;
+            gdn_ldmatrix_x2(qb0_0, qb1_0, (uint32_t)__cvta_generic_to_shared(&s_U[warp * 8u + ldm_b_row][ldm_b_c8]));
+            gdn_ldmatrix_x2(qb0_1, qb1_1, (uint32_t)__cvta_generic_to_shared(&s_U[warp * 8u + ldm_b_row][16u + ldm_b_c8]));
+            #pragma unroll
+            for (uint32_t tm = 0u; tm < 2u; ++tm) {
+                uint32_t qa0, qa1, qa2, qa3, qa4, qa5, qa6, qa7;
+                gdn_ldmatrix_x4(qa0, qa1, qa2, qa3, (uint32_t)__cvta_generic_to_shared(&s_A[tm * 16u + ldm_a_row][ldm_a_c8]));
+                gdn_ldmatrix_x4(qa4, qa5, qa6, qa7, (uint32_t)__cvta_generic_to_shared(&s_A[tm * 16u + ldm_a_row][16u + ldm_a_c8]));
+                mma_m16n8k16_f16_f32(o0[tm], o1[tm], o2[tm], o3[tm], qa0, qa1, qa2, qa3, qb0_0, qb1_0);
+                mma_m16n8k16_f16_f32(o0[tm], o1[tm], o2[tm], o3[tm], qa4, qa5, qa6, qa7, qb0_1, qb1_1);
+                *(uint32_t*)&u_sm.m.s_S[tm * 16u + gid     ][lv_a] = pack_f16x2_clamped(o0[tm], o1[tm]);
+                *(uint32_t*)&u_sm.m.s_S[tm * 16u + gid + 8u][lv_a] = pack_f16x2_clamped(o2[tm], o3[tm]);
+            }
         }
+
         const float c_dec = s_expG[valid - 1u];
         #pragma unroll
         for (uint32_t ks = 0; ks < 8u; ++ks) {
             s0[ks] *= c_dec; s1[ks] *= c_dec; s2[ks] *= c_dec; s3[ks] *= c_dec;
         }
+        __syncwarp();
         {
             const uint32_t lv = tid >> 2;
             const uint32_t j8 = (tid & 3u) * 8u;
@@ -3275,17 +3333,24 @@ static __global__ void __launch_bounds__(128, 3) gdn_wy_recurrence_tc_f16_ragged
         __syncthreads();
 
         if (u_r < valid) {
-            *(uint4*)(out_f16 + ((uint64_t)(t_base + t0 + u_r) * Hv + h) * 128ull + v0 + u_c8) = *(const uint4*)&s_A[u_r][u_c8];
+            *(uint4*)(out_f16 + ((uint64_t)(t_base + t0 + u_r) * Hv + h) * 128ull + v0 + u_c8) = *(const uint4*)&u_sm.m.s_S[u_r][u_c8];
         }
 
-        #pragma unroll
-        for (uint32_t ks = 0; ks < 8u; ++ks) {
+        {
+            uint32_t bu0_0, bu1_0, bu0_1, bu1_1;
+            gdn_ldmatrix_x2(bu0_0, bu1_0, (uint32_t)__cvta_generic_to_shared(&s_U[warp * 8u + ldm_b_row][ldm_b_c8]));
+            gdn_ldmatrix_x2(bu0_1, bu1_1, (uint32_t)__cvta_generic_to_shared(&s_U[warp * 8u + ldm_b_row][16u + ldm_b_c8]));
+            uint32_t ka0, ka1, ka2, ka3;
+            gdn_ldmatrix_x4_trans(ka0, ka1, ka2, ka3, (uint32_t)__cvta_generic_to_shared(&u_sm.m.s_mat[ldm_at_row][ldm_at_c8]));
             #pragma unroll
-            for (uint32_t kt = 0; kt < 2u; ++kt) {
-                uint32_t a0, a1, a2, a3, b0, b1;
-                gdn_ldmatrix_x4_trans(a0, a1, a2, a3, (uint32_t)__cvta_generic_to_shared(&u_sm.m.s_mat[kt * 16u + ldm_at_row][ks * 16u + ldm_at_c8]));
-                gdn_ldmatrix_x2(b0, b1,               (uint32_t)__cvta_generic_to_shared(&s_U[warp * 8u + ldm_b_row][kt * 16u + ldm_b_c8]));
-                mma_m16n8k16_f16_f32(s0[ks], s1[ks], s2[ks], s3[ks], a0, a1, a2, a3, b0, b1);
+            for (uint32_t ks = 0u; ks < 8u; ++ks) {
+                uint32_t kb0, kb1, kb2, kb3;
+                gdn_ldmatrix_x4_trans(kb0, kb1, kb2, kb3, (uint32_t)__cvta_generic_to_shared(&u_sm.m.s_mat[16u + ldm_at_row][ks * 16u + ldm_at_c8]));
+                mma_m16n8k16_f16_f32(s0[ks], s1[ks], s2[ks], s3[ks], ka0, ka1, ka2, ka3, bu0_0, bu1_0);
+                if (ks + 1u < 8u) {
+                    gdn_ldmatrix_x4_trans(ka0, ka1, ka2, ka3, (uint32_t)__cvta_generic_to_shared(&u_sm.m.s_mat[ldm_at_row][(ks + 1u) * 16u + ldm_at_c8]));
+                }
+                mma_m16n8k16_f16_f32(s0[ks], s1[ks], s2[ks], s3[ks], kb0, kb1, kb2, kb3, bu0_1, bu1_1);
             }
         }
         __syncthreads();
@@ -3551,6 +3616,21 @@ static __global__ void __launch_bounds__(256) gdn_out_norm_gate_quant_nvfp4_pref
         bmax = fmaxf(bmax, __shfl_xor_sync(0xffffffffu, bmax, 1));
         bmax = fmaxf(bmax, __shfl_xor_sync(0xffffffffu, bmax, 2));
 
+        /* All 32 lanes of warp have finished reading warp-private dead scratch lin_o_strip[lt,h] & z_raw[gt,h]. */
+        __syncwarp();
+        if (lane < 2u) {
+            l2_discard_128b((const uint8_t*)lin_o_strip + ((uint64_t)lt * 32u + h) * 256ull + (uint64_t)lane * 128ull);
+        }
+        if constexpr (Z_IS_BF16) {
+            if (lane < 2u) {
+                l2_discard_128b((const uint8_t*)z_raw + ((uint64_t)gt * 32u + h) * 256ull + (uint64_t)lane * 128ull);
+            }
+        } else {
+            if (lane < 4u) {
+                l2_discard_128b((const uint8_t*)z_raw + ((uint64_t)gt * 32u + h) * 512ull + (uint64_t)lane * 128ull);
+            }
+        }
+
         uint8_t sc = 0u;
         uint32_t q16 = 0u;
         if (bmax > 0.0f) {
@@ -3650,6 +3730,19 @@ static __global__ void __launch_bounds__(256) gdn_out_norm_gate_quant_fp8_prefil
     __shared__ float s_mx[8];
     if (lane == 0u) s_mx[warp] = mx;
     __syncthreads();
+    /* All 256 threads of CTA lt have finished reading CTA-private dead scratch lin_o_strip[lt] & z_raw[gt]. */
+    if (tid < 64u) {
+        l2_discard_128b((const uint8_t*)lin_o_strip + (uint64_t)lt * 8192ull + (uint64_t)tid * 128ull);
+    }
+    if constexpr (Z_IS_BF16) {
+        if (tid < 64u) {
+            l2_discard_128b((const uint8_t*)z_raw + (uint64_t)gt * 8192ull + (uint64_t)tid * 128ull);
+        }
+    } else {
+        if (tid < 128u) {
+            l2_discard_128b((const uint8_t*)z_raw + (uint64_t)gt * 16384ull + (uint64_t)tid * 128ull);
+        }
+    }
     if (tid == 0u) {
         float bmx = s_mx[0];
         #pragma unroll

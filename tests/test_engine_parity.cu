@@ -3438,9 +3438,17 @@ static bool test_paged_kv_nvfp4_parity() {
         }
     }
 
-    /* 11D: Verify 1.76x KV page-pool memory savings (Paged NVFP4 vs Paged FP8 on identical pool pages) */
+    /* 11D: Verify 1.76x KV page-pool memory savings (Paged NVFP4 vs Paged FP8 on identical pool pages)
+     * plus Sprint 22C VMM demand-paged idle UMA savings when VMM is enabled. */
     {
-        auto measure_pool_gb = [&](bool use_nvfp4, uint32_t pages) -> double {
+        auto measure_pool_gb = [&](bool use_nvfp4, uint32_t pages, bool disable_vmm) -> double {
+            const char* prev_env = getenv("SPARKLES_DISABLE_VMM");
+            std::string saved_env = prev_env ? prev_env : "";
+            if (disable_vmm) {
+                setenv("SPARKLES_DISABLE_VMM", "1", 1);
+            } else {
+                unsetenv("SPARKLES_DISABLE_VMM");
+            }
             Qwen4RuntimeOptions o;
             o.max_ctx = 160; o.max_batch = 1; o.prefill_chunk = 128; o.prefill_mode = 1;
             o.paged_kv = true; o.kv_pool_pages = pages;
@@ -3452,20 +3460,28 @@ static bool test_paged_kv_nvfp4_parity() {
             const double gb = qwen4_engine_gpu_allocated_gb(eng);
             qwen4_engine_free(eng);
             for (void* p : ptrs) cudaFree(p);
+            if (prev_env) setenv("SPARKLES_DISABLE_VMM", saved_env.c_str(), 1);
+            else          unsetenv("SPARKLES_DISABLE_VMM");
             return gb;
         };
-        const double fp8_lo = measure_pool_gb(false, 64u);
-        const double fp8_hi = measure_pool_gb(false, 4160u); /* +4096 pages = +65536 tok */
-        const double nv4_lo = measure_pool_gb(true,  64u);
-        const double nv4_hi = measure_pool_gb(true,  4160u);
+        const double fp8_lo = measure_pool_gb(false, 64u,   true);
+        const double fp8_hi = measure_pool_gb(false, 4160u, true); /* +4096 pages = +65536 tok */
+        const double nv4_lo = measure_pool_gb(true,  64u,   true);
+        const double nv4_hi = measure_pool_gb(true,  4160u, true);
         const double fp8_delta_mb = (fp8_hi - fp8_lo) * 1000.0;
         const double nv4_delta_mb = (nv4_hi - nv4_lo) * 1000.0;
         const double ratio_tot = fp8_delta_mb / nv4_delta_mb; /* incl. FP8 indexer: 1073/625 = 1.717x */
         const double kv_only_ratio = (1040.0) / (592.0);      /* pure KV bytes/tok/layer: 1.757x */
-        printf("  11D Paged KV pool RAM (4096 pages, 1 QSA layer): FP8=%.2f MB vs NVFP4=%.2f MB (pool=%.2fx, pure_KV=%.2fx)\n",
-               fp8_delta_mb, nv4_delta_mb, ratio_tot, kv_only_ratio);
+        const double nv4_hi_vmm = measure_pool_gb(true, 4160u, false);
+        const double vmm_saved_mb = (nv4_hi - nv4_hi_vmm) * 1000.0;
+        printf("  11D Paged KV pool RAM (4096 pages, 1 QSA layer): FP8=%.2f MB vs NVFP4=%.2f MB (pool=%.2fx, pure_KV=%.2fx, VMM_idle_saved=%.2f MB)\n",
+               fp8_delta_mb, nv4_delta_mb, ratio_tot, kv_only_ratio, vmm_saved_mb);
         if (ratio_tot < 1.65) {
             fprintf(stderr, "FAIL: 11D Paged NVFP4 pool RAM savings too low (%.3fx)!\n", ratio_tot);
+            return false;
+        }
+        if (vmm_saved_mb < 25.0) {
+            fprintf(stderr, "FAIL: 11D VMM demand-paged idle UMA savings too low (%.2f MB)!\n", vmm_saved_mb);
             return false;
         }
     }

@@ -28,6 +28,8 @@ namespace {
 static constexpr uint32_t SAMPLER_THREADS = 256u;
 static constexpr uint32_t SAMPLER_WARPS   = SAMPLER_THREADS / 32u;
 static constexpr double   MASS_ONE_F64    = 1099511627776.0; /* 2^40 */
+static constexpr uint32_t TOP20_MAX_K     = 20u;
+static constexpr uint32_t TOP20_K1_MAX    = TOP20_MAX_K + 1u; /* K+1 <= 21 for exact K-th tie detection */
 
 __device__ __forceinline__ uint32_t float_order_key(float x) {
     if (isnan(x)) x = -CUDART_INF_F;
@@ -148,8 +150,20 @@ struct PresenceCtx {
     }
 };
 
-__device__ __forceinline__ bool is_row_greedy(const SamplingRowParams& p) {
+__host__ __device__ __forceinline__ bool is_row_greedy_hd(const SamplingRowParams& p) {
     return !(p.temperature > 0.0f) || !isfinite(p.temperature) || (p.top_k == 1u);
+}
+
+__host__ __device__ __forceinline__ bool is_row_top20_hd(const SamplingRowParams& p, uint32_t vocab) {
+    return !is_row_greedy_hd(p) && (p.top_k >= 2u) && (p.top_k <= TOP20_MAX_K) && (p.top_k < vocab);
+}
+
+__host__ __device__ __forceinline__ bool is_row_fast_eligible_hd(const SamplingRowParams& p, uint32_t vocab) {
+    return is_row_greedy_hd(p) || is_row_top20_hd(p, vocab);
+}
+
+__device__ __forceinline__ bool is_row_greedy(const SamplingRowParams& p) {
+    return is_row_greedy_hd(p);
 }
 
 __device__ __forceinline__ bool is_row_topk(const SamplingRowParams& p, uint32_t vocab) {
@@ -336,21 +350,26 @@ static __global__ void __launch_bounds__(256) presence_set_tokens_kernel(
 static __global__ void __launch_bounds__(256) radix_sampler_init_kernel(
     const SamplingRowParams* __restrict__ params,
     uint32_t vocab,
+    bool skip_fast_rows,
     RadixSamplerState* __restrict__ st)
 {
     const uint32_t r = blockIdx.x;
     const uint32_t tid = threadIdx.x;
+    const SamplingRowParams p = params[r];
+    if (skip_fast_rows && is_row_fast_eligible_hd(p, vocab)) {
+        if (tid == 0u) st->has_finite[r] = 0;
+        return;
+    }
     st->hist[r][tid] = 0u;
     st->mass[r][tid] = 0ULL;
     if (tid == 0u) {
-        const SamplingRowParams p = params[r];
-        st->prefix[r]     = 0u;
-        st->remaining[r]  = is_row_topk(p, vocab) ? (int32_t)p.top_k : 0;
-        st->above[r]      = 0ULL;
-        st->kth[r]        = 0u;
-        st->thr_z[r]      = 0u;
-        st->xmax[r]       = -CUDART_INF_F;
-        st->argmax[r]     = 0;
+        st->prefix[r]         = 0u;
+        st->remaining[r]      = is_row_topk(p, vocab) ? (int32_t)p.top_k : 0;
+        st->above[r]          = 0ULL;
+        st->kth[r]            = 0u;
+        st->thr_z[r]          = 0u;
+        st->xmax[r]           = -CUDART_INF_F;
+        st->argmax[r]         = 0;
         st->has_finite[r]     = 0;
         st->sum[r]            = 1.0f;
         st->nocut[r]          = 0;
@@ -367,14 +386,17 @@ static __global__ void __launch_bounds__(256) radix_max_part_kernel(
     const uint32_t* __restrict__ d_presence_bits,
     uint32_t presence_words,
     uint32_t vocab, uint32_t parts,
+    bool skip_fast_rows,
     RadixSamplerState* __restrict__ st)
 {
     const uint32_t r = blockIdx.y;
     const uint32_t b = blockIdx.x;
+    const SamplingRowParams p = params[r];
+    if (skip_fast_rows && is_row_fast_eligible_hd(p, vocab)) return;
     __shared__ SamplerReduce red;
     const float* row = logits + (uint64_t)r * vocab;
     const PresenceCtx pctx = PresenceCtx::make(
-        params[r], r, d_vtoks, spec_B, spec_row_base, d_presence_bits, presence_words);
+        p, r, d_vtoks, spec_B, spec_row_base, d_presence_bits, presence_words);
 
     float bv = -CUDART_INF_F;
     int32_t bi = INT_MAX;
@@ -406,10 +428,14 @@ static __global__ void __launch_bounds__(256) radix_max_part_kernel(
 static __global__ void __launch_bounds__(256) radix_max_reduce_kernel(
     int32_t* __restrict__ out_tokens,
     const SamplingRowParams* __restrict__ params,
+    uint32_t vocab,
     uint32_t parts,
+    bool skip_fast_rows,
     RadixSamplerState* __restrict__ st)
 {
     const uint32_t r = blockIdx.x;
+    const SamplingRowParams p = params[r];
+    if (skip_fast_rows && is_row_fast_eligible_hd(p, vocab)) return;
     __shared__ SamplerReduce red;
 
     float fv = (threadIdx.x < parts) ? st->part_bv[r][threadIdx.x] : -CUDART_INF_F;
@@ -431,7 +457,6 @@ static __global__ void __launch_bounds__(256) radix_max_reduce_kernel(
         st->has_finite[r] = finite ? 1 : 0;
         st->xmax[r]       = finite ? cbv : -CUDART_INF_F;
         st->argmax[r]     = finite ? cbi : 0;
-        const SamplingRowParams p = params[r];
         if (!finite) {
             /* Non-finite row: deterministic fallback to token 0 */
             st->nocut[r] = 1;
@@ -463,8 +488,9 @@ static __global__ void __launch_bounds__(256) radix_topk_hist_kernel(
 {
     const uint32_t r = blockIdx.y;
     const uint32_t b = blockIdx.x;
+    if (st->has_finite[r] == 0) return;
     const SamplingRowParams p = params[r];
-    if (!is_row_topk(p, vocab) || st->has_finite[r] == 0 || st->remaining[r] <= 0) return;
+    if (!is_row_topk(p, vocab) || st->remaining[r] <= 0) return;
 
     __shared__ uint32_t h[256];
     h[threadIdx.x] = 0u;
@@ -498,8 +524,9 @@ static __global__ void __launch_bounds__(256) radix_topk_reduce_kernel(
     RadixSamplerState* __restrict__ st)
 {
     const uint32_t r = blockIdx.x;
+    if (st->has_finite[r] == 0) return;
     const SamplingRowParams p = params[r];
-    if (!is_row_topk(p, vocab) || st->has_finite[r] == 0 || st->remaining[r] <= 0) return;
+    if (!is_row_topk(p, vocab) || st->remaining[r] <= 0) return;
 
     __shared__ uint32_t h[256];
     h[threadIdx.x] = st->hist[r][threadIdx.x];
@@ -549,8 +576,9 @@ static __global__ void __launch_bounds__(256) radix_sum_part_kernel(
 {
     const uint32_t r = blockIdx.y;
     const uint32_t b = blockIdx.x;
+    if (st->has_finite[r] == 0) return;
     const SamplingRowParams p = params[r];
-    if (!is_row_topp(p) || st->has_finite[r] == 0) return;
+    if (!is_row_topp(p)) return;
 
     __shared__ SamplerReduce red;
     const float* row     = logits + (uint64_t)r * vocab;
@@ -581,8 +609,9 @@ static __global__ void __launch_bounds__(256) radix_sum_reduce_kernel(
     RadixSamplerState* __restrict__ st)
 {
     const uint32_t r = blockIdx.x;
+    if (st->has_finite[r] == 0) return;
     const SamplingRowParams p = params[r];
-    if (!is_row_topp(p) || st->has_finite[r] == 0) return;
+    if (!is_row_topp(p)) return;
 
     __shared__ SamplerReduce red;
     const float sk = (threadIdx.x < parts) ? st->part_s[r][threadIdx.x] : 0.0f;
@@ -608,8 +637,9 @@ static __global__ void __launch_bounds__(256) radix_topp_hist_kernel(
 {
     const uint32_t r = blockIdx.y;
     const uint32_t b = blockIdx.x;
+    if (st->has_finite[r] == 0) return;
     const SamplingRowParams p = params[r];
-    if (!is_row_topp(p) || st->has_finite[r] == 0 || st->nocut[r] != 0) return;
+    if (!is_row_topp(p) || st->nocut[r] != 0) return;
 
     __shared__ unsigned long long h[256];
     h[threadIdx.x] = 0ULL;
@@ -654,8 +684,9 @@ static __global__ void __launch_bounds__(256) radix_topp_reduce_kernel(
     RadixSamplerState* __restrict__ st)
 {
     const uint32_t r = blockIdx.x;
+    if (st->has_finite[r] == 0) return;
     const SamplingRowParams p = params[r];
-    if (!is_row_topp(p) || st->has_finite[r] == 0 || st->nocut[r] != 0) return;
+    if (!is_row_topp(p) || st->nocut[r] != 0) return;
 
     __shared__ unsigned long long h[256];
     h[threadIdx.x] = st->mass[r][threadIdx.x];
@@ -706,8 +737,9 @@ static __global__ void __launch_bounds__(256) radix_spec_accept_part_kernel(
 {
     const uint32_t r = blockIdx.y;
     const uint32_t b = blockIdx.x;
+    if (st->has_finite[r] == 0) return;
     const SamplingRowParams p = params[r];
-    if (is_row_greedy(p) || st->has_finite[r] == 0) return;
+    if (is_row_greedy(p)) return;
 
     const int32_t dtok = get_row_draft_token(r, d_vtoks, spec_B, spec_kd, spec_row_base, d_explicit_drafts);
     if (dtok < 0) return;
@@ -756,8 +788,9 @@ static __global__ void __launch_bounds__(256) radix_spec_accept_reduce_kernel(
     RadixSamplerState* __restrict__ st)
 {
     const uint32_t r = blockIdx.x;
+    if (st->has_finite[r] == 0) return;
     const SamplingRowParams p = params[r];
-    if (is_row_greedy(p) || st->has_finite[r] == 0) return;
+    if (is_row_greedy(p)) return;
 
     const int32_t dtok = get_row_draft_token(r, d_vtoks, spec_B, spec_kd, spec_row_base, d_explicit_drafts);
     if (dtok < 0) return;
@@ -815,8 +848,9 @@ static __global__ void __launch_bounds__(256) radix_select_part_kernel(
 {
     const uint32_t r = blockIdx.y;
     const uint32_t b = blockIdx.x;
+    if (st->has_finite[r] == 0 || st->draft_accepted[r] != 0) return;
     const SamplingRowParams p = params[r];
-    if (is_row_greedy(p) || st->has_finite[r] == 0 || st->draft_accepted[r] != 0) return;
+    if (is_row_greedy(p)) return;
 
     __shared__ SamplerReduce red;
     const float* row      = logits + (uint64_t)r * vocab;
@@ -869,8 +903,9 @@ static __global__ void __launch_bounds__(256) radix_select_reduce_kernel(
     RadixSamplerState* __restrict__ st)
 {
     const uint32_t r = blockIdx.x;
+    if (st->has_finite[r] == 0 || st->draft_accepted[r] != 0) return;
     const SamplingRowParams p = params[r];
-    if (is_row_greedy(p) || st->has_finite[r] == 0 || st->draft_accepted[r] != 0) return;
+    if (is_row_greedy(p)) return;
 
     __shared__ SamplerReduce red;
     float fv = (threadIdx.x < parts) ? st->part_bv[r][threadIdx.x] : -CUDART_INF_F;
@@ -890,6 +925,707 @@ static __global__ void __launch_bounds__(256) radix_select_reduce_kernel(
         }
         out_tokens[r] = (cbi == INT_MAX) ? st->argmax[r] : cbi;
     }
+}
+
+/* ============================================================================
+ * 100% Lossless 1-Pass Threshold-Bounded Top-20 Sampler (top_k in [2..20])
+ *   - Maintains exact sorted Top-(K+1) (K+1 <= 21) per warp in 2 scalar registers
+ *     using branchless __shfl_up_sync insertion.
+ *   - Strict threshold pruning (x > tau_v where tau_v = top[K].val) skips >99.5%
+ *     of 248K vocab elements in 1 float4 max + 1 ballot, immune to all-tie logits,
+ *     and proves mathematically that no token >= kth_val is missed when
+ *     top[K-1].val > top[K].val.
+ *   - Exact K-th tie detection (top[K-1].val == top[K].val) triggers an inline
+ *     exact tie-group scan only in the rare tie-at-K edge case.
+ *   - M >= 16 rows: single 1-CTA-per-row kernel (1 DRAM read, 1 launch).
+ *   - M < 16 rows:  2-stage split-V (filling 48 SMs, 1 DRAM read) + PDL stage-2 merge.
+ * ============================================================================ */
+
+__device__ __forceinline__ unsigned long long pdl_load_dep_u64(const unsigned long long* ptr) {
+    unsigned long long v;
+    asm volatile("ld.global.u64 %0, [%1];" : "=l"(v) : "l"(ptr) : "memory");
+    return v;
+}
+
+__device__ __forceinline__ unsigned long long pack_val_id(float v, int32_t id) {
+    return ((unsigned long long)__float_as_uint(v)) |
+           (((unsigned long long)(uint32_t)id) << 32);
+}
+
+__device__ __forceinline__ void unpack_val_id(unsigned long long pk, float& v, int32_t& id) {
+    v  = __uint_as_float((uint32_t)(pk & 0xFFFFFFFFULL));
+    id = (int32_t)(uint32_t)(pk >> 32);
+}
+
+__device__ __forceinline__ uint32_t warp_sum_u32(uint32_t v) {
+    #pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        v += __shfl_xor_sync(0xFFFFFFFFu, v, o);
+    }
+    return v;
+}
+
+/* Branchless __shfl_up_sync insert of a uniform candidate (cv, cid) already known to satisfy cv > tau_v */
+__device__ __forceinline__ void warp_top21_insert_known(
+    float& my_v, int32_t& my_id, float& tau_v, uint32_t lane, uint32_t k1,
+    float cv, int32_t cid)
+{
+    const bool beat = better_pair(cv, cid, my_v, my_id);
+    const uint32_t bmask = __ballot_sync(0xFFFFFFFFu, beat);
+    const uint32_t pos = (uint32_t)__ffs((int)bmask) - 1u;
+    const float   up_v  = __shfl_up_sync(0xFFFFFFFFu, my_v, 1u);
+    const int32_t up_id = __shfl_up_sync(0xFFFFFFFFu, my_id, 1u);
+    if (lane == pos) {
+        my_v  = cv;
+        my_id = cid;
+    } else if (lane > pos && lane < k1) {
+        my_v  = up_v;
+        my_id = up_id;
+    }
+    tau_v = __shfl_sync(0xFFFFFFFFu, my_v, (int)(k1 - 1u));
+}
+
+/* Drain all lanes in the warp holding a finite candidate x > tau_v into the warp's sorted Top-k1 */
+__device__ __forceinline__ void warp_try_insert_lanes(
+    float& my_v, int32_t& my_id, float& tau_v, uint32_t lane, uint32_t k1,
+    float x, int32_t id)
+{
+    uint32_t m = __ballot_sync(0xFFFFFFFFu, (x > tau_v) && (x < CUDART_INF_F));
+    while (m != 0u) {
+        const uint32_t src = (uint32_t)__ffs((int)m) - 1u;
+        m &= (m - 1u);
+        const float   cv  = __shfl_sync(0xFFFFFFFFu, x, (int)src);
+        const int32_t cid = __shfl_sync(0xFFFFFFFFu, id, (int)src);
+        if (cv > tau_v) {
+            warp_top21_insert_known(my_v, my_id, tau_v, lane, k1, cv, cid);
+        }
+    }
+}
+
+struct Top20Smem {
+    float    warp_v[SAMPLER_WARPS * TOP20_K1_MAX];
+    int32_t  warp_id[SAMPLER_WARPS * TOP20_K1_MAX];
+    float    top_z[TOP20_K1_MAX];
+    uint32_t tie_cnt_w[SAMPLER_WARPS];
+    uint32_t tie_flags_w[SAMPLER_WARPS];
+    SamplerReduce red;
+    uint32_t n_found;
+    uint32_t strict_n;
+    uint32_t need_tie_scan;
+    uint32_t thr_z;
+    float    xmax;
+    int32_t  argmax;
+    float    kth_val;
+    float    z_tie;
+};
+
+/* Warp-uniform 1-pass threshold-bounded Top-(K+1) scanner over vocab partition (parts, part_id) */
+__device__ __forceinline__ void scan_vocab_part_top21(
+    const float* __restrict__ row, uint32_t vocab, uint32_t parts, uint32_t part_id,
+    const PresenceCtx& pctx, uint32_t k1,
+    float& my_v, int32_t& my_id, float& tau_v)
+{
+    const uint32_t lane = threadIdx.x & 31u;
+    if ((((uintptr_t)row) & 15u) == 0u) {
+        const float4* row4 = (const float4*)row;
+        const uint32_t v4 = vocab >> 2;
+        const uint32_t chunk4 = (v4 + parts - 1u) / parts;
+        const uint32_t q0 = part_id * chunk4;
+        const uint32_t q1 = min(v4, q0 + chunk4);
+        const uint32_t nq = (q1 > q0) ? (q1 - q0) : 0u;
+        const uint32_t full_iters = nq / SAMPLER_THREADS;
+
+        if (pctx.pen == 0.0f) {
+            uint32_t q = q0 + threadIdx.x;
+            for (uint32_t it = 0u; it < full_iters; ++it, q += SAMPLER_THREADS) {
+                const float4 f = row4[q];
+                const float mx = fmaxf(fmaxf(f.x, f.y), fmaxf(f.z, f.w));
+                if (__any_sync(0xFFFFFFFFu, mx > tau_v)) {
+                    const uint32_t base = q << 2;
+                    warp_try_insert_lanes(my_v, my_id, tau_v, lane, k1, f.x, (int32_t)(base + 0u));
+                    warp_try_insert_lanes(my_v, my_id, tau_v, lane, k1, f.y, (int32_t)(base + 1u));
+                    warp_try_insert_lanes(my_v, my_id, tau_v, lane, k1, f.z, (int32_t)(base + 2u));
+                    warp_try_insert_lanes(my_v, my_id, tau_v, lane, k1, f.w, (int32_t)(base + 3u));
+                }
+            }
+            if (full_iters * SAMPLER_THREADS < nq) {
+                float x0 = -CUDART_INF_F, x1 = -CUDART_INF_F, x2 = -CUDART_INF_F, x3 = -CUDART_INF_F;
+                if (q < q1) {
+                    const float4 f = row4[q];
+                    x0 = f.x; x1 = f.y; x2 = f.z; x3 = f.w;
+                }
+                const float mx = fmaxf(fmaxf(x0, x1), fmaxf(x2, x3));
+                if (__any_sync(0xFFFFFFFFu, mx > tau_v)) {
+                    const uint32_t base = q << 2;
+                    warp_try_insert_lanes(my_v, my_id, tau_v, lane, k1, x0, (int32_t)(base + 0u));
+                    warp_try_insert_lanes(my_v, my_id, tau_v, lane, k1, x1, (int32_t)(base + 1u));
+                    warp_try_insert_lanes(my_v, my_id, tau_v, lane, k1, x2, (int32_t)(base + 2u));
+                    warp_try_insert_lanes(my_v, my_id, tau_v, lane, k1, x3, (int32_t)(base + 3u));
+                }
+            }
+            if (part_id == parts - 1u && (v4 << 2) < vocab) {
+                const uint32_t tv = (v4 << 2) + threadIdx.x;
+                const float xt = (tv < vocab) ? row[tv] : -CUDART_INF_F;
+                if (__any_sync(0xFFFFFFFFu, xt > tau_v)) {
+                    warp_try_insert_lanes(my_v, my_id, tau_v, lane, k1, xt, (int32_t)tv);
+                }
+            }
+        } else {
+            uint32_t q = q0 + threadIdx.x;
+            for (uint32_t it = 0u; it < full_iters; ++it, q += SAMPLER_THREADS) {
+                const float4 f = row4[q];
+                const uint32_t base = q << 2;
+                const uint32_t word = pctx.pbits[base >> 5];
+                const float x0 = pctx.apply_with_word(f.x, base + 0u, word);
+                const float x1 = pctx.apply_with_word(f.y, base + 1u, word);
+                const float x2 = pctx.apply_with_word(f.z, base + 2u, word);
+                const float x3 = pctx.apply_with_word(f.w, base + 3u, word);
+                const float mx = fmaxf(fmaxf(x0, x1), fmaxf(x2, x3));
+                if (__any_sync(0xFFFFFFFFu, mx > tau_v)) {
+                    warp_try_insert_lanes(my_v, my_id, tau_v, lane, k1, x0, (int32_t)(base + 0u));
+                    warp_try_insert_lanes(my_v, my_id, tau_v, lane, k1, x1, (int32_t)(base + 1u));
+                    warp_try_insert_lanes(my_v, my_id, tau_v, lane, k1, x2, (int32_t)(base + 2u));
+                    warp_try_insert_lanes(my_v, my_id, tau_v, lane, k1, x3, (int32_t)(base + 3u));
+                }
+            }
+            if (full_iters * SAMPLER_THREADS < nq) {
+                float x0 = -CUDART_INF_F, x1 = -CUDART_INF_F, x2 = -CUDART_INF_F, x3 = -CUDART_INF_F;
+                const uint32_t base = q << 2;
+                if (q < q1) {
+                    const float4 f = row4[q];
+                    const uint32_t word = pctx.pbits[base >> 5];
+                    x0 = pctx.apply_with_word(f.x, base + 0u, word);
+                    x1 = pctx.apply_with_word(f.y, base + 1u, word);
+                    x2 = pctx.apply_with_word(f.z, base + 2u, word);
+                    x3 = pctx.apply_with_word(f.w, base + 3u, word);
+                }
+                const float mx = fmaxf(fmaxf(x0, x1), fmaxf(x2, x3));
+                if (__any_sync(0xFFFFFFFFu, mx > tau_v)) {
+                    warp_try_insert_lanes(my_v, my_id, tau_v, lane, k1, x0, (int32_t)(base + 0u));
+                    warp_try_insert_lanes(my_v, my_id, tau_v, lane, k1, x1, (int32_t)(base + 1u));
+                    warp_try_insert_lanes(my_v, my_id, tau_v, lane, k1, x2, (int32_t)(base + 2u));
+                    warp_try_insert_lanes(my_v, my_id, tau_v, lane, k1, x3, (int32_t)(base + 3u));
+                }
+            }
+            if (part_id == parts - 1u && (v4 << 2) < vocab) {
+                const uint32_t tv = (v4 << 2) + threadIdx.x;
+                const float xt = (tv < vocab) ? pctx.apply_scalar(row[tv], tv) : -CUDART_INF_F;
+                if (__any_sync(0xFFFFFFFFu, xt > tau_v)) {
+                    warp_try_insert_lanes(my_v, my_id, tau_v, lane, k1, xt, (int32_t)tv);
+                }
+            }
+        }
+    } else {
+        const uint32_t chunk = (vocab + parts - 1u) / parts;
+        const uint32_t v0 = part_id * chunk;
+        const uint32_t v1 = min(vocab, v0 + chunk);
+        const uint32_t nv = (v1 > v0) ? (v1 - v0) : 0u;
+        const uint32_t iters = (nv + SAMPLER_THREADS - 1u) / SAMPLER_THREADS;
+        uint32_t v = v0 + threadIdx.x;
+        for (uint32_t it = 0u; it < iters; ++it, v += SAMPLER_THREADS) {
+            float xv = -CUDART_INF_F;
+            if (v < v1) {
+                xv = (pctx.pen == 0.0f) ? row[v] : pctx.apply_scalar(row[v], v);
+            }
+            if (__any_sync(0xFFFFFFFFu, xv > tau_v)) {
+                warp_try_insert_lanes(my_v, my_id, tau_v, lane, k1, xv, (int32_t)v);
+            }
+        }
+    }
+}
+
+/* Merge 8 warps' sorted Top-k1 arrays into Warp 0's (my_v, my_id) */
+__device__ __forceinline__ void block_merge_top21(
+    Top20Smem& sm, uint32_t k1, float& my_v, int32_t& my_id, float& tau_v)
+{
+    const uint32_t w    = threadIdx.x >> 5;
+    const uint32_t lane = threadIdx.x & 31u;
+    if (lane < k1) {
+        sm.warp_v[w * TOP20_K1_MAX + lane]  = my_v;
+        sm.warp_id[w * TOP20_K1_MAX + lane] = my_id;
+    }
+    __syncthreads();
+
+    if (w == 0u) {
+        #pragma unroll
+        for (uint32_t ow = 1u; ow < SAMPLER_WARPS; ++ow) {
+            const uint32_t base = ow * TOP20_K1_MAX;
+            for (uint32_t j = 0u; j < k1; ++j) {
+                const float cv = sm.warp_v[base + j];
+                if (!(cv > tau_v)) break; /* ow's list is sorted descending */
+                const int32_t cid = sm.warp_id[base + j];
+                warp_top21_insert_known(my_v, my_id, tau_v, lane, k1, cv, cid);
+            }
+        }
+    }
+}
+
+/* Finalize a Top-20 row from Warp 0's exact sorted Top-(K+1).
+ * All 256 threads must enter together. Handles exact min_p, top_p (2^40 fixed-point bin-grouped),
+ * exact Leviathan speculative accept/reject, exact Gumbel-Max, and rare tie-at-K rescan. */
+__device__ __forceinline__ void top20_finalize_row(
+    int32_t* __restrict__ out_tokens,
+    uint32_t r,
+    const float* __restrict__ row,
+    const SamplingRowParams& p,
+    const int32_t* __restrict__ d_vtoks,
+    uint32_t spec_B, uint32_t spec_kd, uint32_t spec_row_base,
+    const int32_t* __restrict__ d_explicit_drafts,
+    const uint32_t* __restrict__ d_presence_bits,
+    uint32_t presence_words,
+    uint32_t vocab,
+    uint32_t K,
+    float my_v, int32_t my_id,
+    Top20Smem& sm)
+{
+    const uint32_t w    = threadIdx.x >> 5;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t k1   = K + 1u;
+
+    if (w == 0u) {
+        if (lane < k1) {
+            sm.warp_v[lane]  = my_v;
+            sm.warp_id[lane] = my_id;
+        }
+        __syncwarp();
+        const uint32_t valid_mask = __ballot_sync(0xFFFFFFFFu, (lane < k1) && (my_id != INT_MAX));
+        const uint32_t n_found    = (uint32_t)__popc(valid_mask);
+        if (lane == 0u) {
+            sm.n_found = n_found;
+            sm.need_tie_scan = 0u;
+            if (n_found > 0u) {
+                const float xmax = sm.warp_v[0];
+                sm.xmax   = xmax;
+                sm.argmax = sm.warp_id[0];
+                uint32_t thr_z = 0u;
+                if (is_row_minp(p)) {
+                    const uint32_t z0_k = float_order_key(0.0f);
+                    thr_z = min(float_order_key(logf(p.min_p)), z0_k);
+                }
+                sm.thr_z = thr_z;
+                const bool has_kth_tie = (n_found == k1) && (sm.warp_v[K - 1u] == sm.warp_v[K]);
+                if (!has_kth_tie) {
+                    sm.strict_n = (n_found < K) ? n_found : K;
+                    sm.kth_val  = 0.0f;
+                    sm.z_tie    = -CUDART_INF_F;
+                } else {
+                    const float kth_val = sm.warp_v[K - 1u];
+                    const float z_tie   = centered_scaled_logit(kth_val, xmax, p.temperature);
+                    uint32_t m = 0u;
+                    while (m < K && sm.warp_v[m] > kth_val) ++m;
+                    sm.strict_n = m;
+                    sm.kth_val  = kth_val;
+                    sm.z_tie    = z_tie;
+                    if (float_order_key(z_tie) >= thr_z) {
+                        sm.need_tie_scan = 1u;
+                    }
+                }
+            }
+        }
+    }
+    __syncthreads();
+
+    if (sm.n_found == 0u) {
+        if (threadIdx.x == 0u) out_tokens[r] = 0;
+        return;
+    }
+
+    const int32_t dtok = get_row_draft_token(r, d_vtoks, spec_B, spec_kd, spec_row_base, d_explicit_drafts);
+    uint32_t tie_count     = 0u;
+    uint32_t tie_has_other = 0u;
+    uint32_t tie_has_draft = 0u;
+    float    best_tie_s    = -CUDART_INF_F;
+    int32_t  best_tie_i    = INT_MAX;
+
+    /* Ultra-rare path: tie crossing the exact K-th boundary that also survives min_p */
+    if (sm.need_tie_scan != 0u) {
+        const float kth_val = sm.kth_val;
+        const float z_tie   = sm.z_tie;
+        const PresenceCtx pctx = PresenceCtx::make(
+            p, r, d_vtoks, spec_B, spec_row_base, d_presence_bits, presence_words);
+        uint32_t l_cnt   = 0u;
+        uint32_t l_other = 0u;
+        uint32_t l_draft = 0u;
+        float    l_bv    = -CUDART_INF_F;
+        int32_t  l_bi    = INT_MAX;
+        for_each_vocab_part(row, vocab, 1u, 0u, pctx, [&](float x, uint32_t v) {
+            if (x == kth_val) {
+                ++l_cnt;
+                if ((int32_t)v == dtok) {
+                    l_draft = 1u;
+                } else {
+                    l_other = 1u;
+                    const float score = __fadd_rn(z_tie, dev_gumbel_noise(p.seed, p.counter, v));
+                    update_best_pair(score, (int32_t)v, l_bv, l_bi);
+                }
+            }
+        });
+        l_cnt = warp_sum_u32(l_cnt);
+        const uint32_t wf = (__any_sync(0xFFFFFFFFu, l_other != 0u) ? 1u : 0u) |
+                            (__any_sync(0xFFFFFFFFu, l_draft != 0u) ? 2u : 0u);
+        warp_argmax_pair(l_bv, l_bi);
+        if (lane == 0u) {
+            sm.tie_cnt_w[w]   = l_cnt;
+            sm.tie_flags_w[w] = wf;
+            sm.red.f[w]       = l_bv;
+            sm.red.i[w]       = l_bi;
+        }
+        __syncthreads();
+        if (w == 0u && lane == 0u) {
+            uint32_t tc = 0u, tf = 0u;
+            float bv = sm.red.f[0];
+            int32_t bi = sm.red.i[0];
+            #pragma unroll
+            for (uint32_t ow = 0u; ow < SAMPLER_WARPS; ++ow) {
+                tc += sm.tie_cnt_w[ow];
+                tf |= sm.tie_flags_w[ow];
+                if (ow > 0u) update_best_pair(sm.red.f[ow], sm.red.i[ow], bv, bi);
+            }
+            tie_count     = tc;
+            tie_has_other = tf & 1u;
+            tie_has_draft = (tf >> 1) & 1u;
+            best_tie_s    = bv;
+            best_tie_i    = bi;
+        }
+    }
+
+    if (w != 0u) return;
+
+    const uint32_t strict_n = sm.strict_n;
+    const float    xmax     = sm.xmax;
+    const int32_t  argmax   = sm.argmax;
+    const float    z_tie    = sm.z_tie;
+    uint32_t       thr_z    = sm.thr_z;
+
+    if (lane < strict_n) {
+        sm.top_z[lane] = centered_scaled_logit(sm.warp_v[lane], xmax, p.temperature);
+    }
+    __syncwarp();
+
+    /* Exact Top-P over (Top-K & Min-P) matching radix_sum + radix_topp 2^40 fixed-point semantics */
+    if (is_row_topp(p)) {
+        if (lane == 0u) {
+            float sum = 0.0f;
+            for (uint32_t i = 0u; i < strict_n; ++i) {
+                const float zi = sm.top_z[i];
+                if (zi >= -32.0f && float_order_key(zi) >= thr_z) {
+                    sum += expf(zi);
+                }
+            }
+            if (tie_count > 0u && z_tie >= -32.0f && float_order_key(z_tie) >= thr_z) {
+                sum += (float)tie_count * expf(z_tie);
+            }
+            sum = fmaxf(sum, 1e-30f);
+            const float inv_sum = 1.0f / sum;
+
+            const unsigned long long raw_lim = (unsigned long long)ceil((double)p.top_p * MASS_ONE_F64);
+            const unsigned long long limit   = (raw_lim == 0ULL) ? 1ULL : raw_lim;
+            unsigned long long above = 0ULL;
+            bool hit = false;
+            bool tie_merged = false;
+            uint32_t cut_key = 0u;
+            const uint32_t kt = (tie_count > 0u) ? float_order_key(z_tie) : 0u;
+
+            uint32_t i = 0u;
+            while (i < strict_n) {
+                const float zi = sm.top_z[i];
+                if (zi < -30.0f) break;
+                const uint32_t ki = float_order_key(zi);
+                if (ki < thr_z) break;
+                unsigned long long bin_mass = 0ULL;
+                while (i < strict_n && float_order_key(sm.top_z[i]) == ki) {
+                    bin_mass += fixed_mass_u64(expf(sm.top_z[i]) * inv_sum);
+                    ++i;
+                }
+                if (tie_count > 0u && !tie_merged && z_tie >= -30.0f && kt == ki) {
+                    bin_mass += (unsigned long long)tie_count * fixed_mass_u64(expf(z_tie) * inv_sum);
+                    tie_merged = true;
+                }
+                if (above + bin_mass >= limit) {
+                    hit = true;
+                    cut_key = ki;
+                    break;
+                }
+                above += bin_mass;
+            }
+            if (!hit && tie_count > 0u && !tie_merged && z_tie >= -30.0f && kt >= thr_z) {
+                const unsigned long long tmass =
+                    (unsigned long long)tie_count * fixed_mass_u64(expf(z_tie) * inv_sum);
+                if (above + tmass >= limit) {
+                    hit = true;
+                    cut_key = kt;
+                }
+            }
+            if (hit) {
+                const uint32_t z0_k = float_order_key(0.0f);
+                const uint32_t clamped = min(cut_key, z0_k);
+                thr_z = max(thr_z, clamped);
+            }
+        }
+        thr_z = __shfl_sync(0xFFFFFFFFu, thr_z, 0);
+    }
+
+    /* Exact Leviathan speculative rejection test u < p(dtok) over filtered support */
+    if (dtok >= 0) {
+        uint32_t accepted = 0u;
+        if (lane == 0u) {
+            double z_filt = 0.0;
+            uint32_t has_other = 0u;
+            bool draft_in_supp = false;
+            double exp_draft = 0.0;
+            for (uint32_t i = 0u; i < strict_n; ++i) {
+                const float zi = sm.top_z[i];
+                if (float_order_key(zi) < thr_z) break;
+                if (sm.warp_id[i] != dtok) {
+                    has_other = 1u;
+                } else {
+                    draft_in_supp = true;
+                    exp_draft = exp((double)zi);
+                }
+                if (zi >= -40.0f) z_filt += exp((double)zi);
+            }
+            if (tie_count > 0u && float_order_key(z_tie) >= thr_z) {
+                if (tie_has_other != 0u) has_other = 1u;
+                if (tie_has_draft != 0u) {
+                    draft_in_supp = true;
+                    exp_draft = exp((double)z_tie);
+                }
+                if (z_tie >= -40.0f) z_filt += (double)tie_count * exp((double)z_tie);
+            }
+            if (draft_in_supp) {
+                bool acc = false;
+                if (has_other == 0u) {
+                    acc = true;
+                } else if (z_filt > 0.0) {
+                    const double p_draft = exp_draft / z_filt;
+                    const double u = dev_uniform_accept_f64(p.seed, p.counter);
+                    acc = (u < p_draft);
+                }
+                if (acc) {
+                    accepted = 1u;
+                    out_tokens[r] = dtok;
+                }
+            }
+        }
+        accepted = __shfl_sync(0xFFFFFFFFu, accepted, 0);
+        if (accepted != 0u) return;
+    }
+
+    /* 1-warp parallel Gumbel-Max over filtered support (excluding rejected draft token) */
+    float   my_s = -CUDART_INF_F;
+    int32_t my_i = INT_MAX;
+    if (lane < strict_n) {
+        const float zi = sm.top_z[lane];
+        const int32_t idi = sm.warp_id[lane];
+        if (idi != dtok && float_order_key(zi) >= thr_z) {
+            my_s = __fadd_rn(zi, dev_gumbel_noise(p.seed, p.counter, (uint32_t)idi));
+            my_i = idi;
+        }
+    }
+    warp_argmax_pair(my_s, my_i);
+    if (lane == 0u) {
+        if (tie_count > 0u && float_order_key(z_tie) >= thr_z) {
+            update_best_pair(best_tie_s, best_tie_i, my_s, my_i);
+        }
+        out_tokens[r] = (my_i == INT_MAX) ? argmax : my_i;
+    }
+}
+
+/* Single-stage 1-CTA-per-row 1-pass Top-20 (+ greedy) sampler for M >= 16 (or small vocab) */
+static __global__ void __launch_bounds__(256) top20_single_stage_kernel(
+    int32_t* __restrict__ out_tokens,
+    const float* __restrict__ logits,
+    const SamplingRowParams* __restrict__ params,
+    const int32_t* __restrict__ d_vtoks,
+    uint32_t spec_B, uint32_t spec_kd, uint32_t spec_row_base,
+    const int32_t* __restrict__ d_explicit_drafts,
+    const uint32_t* __restrict__ d_presence_bits,
+    uint32_t presence_words,
+    uint32_t vocab)
+{
+    const uint32_t r = blockIdx.x;
+    const SamplingRowParams p = params[r];
+    if (!is_row_fast_eligible_hd(p, vocab)) return;
+
+    __shared__ Top20Smem sm;
+    const float* row = logits + (uint64_t)r * vocab;
+    const PresenceCtx pctx = PresenceCtx::make(
+        p, r, d_vtoks, spec_B, spec_row_base, d_presence_bits, presence_words);
+
+    if (is_row_greedy(p)) {
+        float bv = -CUDART_INF_F;
+        int32_t bi = INT_MAX;
+        for_each_vocab_part(row, vocab, 1u, 0u, pctx, [&](float x, uint32_t v) {
+            if (isfinite(x)) update_best_pair(x, (int32_t)v, bv, bi);
+        });
+        warp_argmax_pair(bv, bi);
+        if ((threadIdx.x & 31u) == 0u) {
+            sm.red.f[threadIdx.x >> 5] = bv;
+            sm.red.i[threadIdx.x >> 5] = bi;
+        }
+        __syncthreads();
+        if (threadIdx.x == 0u) {
+            float cbv = sm.red.f[0];
+            int32_t cbi = sm.red.i[0];
+            #pragma unroll
+            for (uint32_t ow = 1u; ow < SAMPLER_WARPS; ++ow) {
+                update_best_pair(sm.red.f[ow], sm.red.i[ow], cbv, cbi);
+            }
+            out_tokens[r] = (cbi == INT_MAX) ? 0 : cbi;
+        }
+        return;
+    }
+
+    const uint32_t K  = p.top_k;
+    const uint32_t k1 = K + 1u;
+    float   my_v  = -CUDART_INF_F;
+    int32_t my_id = INT_MAX;
+    float   tau_v = -CUDART_INF_F;
+
+    scan_vocab_part_top21(row, vocab, 1u, 0u, pctx, k1, my_v, my_id, tau_v);
+    block_merge_top21(sm, k1, my_v, my_id, tau_v);
+    top20_finalize_row(
+        out_tokens, r, row, p, d_vtoks, spec_B, spec_kd, spec_row_base,
+        d_explicit_drafts, d_presence_bits, presence_words, vocab, K, my_v, my_id, sm);
+}
+
+/* Split-V Stage 1 (Grid = (splits, B_rows), Block = 256) for M < 16 to saturate all 48 SMs on GB10 */
+static __global__ void __launch_bounds__(256) top20_split_stage1_kernel(
+    const float* __restrict__ logits,
+    const SamplingRowParams* __restrict__ params,
+    const int32_t* __restrict__ d_vtoks,
+    uint32_t spec_B, uint32_t spec_row_base,
+    const uint32_t* __restrict__ d_presence_bits,
+    uint32_t presence_words,
+    uint32_t vocab, uint32_t splits,
+    RadixSamplerState* __restrict__ st)
+{
+    const uint32_t r = blockIdx.y;
+    const uint32_t b = blockIdx.x;
+    const SamplingRowParams p = params[r];
+    if (!is_row_fast_eligible_hd(p, vocab)) {
+        pdl_launch_dependents();
+        return;
+    }
+
+    __shared__ Top20Smem sm;
+    const float* row = logits + (uint64_t)r * vocab;
+    const PresenceCtx pctx = PresenceCtx::make(
+        p, r, d_vtoks, spec_B, spec_row_base, d_presence_bits, presence_words);
+    unsigned long long* out_slot = &st->mass[0][0] + ((size_t)r * splits + b) * TOP20_K1_MAX;
+
+    if (is_row_greedy(p)) {
+        float bv = -CUDART_INF_F;
+        int32_t bi = INT_MAX;
+        for_each_vocab_part(row, vocab, splits, b, pctx, [&](float x, uint32_t v) {
+            if (isfinite(x)) update_best_pair(x, (int32_t)v, bv, bi);
+        });
+        warp_argmax_pair(bv, bi);
+        if ((threadIdx.x & 31u) == 0u) {
+            sm.red.f[threadIdx.x >> 5] = bv;
+            sm.red.i[threadIdx.x >> 5] = bi;
+        }
+        __syncthreads();
+        pdl_launch_dependents();
+        if (threadIdx.x == 0u) {
+            float cbv = sm.red.f[0];
+            int32_t cbi = sm.red.i[0];
+            #pragma unroll
+            for (uint32_t ow = 1u; ow < SAMPLER_WARPS; ++ow) {
+                update_best_pair(sm.red.f[ow], sm.red.i[ow], cbv, cbi);
+            }
+            out_slot[0] = pack_val_id(cbv, cbi);
+        }
+        return;
+    }
+
+    const uint32_t K  = p.top_k;
+    const uint32_t k1 = K + 1u;
+    float   my_v  = -CUDART_INF_F;
+    int32_t my_id = INT_MAX;
+    float   tau_v = -CUDART_INF_F;
+
+    scan_vocab_part_top21(row, vocab, splits, b, pctx, k1, my_v, my_id, tau_v);
+    pdl_launch_dependents();
+    block_merge_top21(sm, k1, my_v, my_id, tau_v);
+    if ((threadIdx.x >> 5) == 0u && threadIdx.x < k1) {
+        out_slot[threadIdx.x] = pack_val_id(my_v, my_id);
+    }
+}
+
+/* Split-V Stage 2 (Grid = B_rows, Block = 256, PDL-dependent on Stage 1) */
+static __global__ void __launch_bounds__(256) top20_split_stage2_kernel(
+    int32_t* __restrict__ out_tokens,
+    const float* __restrict__ logits,
+    const SamplingRowParams* __restrict__ params,
+    const int32_t* __restrict__ d_vtoks,
+    uint32_t spec_B, uint32_t spec_kd, uint32_t spec_row_base,
+    const int32_t* __restrict__ d_explicit_drafts,
+    const uint32_t* __restrict__ d_presence_bits,
+    uint32_t presence_words,
+    uint32_t vocab, uint32_t splits,
+    RadixSamplerState* __restrict__ st,
+    uint32_t zero_opaque)
+{
+    const uint32_t r = blockIdx.x;
+    const SamplingRowParams p = params[r];
+    if (!is_row_fast_eligible_hd(p, vocab)) return;
+
+    const bool greedy = is_row_greedy(p);
+    const unsigned long long* row_buf = &st->mass[0][0] + (size_t)r * splits * TOP20_K1_MAX;
+
+    /* Fenced PDL wait: ptxas cannot hoist row_buf loads past griddepcontrol.wait */
+    pdl_wait_fenced(zero_opaque);
+
+    __shared__ Top20Smem sm;
+    if (greedy) {
+        float fv = -CUDART_INF_F;
+        int32_t fi = INT_MAX;
+        if (threadIdx.x < splits) {
+            unpack_val_id(pdl_load_dep_u64(row_buf + (size_t)threadIdx.x * TOP20_K1_MAX), fv, fi);
+        }
+        warp_argmax_pair(fv, fi);
+        if ((threadIdx.x & 31u) == 0u) {
+            sm.red.f[threadIdx.x >> 5] = fv;
+            sm.red.i[threadIdx.x >> 5] = fi;
+        }
+        __syncthreads();
+        if (threadIdx.x == 0u) {
+            float cbv = sm.red.f[0];
+            int32_t cbi = sm.red.i[0];
+            #pragma unroll
+            for (uint32_t ow = 1u; ow < SAMPLER_WARPS; ++ow) {
+                update_best_pair(sm.red.f[ow], sm.red.i[ow], cbv, cbi);
+            }
+            out_tokens[r] = (cbi == INT_MAX) ? 0 : cbi;
+        }
+        return;
+    }
+
+    const uint32_t w    = threadIdx.x >> 5;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t K    = p.top_k;
+    const uint32_t k1   = K + 1u;
+    float   my_v  = -CUDART_INF_F;
+    int32_t my_id = INT_MAX;
+    float   tau_v = -CUDART_INF_F;
+
+    for (uint32_t s = w; s < splits; s += SAMPLER_WARPS) {
+        const unsigned long long* sp = row_buf + (size_t)s * TOP20_K1_MAX;
+        for (uint32_t j = 0u; j < k1; ++j) {
+            float cv;
+            int32_t cid;
+            unpack_val_id(pdl_load_dep_u64(sp + j), cv, cid);
+            if (!(cv > tau_v)) break; /* Each split's Top-k1 is sorted descending */
+            warp_top21_insert_known(my_v, my_id, tau_v, lane, k1, cv, cid);
+        }
+    }
+
+    block_merge_top21(sm, k1, my_v, my_id, tau_v);
+    const float* row = logits + (uint64_t)r * vocab;
+    top20_finalize_row(
+        out_tokens, r, row, p, d_vtoks, spec_B, spec_kd, spec_row_base,
+        d_explicit_drafts, d_presence_bits, presence_words, vocab, K, my_v, my_id, sm);
 }
 
 } /* anonymous namespace */
@@ -929,78 +1665,129 @@ bool launch_radix_sample_spec_verify(
         return false;
     }
 
-    bool any_topk  = false;
-    bool any_topp  = false;
-    bool any_stoch = false;
+    bool any_topk_radix  = false;
+    bool any_topp_radix  = false;
+    bool any_stoch_radix = false;
+    bool any_top20       = false;
+    bool any_greedy      = false;
     if (h_params != nullptr) {
         for (uint32_t r = 0u; r < B_rows; ++r) {
             const SamplingRowParams& p = h_params[r];
-            const bool greedy = !(p.temperature > 0.0f) || !isfinite(p.temperature) || (p.top_k == 1u);
-            if (!greedy) {
-                any_stoch = true;
-                if (p.top_k > 1u && p.top_k < vocab_size) any_topk = true;
-                if (isfinite(p.top_p) && p.top_p > 0.0f && p.top_p < 1.0f) any_topp = true;
+            if (is_row_greedy_hd(p)) {
+                any_greedy = true;
+            } else if (is_row_top20_hd(p, vocab_size)) {
+                any_top20 = true;
+            } else {
+                any_stoch_radix = true;
+                if (p.top_k > 1u && p.top_k < vocab_size) any_topk_radix = true;
+                if (isfinite(p.top_p) && p.top_p > 0.0f && p.top_p < 1.0f) any_topp_radix = true;
             }
         }
     } else {
-        any_stoch = any_topk = any_topp = true;
+        /* CUDA Graph capture (device-only params): launch 1-pass Top-20 fast path first
+         * (handles greedy + top_k in [2..20] in 1 DRAM pass), then radix fallback skips
+         * completed rows on line 1 while handling top_k == 0 or top_k > 20 losslessly! */
+        any_top20       = (vocab_size > 2u);
+        any_stoch_radix = true;
+        any_topk_radix  = true;
+        any_topp_radix  = true;
     }
 
-    const bool has_drafts = (d_explicit_drafts != nullptr) ||
-                            (d_vtoks != nullptr && spec_B > 0u && spec_kd > 0u &&
-                             spec_row_base < spec_B * spec_kd);
-    const uint32_t parts = (B_rows == 1u) ? 64u : ((B_rows <= 2u) ? 32u : ((B_rows <= 8u) ? 16u : 8u));
-    const dim3 grid(parts, B_rows);
+    const bool run_fast       = any_top20;
+    const bool run_radix      = (h_params == nullptr) ? true : (any_stoch_radix || (!run_fast && any_greedy));
+    const bool skip_fast_rows = run_fast;
 
-    radix_sampler_init_kernel<<<B_rows, SAMPLER_THREADS, 0, stream>>>(d_params, vocab_size, d_state);
-
-    /* Stage 1: Finite row max & argmax (also writes out_tokens for greedy & non-finite rows) */
-    radix_max_part_kernel<<<grid, SAMPLER_THREADS, 0, stream>>>(
-        d_logits, d_params, d_vtoks, spec_B, spec_row_base,
-        d_presence_bits, presence_words, vocab_size, parts, d_state);
-    radix_max_reduce_kernel<<<B_rows, SAMPLER_THREADS, 0, stream>>>(d_out_tokens, d_params, parts, d_state);
-
-    if (any_stoch) {
-        /* Stage 2: Exact Top-K threshold on raw finite logits */
-        if (any_topk) {
-            for (int shift = 24; shift >= 0; shift -= 8) {
-                radix_topk_hist_kernel<<<grid, SAMPLER_THREADS, 0, stream>>>(
-                    d_logits, d_params, d_vtoks, spec_B, spec_row_base,
-                    d_presence_bits, presence_words, vocab_size, parts, shift, d_state);
-                radix_topk_reduce_kernel<<<B_rows, SAMPLER_THREADS, 0, stream>>>(
-                    d_params, vocab_size, shift, d_state);
-            }
+    if (run_fast) {
+        const uint32_t max_useful_splits = (vocab_size > 1024u) ? ((vocab_size + 1023u) / 1024u) : 1u;
+        uint32_t fast_splits = 1u;
+        if (B_rows < 16u && max_useful_splits > 1u) {
+            const uint32_t target = (B_rows == 1u) ? 48u : ((96u + B_rows - 1u) / B_rows);
+            fast_splits = target;
+            if (fast_splits > 48u) fast_splits = 48u;
+            if (fast_splits > max_useful_splits) fast_splits = max_useful_splits;
         }
-        /* Stage 3 & 4: Softmax sum over (Top-K & Min-P) + 4-pass 64-bit fixed-point Top-P */
-        if (any_topp) {
-            radix_sum_part_kernel<<<grid, SAMPLER_THREADS, 0, stream>>>(
+        if (fast_splits == 1u) {
+            top20_single_stage_kernel<<<B_rows, SAMPLER_THREADS, 0, stream>>>(
+                d_out_tokens, d_logits, d_params, d_vtoks, spec_B, spec_kd, spec_row_base,
+                d_explicit_drafts, d_presence_bits, presence_words, vocab_size);
+        } else {
+            const dim3 fast_grid(fast_splits, B_rows);
+            top20_split_stage1_kernel<<<fast_grid, SAMPLER_THREADS, 0, stream>>>(
                 d_logits, d_params, d_vtoks, spec_B, spec_row_base,
-                d_presence_bits, presence_words, vocab_size, parts, d_state);
-            radix_sum_reduce_kernel<<<B_rows, SAMPLER_THREADS, 0, stream>>>(
-                d_params, parts, d_state);
-            for (int shift = 24; shift >= 0; shift -= 8) {
-                radix_topp_hist_kernel<<<grid, SAMPLER_THREADS, 0, stream>>>(
-                    d_logits, d_params, d_vtoks, spec_B, spec_row_base,
-                    d_presence_bits, presence_words, vocab_size, parts, shift, d_state);
-                radix_topp_reduce_kernel<<<B_rows, SAMPLER_THREADS, 0, stream>>>(
-                    d_params, shift, d_state);
-            }
+                d_presence_bits, presence_words, vocab_size, fast_splits, d_state);
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 12000
+            pdl_launch(top20_split_stage2_kernel, dim3(B_rows), dim3(SAMPLER_THREADS), 0, stream, true,
+                       d_out_tokens, d_logits, d_params, d_vtoks, spec_B, spec_kd, spec_row_base,
+                       d_explicit_drafts, d_presence_bits, presence_words, vocab_size, fast_splits,
+                       d_state, 0u);
+#else
+            top20_split_stage2_kernel<<<B_rows, SAMPLER_THREADS, 0, stream>>>(
+                d_out_tokens, d_logits, d_params, d_vtoks, spec_B, spec_kd, spec_row_base,
+                d_explicit_drafts, d_presence_bits, presence_words, vocab_size, fast_splits,
+                d_state, 0u);
+#endif
         }
-        /* Stage 4.5: Exact Leviathan rejection test u < p(draft_tok) over exact filtered support */
-        if (has_drafts) {
-            radix_spec_accept_part_kernel<<<grid, SAMPLER_THREADS, 0, stream>>>(
+    }
+
+    if (run_radix) {
+        const bool has_drafts = (d_explicit_drafts != nullptr) ||
+                                (d_vtoks != nullptr && spec_B > 0u && spec_kd > 0u &&
+                                 spec_row_base < spec_B * spec_kd);
+        const uint32_t parts = (B_rows == 1u) ? 64u : ((B_rows <= 2u) ? 32u : ((B_rows <= 8u) ? 16u : 8u));
+        const dim3 grid(parts, B_rows);
+
+        radix_sampler_init_kernel<<<B_rows, SAMPLER_THREADS, 0, stream>>>(
+            d_params, vocab_size, skip_fast_rows, d_state);
+
+        /* Stage 1: Finite row max & argmax (also writes out_tokens for greedy & non-finite rows) */
+        radix_max_part_kernel<<<grid, SAMPLER_THREADS, 0, stream>>>(
+            d_logits, d_params, d_vtoks, spec_B, spec_row_base,
+            d_presence_bits, presence_words, vocab_size, parts, skip_fast_rows, d_state);
+        radix_max_reduce_kernel<<<B_rows, SAMPLER_THREADS, 0, stream>>>(
+            d_out_tokens, d_params, vocab_size, parts, skip_fast_rows, d_state);
+
+        if (any_stoch_radix) {
+            /* Stage 2: Exact Top-K threshold on raw finite logits */
+            if (any_topk_radix) {
+                for (int shift = 24; shift >= 0; shift -= 8) {
+                    radix_topk_hist_kernel<<<grid, SAMPLER_THREADS, 0, stream>>>(
+                        d_logits, d_params, d_vtoks, spec_B, spec_row_base,
+                        d_presence_bits, presence_words, vocab_size, parts, shift, d_state);
+                    radix_topk_reduce_kernel<<<B_rows, SAMPLER_THREADS, 0, stream>>>(
+                        d_params, vocab_size, shift, d_state);
+                }
+            }
+            /* Stage 3 & 4: Softmax sum over (Top-K & Min-P) + 4-pass 64-bit fixed-point Top-P */
+            if (any_topp_radix) {
+                radix_sum_part_kernel<<<grid, SAMPLER_THREADS, 0, stream>>>(
+                    d_logits, d_params, d_vtoks, spec_B, spec_row_base,
+                    d_presence_bits, presence_words, vocab_size, parts, d_state);
+                radix_sum_reduce_kernel<<<B_rows, SAMPLER_THREADS, 0, stream>>>(
+                    d_params, parts, d_state);
+                for (int shift = 24; shift >= 0; shift -= 8) {
+                    radix_topp_hist_kernel<<<grid, SAMPLER_THREADS, 0, stream>>>(
+                        d_logits, d_params, d_vtoks, spec_B, spec_row_base,
+                        d_presence_bits, presence_words, vocab_size, parts, shift, d_state);
+                    radix_topp_reduce_kernel<<<B_rows, SAMPLER_THREADS, 0, stream>>>(
+                        d_params, shift, d_state);
+                }
+            }
+            /* Stage 4.5: Exact Leviathan rejection test u < p(draft_tok) over exact filtered support */
+            if (has_drafts) {
+                radix_spec_accept_part_kernel<<<grid, SAMPLER_THREADS, 0, stream>>>(
+                    d_logits, d_params, d_vtoks, spec_B, spec_kd, spec_row_base, d_explicit_drafts,
+                    d_presence_bits, presence_words, vocab_size, parts, d_state);
+                radix_spec_accept_reduce_kernel<<<B_rows, SAMPLER_THREADS, 0, stream>>>(
+                    d_out_tokens, d_logits, d_params, d_vtoks, spec_B, spec_kd, spec_row_base, d_explicit_drafts,
+                    d_presence_bits, presence_words, vocab_size, parts, d_state);
+            }
+            /* Stage 5: Centered Gumbel-Max selection over filtered support (or exact residual on rejection) */
+            radix_select_part_kernel<<<grid, SAMPLER_THREADS, 0, stream>>>(
                 d_logits, d_params, d_vtoks, spec_B, spec_kd, spec_row_base, d_explicit_drafts,
                 d_presence_bits, presence_words, vocab_size, parts, d_state);
-            radix_spec_accept_reduce_kernel<<<B_rows, SAMPLER_THREADS, 0, stream>>>(
-                d_out_tokens, d_logits, d_params, d_vtoks, spec_B, spec_kd, spec_row_base, d_explicit_drafts,
-                d_presence_bits, presence_words, vocab_size, parts, d_state);
+            radix_select_reduce_kernel<<<B_rows, SAMPLER_THREADS, 0, stream>>>(
+                d_out_tokens, d_params, parts, d_state);
         }
-        /* Stage 5: Centered Gumbel-Max selection over filtered support (or exact residual on rejection) */
-        radix_select_part_kernel<<<grid, SAMPLER_THREADS, 0, stream>>>(
-            d_logits, d_params, d_vtoks, spec_B, spec_kd, spec_row_base, d_explicit_drafts,
-            d_presence_bits, presence_words, vocab_size, parts, d_state);
-        radix_select_reduce_kernel<<<B_rows, SAMPLER_THREADS, 0, stream>>>(
-            d_out_tokens, d_params, parts, d_state);
     }
 
     return cudaGetLastError() == cudaSuccess;
