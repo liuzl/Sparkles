@@ -3604,6 +3604,16 @@ struct SparklesScheduler::Impl {
     }
 
     bool step_once_unlocked() {
+        const bool generated = generation_step();
+        if (cfg.auxiliary_step && !stop_flag.load()) {
+            // Never hold q_mu across auxiliary CUDA work.
+            const bool auxiliary = cfg.auxiliary_step(generated);
+            return generated || auxiliary;
+        }
+        return generated;
+    }
+
+    bool generation_step() {
         /* 1. Admit any waiting requests into available/best-affinity slots */
         admit_waiting_requests();
 
@@ -3670,7 +3680,7 @@ struct SparklesScheduler::Impl {
             if (sl.state == SlotState::PREFILLING || sl.state == SlotState::DECODING) return true;
         }
         std::lock_guard<std::mutex> lk(q_mu);
-        return !waiting.empty();
+        return !waiting.empty() || (cfg.auxiliary_pending && cfg.auxiliary_pending());
     }
 
     void worker_loop() {
@@ -3684,7 +3694,8 @@ struct SparklesScheduler::Impl {
             if (!step_once_unlocked()) {
                 std::unique_lock<std::mutex> lk(q_mu);
                 q_cv.wait_for(lk, std::chrono::milliseconds(5), [&]() {
-                    return stop_flag.load(std::memory_order_acquire) || !waiting.empty();
+                    return stop_flag.load(std::memory_order_acquire) || !waiting.empty() ||
+                           (cfg.auxiliary_pending && cfg.auxiliary_pending());
                 });
                 /* Adaptive sub-millisecond idle-burst coalescing: when waking from idle on
                  * a multi-slot server, wait 0.8ms to detect concurrent bursts; if >= 2 requests
@@ -3806,6 +3817,11 @@ SparklesScheduler::~SparklesScheduler() {
     stop();
     impl_.reset();
     owned_backend_.reset();
+}
+
+void SparklesScheduler::wake_auxiliary() {
+    std::lock_guard<std::mutex> lk(impl_->q_mu);
+    impl_->q_cv.notify_one();
 }
 
 void SparklesScheduler::start() {

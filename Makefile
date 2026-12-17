@@ -1,8 +1,9 @@
+.DEFAULT_GOAL := all
 CUDA_HOME ?= /usr/local/cuda-13.5
 NVCC      := $(CUDA_HOME)/bin/nvcc
 ARCH_FLAG := -gencode arch=compute_121a,code=sm_121a
 NVCCFLAGS := $(ARCH_FLAG) -O3 -lineinfo -std=c++17 --ptxas-options=--warn-on-local-memory-usage -Xcompiler "-Wall -Wextra -Wno-unused-parameter -pthread" -Isrc -I$(CUDA_HOME)/include
-LDFLAGS   := -L$(CUDA_HOME)/lib64 -Xlinker -rpath,$(CUDA_HOME)/compat:$(CUDA_HOME)/lib64 -lcublasLt -lcublas -lpthread
+LDFLAGS   := -L$(CUDA_HOME)/lib64 -Xlinker -rpath,$(CUDA_HOME)/compat:$(CUDA_HOME)/lib64 -lcublasLt -lcublas -lpthread -ldl
 
 BUILD_DIR        := build
 CORE_BUILD       := $(BUILD_DIR)/core
@@ -46,6 +47,7 @@ SERVING_HEADERS := \
 	src/sparkles_jinja.h \
 	src/sparkles_protocol_adapters.h
 
+CLEF_HEADERS := src/core/sparkles_image.h src/clef_lane.h src/clef_schema.h src/clef_head.h
 CORE_OBJS    := $(CORE_BUILD)/sparkles_registry.o
 SERVING_OBJS := $(BUILD_DIR)/sparkles_scheduler.o $(CORE_OBJS)
 
@@ -91,10 +93,10 @@ $(CORE_BUILD)/sparkles_registry.o: src/core/sparkles_registry.cpp $(CORE_HEADERS
 $(BUILD_DIR)/sparkles_scheduler.o: src/sparkles_scheduler.cpp src/sparkles_scheduler.h src/core/sparkles_types.h src/core/sparkles_backend.h src/core/kv_disk_store.h Makefile | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
-$(BUILD_DIR)/sparkles_server.o: src/sparkles_server.cpp $(SERVING_HEADERS) Makefile | $(BUILD_DIR)
-	$(CXX) $(CXXFLAGS) -c $< -o $@
+$(BUILD_DIR)/sparkles_server.o: src/sparkles_server.cpp $(SERVING_HEADERS) $(CLEF_HEADERS) Makefile | $(BUILD_DIR)
+	$(CXX) $(CXXFLAGS) -DSPARKLES_ENABLE_CLEF=$(ENABLE_QWEN4) -c $< -o $@
 
-$(SERVER): $(MODEL_BACKEND_OBJS) $(SERVING_OBJS) $(BUILD_DIR)/sparkles_server.o
+$(SERVER): $(CLEF_OBJ) $(MODEL_BACKEND_OBJS) $(SERVING_OBJS) $(BUILD_DIR)/sparkles_server.o
 	$(NVCC) $(ARCH_FLAG) $^ -o $@ $(LDFLAGS)
 
 $(BUILD_DIR)/test_engine_parity.o: tests/test_engine_parity.cu $(QWEN4_HOST_HEADERS) Makefile $(QWEN4_MK) | $(BUILD_DIR)
@@ -116,7 +118,7 @@ $(VISION_TEST_BIN): $(BUILD_DIR)/test_qwen4_vision.o $(QWEN4_ENGINE_OBJS) $(QWEN
 	$(NVCC) $(ARCH_FLAG) $^ -o $@ $(LDFLAGS)
 
 $(IMAGE_TEST_BIN): tests/test_sparkles_image.cpp src/core/sparkles_image.h $(CORE_HEADERS) Makefile | $(BUILD_DIR)
-	$(CXX) $(CXXFLAGS) $< -o $@
+	$(CXX) $(CXXFLAGS) $< -o $@ -ldl
 
 $(BUILD_DIR)/quant_helper: tools/quant_helper.cu src/models/qwen4/q4gb10_format.h Makefile | $(BUILD_DIR)
 	$(NVCC) $(NVCCFLAGS) $< -o $@ $(LDFLAGS)
@@ -126,6 +128,20 @@ test: $(TEST_BIN) $(ENGINE)
 
 test-serving: $(SERVING_TEST_BIN)
 	./$(SERVING_TEST_BIN)
+
+ifeq ($(ENABLE_QWEN4),1)
+.PHONY: test-clef clef-vision-encode
+clef-vision-encode: $(QWEN4_ENGINE_OBJS) $(QWEN4_TOKENIZER_OBJS) $(QWEN4_ADAPTER_OBJS) $(BUILD_DIR)/sparkles_scheduler.o
+	$(CXX) $(CXXFLAGS) -O1 -DCLEF_TEST_VISION -ffunction-sections -fdata-sections -c tests/test_clef.cpp -o $(BUILD_DIR)/clef-vision-encode.o
+	$(NVCC) $(ARCH_FLAG) $(BUILD_DIR)/clef-vision-encode.o $^ -Xlinker --gc-sections -o $(BUILD_DIR)/clef-vision-encode $(LDFLAGS)
+
+test-clef: $(BUILD_DIR)/sparkles_scheduler.o $(QWEN4_TOKENIZER_OBJS)
+	@test -f "$(CLEF_HF)/tiktoken.model" || { echo "Set CLEF_HF to the Clef-2 tokenizer directory"; exit 1; }
+	$(CXX) $(CXXFLAGS) tests/test_clef_reuse.cpp -o $(BUILD_DIR)/test_clef_reuse
+	./$(BUILD_DIR)/test_clef_reuse
+	$(CXX) $(CXXFLAGS) -O1 -ffunction-sections -fdata-sections tests/test_clef.cpp $^ -Wl,--gc-sections -o $(BUILD_DIR)/clef-offline -ldl
+	timeout 30 ./$(BUILD_DIR)/clef-offline "$(CLEF_HF)"
+endif
 
 test-cpu: $(IMAGE_TEST_BIN) test-opencode-stress-selftest
 	./$(IMAGE_TEST_BIN)

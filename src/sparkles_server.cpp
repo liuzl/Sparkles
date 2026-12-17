@@ -27,6 +27,7 @@
 #include "sparkles_json.h"
 #include "sparkles_protocol_adapters.h"
 #include "sparkles_scheduler.h"
+#include "clef_lane.h"
 
 #include <arpa/inet.h>
 #include <errno.h>
@@ -165,6 +166,7 @@ private:
 class AsyncSseWorker;
 
 struct ServerContext {
+    joint::Lane* decisions = nullptr;
     SparklesBackend*                 backend             = nullptr;
     SparklesScheduler*               scheduler           = nullptr;
     SparklesTokenizer*               tokenizer           = nullptr;
@@ -802,6 +804,9 @@ static bool is_client_disconnected(int fd) {
 }
 
 struct HttpRequest {
+    size_t timeout_ms=5000;
+    std::string media_type;
+    joint::Clock::time_point started=joint::Clock::now();
     std::string method;
     std::string path;
     std::string body;
@@ -919,6 +924,8 @@ static HttpReadStatus read_http_request(int fd, HttpRequest& req) {
         if (q != std::string::npos) req.path.resize(q);
     }
 
+    const size_t body_limit = req.path == "/v1/systemone" ? joint::body_limit : MAX_BODY_BYTES;
+    bool   has_timeout = false;
     bool   has_cl = false;
     size_t content_length = 0u;
     bool   has_te = false;
@@ -932,7 +939,19 @@ static HttpReadStatus read_http_request(int fd, HttpRequest& req) {
         if (col == std::string::npos || col == 0u) return HttpReadStatus::BAD_REQUEST;
         std::string k = to_lower_ascii(hline.substr(0, col));
         std::string v = trim_ows(std::string_view(hline).substr(col + 1u));
-        if (k == "content-length") {
+        if (req.path=="/v1/systemone" && k=="x-timeout-ms") {
+            size_t timeout = 0;
+            if (!parse_decimal_size(v, 60000, timeout) || !timeout ||
+                (has_timeout && req.timeout_ms != timeout))
+                return HttpReadStatus::BAD_REQUEST;
+            req.timeout_ms = timeout;
+            has_timeout = true;
+        } else if (req.path=="/v1/systemone" && k=="content-type") {
+            auto type = to_lower_ascii(trim_ows(v.substr(0, v.find(';'))));
+            if (type.empty() || (!req.media_type.empty() && type != req.media_type))
+                return HttpReadStatus::BAD_REQUEST;
+            req.media_type = std::move(type);
+        } else if (k == "content-length") {
             size_t cl_val = 0u;
             if (!parse_decimal_size(v, std::numeric_limits<size_t>::max(), cl_val)) {
                 return HttpReadStatus::BAD_REQUEST;
@@ -957,7 +976,7 @@ static HttpReadStatus read_http_request(int fd, HttpRequest& req) {
 
     /* RFC 9112: reject conflicting Content-Length + Transfer-Encoding */
     if (has_te && has_cl) return HttpReadStatus::BAD_REQUEST;
-    if (!chunked && content_length > MAX_BODY_BYTES) return HttpReadStatus::PAYLOAD_TOO_LARGE;
+    if (!chunked && content_length > body_limit) return HttpReadStatus::PAYLOAD_TOO_LARGE;
 
     if (expect_100) {
         if (!send_str(fd, "HTTP/1.1 100 Continue\r\n\r\n")) return HttpReadStatus::IO_ERROR;
@@ -978,7 +997,7 @@ static HttpReadStatus read_http_request(int fd, HttpRequest& req) {
                 crlf = raw.find("\r\n", p);
             }
             size_t chunk_sz = 0u;
-            const size_t rem_cap = MAX_BODY_BYTES - req.body.size();
+            const size_t rem_cap = body_limit - req.body.size();
             if (!parse_hex_size(std::string_view(raw).substr(p, crlf - p), rem_cap, chunk_sz)) {
                 /* Distinguish overflow vs malformed hex cleanly */
                 size_t any_sz = 0u;
@@ -1390,6 +1409,12 @@ static void handle_health(int fd, const ServerContext& ctx) {
         << "\"paged_kv\":" << (caps.paged_kv ? "true" : "false") << ","
         << "\"has_vision\":" << (caps.has_vision ? "true" : "false") << ","
         << "\"kv_page_tokens\":" << caps.kv_page_tokens << ","
+        << "\"clef_ready\":" << (ctx.decisions && ctx.decisions->healthy() ? "true":"false") << ","
+        << "\"clef_vision\":" << (ctx.decisions && ctx.decisions->vision() ? "true":"false") << ","
+        << "\"webp_available\":" << (sparkles::detail::webp_decoder().info &&
+                                    sparkles::detail::webp_decoder().decode ? "true":"false") << ","
+        << "\"clef_max_tokens\":" << (ctx.decisions ? joint::context : 0) << ","
+        << "\"clef_pending\":" << (ctx.decisions ? ctx.decisions->pending():0) << ","
         << "\"active_slots\":" << st.active_slots << ","
         << "\"decoding_slots\":" << st.decoding_slots << ","
         << "\"prefilling_slots\":" << st.prefilling_slots << ","
@@ -1448,6 +1473,10 @@ static void handle_models(int fd, const ServerContext& ctx) {
     oss << "{\"object\":\"list\",\"data\":[{\"id\":" << json_escape(ctx.model_name)
         << ",\"object\":\"model\",\"created\":" << ctx.created_ts
         << ",\"owned_by\":\"sparkles\"}";
+    if (ctx.decisions) {
+        for (const char* id : {joint::model, joint::workers_model})
+            oss << ",{\"id\":" << json_escape(id) << ",\"object\":\"model\",\"owned_by\":\"sparkles\"}";
+    }
     for (const auto& sa : ctx.steering_aliases) {
         if (sa.alias.empty() || sa.alias == ctx.model_name) continue;
         oss << ",{\"id\":" << json_escape(sa.alias)
@@ -1990,6 +2019,8 @@ static void handle_chat_completions(int fd, const HttpRequest& req, const Server
         send_error(fd, 400, "Bad Request", "Invalid JSON body: " + jerr);
         return;
     }
+    if (ctx.decisions && joint::is_model(body.str_or("model","")))
+        return send_error(fd,400,"Bad Request","Clef only supports /v1/systemone");
 
     ParsedTools ptools{};
     std::string terr;
@@ -2486,6 +2517,8 @@ static void handle_completions(int fd, const HttpRequest& req, const ServerConte
         send_error(fd, 400, "Bad Request", "Invalid JSON body: " + jerr);
         return;
     }
+    if (ctx.decisions && joint::is_model(body.str_or("model","")))
+        return send_error(fd,400,"Bad Request","Clef only supports /v1/systemone");
 
     const JsonValue* pv = body.get("prompt");
     if (!pv || pv->is_null()) {
@@ -2719,6 +2752,8 @@ static void handle_anthropic_count_tokens(int fd, const HttpRequest& req, const 
         send_anthropic_error(fd, 400, "Bad Request", "Invalid JSON body: " + jerr);
         return;
     }
+    if (ctx.decisions && joint::is_model(body.str_or("model","")))
+        return send_anthropic_error(fd,400,"Bad Request","Clef only supports /v1/systemone");
     if (!body.get("max_tokens")) {
         JsonValue one;
         one.type = JsonValue::NUMBER;
@@ -2764,6 +2799,8 @@ static void handle_anthropic_messages(int fd, const HttpRequest& req, const Serv
         send_anthropic_error(fd, 400, "Bad Request", "Invalid JSON body: " + jerr);
         return;
     }
+    if (ctx.decisions && joint::is_model(body.str_or("model","")))
+        return send_anthropic_error(fd,400,"Bad Request","Clef only supports /v1/systemone");
 
     const uint32_t max_ctx = ctx.backend->caps().max_ctx;
     proto::AnthropicParsedRequest areq{};
@@ -3006,6 +3043,8 @@ static void handle_openai_responses(int fd, const HttpRequest& req, const Server
         send_error(fd, 400, "Bad Request", "Invalid JSON body: " + jerr);
         return;
     }
+    if (ctx.decisions && joint::is_model(body.str_or("model","")))
+        return send_error(fd,400,"Bad Request","Clef only supports /v1/systemone");
 
     const uint32_t max_ctx = ctx.backend->caps().max_ctx;
     proto::ResponsesParsedRequest rreq{};
@@ -3254,6 +3293,41 @@ static void handle_openai_responses(int fd, const HttpRequest& req, const Server
     send_json_response(fd, 200, "OK", resp_json);
 }
 
+static void handle_decision(int fd, const HttpRequest& req, const ServerContext& ctx) try {
+    if (!ctx.decisions) return send_error(fd,404,"Not Found","Clef disabled");
+    if (req.media_type!="application/json") return send_error(fd,415,"Unsupported Media Type","JSON required");
+    if (!ctx.decisions->healthy()) return send_error(fd,503,"Service Unavailable","Clef unavailable");
+    auto end=req.started+std::chrono::milliseconds(req.timeout_ms);
+    joint::Task job;
+    try {
+        job=ctx.decisions->submit(req.body,end);
+    } catch(const joint::TooLarge&) {
+        return send_error(fd,413,"Payload Too Large","Decision text exceeds 1 MiB");
+    } catch(const std::invalid_argument&) {
+        return send_error(fd,400,"Bad Request","Invalid Clef request or token limit");
+    }
+    if (!job) {
+        if (joint::Clock::now() >= end) return send_error(fd,504,"Gateway Timeout","Decision expired");
+        if (!ctx.decisions->healthy()) return send_error(fd,503,"Service Unavailable","Clef unavailable");
+        return send_error(fd,429,"Too Many Requests","Decision queue full");
+    }
+    auto result=job->done.get_future();
+    ctx.scheduler->wake_auxiliary();
+    while (result.wait_until(std::min(end,joint::Clock::now()+std::chrono::milliseconds(10)))!=std::future_status::ready) {
+        if (g_shutdown.load() || is_client_disconnected(fd)) { job->cancelled=true; return; }
+        if (job->expired()) {
+            job->cancelled=true;
+            return send_error(fd,504,"Gateway Timeout","Decision expired");
+        }
+    }
+    int code=result.get();
+    if (code==504 || job->expired()) return send_error(fd,504,"Gateway Timeout","Decision expired");
+    if (code!=200) return send_error(fd,503,"Service Unavailable","Decision failed");
+    send_json_response(fd,200,"OK",job->response());
+} catch (const std::exception&) {
+    send_error(fd,503,"Service Unavailable","Decision processing failed");
+}
+
 static bool handle_client(int client_fd, const ServerContext* ctx, const ReleaseFdFn& release_fd) {
     bool fd_transferred = false;
     int one = 1;
@@ -3271,7 +3345,7 @@ static bool handle_client(int client_fd, const ServerContext* ctx, const Release
         return false;
     }
     if (st == HttpReadStatus::PAYLOAD_TOO_LARGE) {
-        send_error(client_fd, 413, "Payload Too Large", "Request body exceeds 32 MB limit");
+        send_error(client_fd, 413, "Payload Too Large", req.path == "/v1/systemone" ? "Request body exceeds 2 MiB limit" : "Request body exceeds 32 MB limit");
         return false;
     }
     if (st != HttpReadStatus::OK) {
@@ -3283,7 +3357,7 @@ static bool handle_client(int client_fd, const ServerContext* ctx, const Release
             "HTTP/1.1 204 No Content\r\n"
             "Access-Control-Allow-Origin: *\r\n"
             "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
-            "Access-Control-Allow-Headers: Content-Type, Authorization, x-api-key, anthropic-version, anthropic-beta\r\n"
+            "Access-Control-Allow-Headers: Content-Type, Authorization, x-api-key, anthropic-version, anthropic-beta, X-Timeout-Ms\r\n"
             "Connection: close\r\n\r\n");
     } else if (req.method == "GET" && (req.path == "/health" || req.path == "/healthz")) {
         handle_health(client_fd, *ctx);
@@ -3291,6 +3365,8 @@ static bool handle_client(int client_fd, const ServerContext* ctx, const Release
         handle_models(client_fd, *ctx);
     } else if (req.method == "POST" && req.path == "/v1/chat/completions") {
         handle_chat_completions(client_fd, req, *ctx, release_fd, fd_transferred);
+    } else if (req.method == "POST" && req.path == "/v1/systemone") {
+        handle_decision(client_fd,req,*ctx);
     } else if (req.method == "POST" && req.path == "/v1/completions") {
         handle_completions(client_fd, req, *ctx, release_fd, fd_transferred);
     } else if (req.method == "POST" && req.path == "/v1/messages/count_tokens") {
@@ -3717,6 +3793,38 @@ int main(int argc, char** argv) {
         default_steering.vector_id = 0;
     }
 
+    std::unique_ptr<joint::Lane> decisions;
+    if (const char* mode=getenv("SPARKLES_CLEF")) {
+#if SPARKLES_ENABLE_CLEF
+        const char* dir=getenv("SPARKLES_CLEF_DIR");
+        const char* opt=getenv("SPARKLES_CLEF_IDLE");
+        if ((opt && strcmp(opt,"0") && strcmp(opt,"1")) ||
+            std::any_of(steering_aliases.begin(),steering_aliases.end(),
+                        [](const auto& a){ return joint::is_model(a.alias); })) {
+            fprintf(stderr,"Invalid SPARKLES_CLEF_IDLE or conflicting Clef alias\n");
+            return 1;
+        }
+        if (host!="127.0.0.1" || backend->caps().model_arch!="qwen4" ||
+            joint::is_model(model_name) || (strcmp(mode,"disk") && strcmp(mode,"shared"))) {
+            fprintf(stderr,"Clef requires loopback Qwen4 and SPARKLES_CLEF=disk or shared\n");
+            return 1;
+        }
+        auto head = joint::load_head(dir && *dir ? dir : ".", !strcmp(mode,"disk") ? nullptr : backend.get());
+        if (!head) return 1;
+        decisions=std::make_unique<joint::Lane>(std::move(head));
+        // Force lazy head weights and kernel setup before advertising readiness.
+        if (!decisions->warmup()) {
+            fprintf(stderr,"Clef semantic warmup failed\n");
+            return 1;
+        }
+        const bool idle_only=!opt || !strcmp(opt,"1");
+        scfg.auxiliary_step=[&,idle_only](bool chat){ return decisions->tick(chat,idle_only); };
+        scfg.auxiliary_pending=[&](){ return decisions->pending()!=0; };
+#else
+        fprintf(stderr,"SPARKLES_CLEF=%s requires a Qwen4 build\n",mode);
+        return 1;
+#endif
+    }
     auto scheduler = std::make_unique<SparklesScheduler>(backend.get(), scfg);
     scheduler->start();
 
@@ -3726,6 +3834,7 @@ int main(int argc, char** argv) {
 
     ServerContext ctx{};
     ctx.backend             = backend.get();
+    ctx.decisions           = decisions.get();
     ctx.scheduler           = scheduler.get();
     ctx.tokenizer           = tokenizer.get();
     ctx.tool_cache          = &tool_cache;
@@ -3753,6 +3862,7 @@ int main(int argc, char** argv) {
         scheduler->stop();
         sse_worker.join();
         scheduler.reset();
+        decisions.reset();
         backend.reset();
         return 1;
     }
@@ -3769,6 +3879,7 @@ int main(int argc, char** argv) {
         scheduler->stop();
         sse_worker.join();
         scheduler.reset();
+        decisions.reset();
         backend.reset();
         return 1;
     }
@@ -3779,6 +3890,7 @@ int main(int argc, char** argv) {
         scheduler->stop();
         sse_worker.join();
         scheduler.reset();
+        decisions.reset();
         backend.reset();
         return 1;
     }
@@ -3789,6 +3901,7 @@ int main(int argc, char** argv) {
         scheduler->stop();
         sse_worker.join();
         scheduler.reset();
+        decisions.reset();
         backend.reset();
         return 1;
     }
@@ -3846,6 +3959,7 @@ int main(int argc, char** argv) {
     pool.join_all();
     sse_worker.join();
     scheduler.reset();
+    decisions.reset();
     backend.reset();
     fprintf(stderr, "[sparkles_server] Stopped.\n");
     return 0;

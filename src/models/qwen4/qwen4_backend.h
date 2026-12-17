@@ -22,6 +22,9 @@ uint32_t dflash2_get_default_shortlist_vocab();
 } /* namespace qwen4 */
 
 namespace sparkles {
+Qwen4Engine* clef_source(SparklesBackend* backend);
+bool prepare_qwen4_image(const uint8_t* raw_bytes, size_t len, ImageSpanPayload& out,
+                         std::string& err, uint64_t pixel_limit);
 
 /* Wrap an already-created Qwen4Engine* into a SparklesBackend.
  * Set owns_engine = false for non-owning test views (caller still frees eng). */

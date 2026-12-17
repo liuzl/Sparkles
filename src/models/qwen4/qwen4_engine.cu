@@ -37,6 +37,7 @@
 #include <string>
 #include <vector>
 #include <unordered_map>
+#include <memory>
 #include <fstream>
 #include <sstream>
 #include <random>
@@ -96,7 +97,11 @@ static inline float bf16_bits_to_f32(uint16_t b) {
 
 static constexpr uint32_t ATTN_DECODE_SPLITS = 16u;
 
+#include "exact.h"
 struct Qwen4Engine {
+    exact::Index shareable; // Host metadata only. GPU allocations stay with the owner.
+    uint64_t borrowed_bytes = 0;
+    uint32_t borrowed_count = 0;
     Qwen4Config         cfg;
     Qwen4RuntimeOptions opts;
     bool                owns_weights = false;
@@ -251,6 +256,7 @@ struct Qwen4Engine {
     BatchDecodeControl* d_batch_ctrl        = nullptr;
     BatchDecodeControl* h_batch_ctrl_pinned = nullptr;
     RaggedPrefillPlan*  d_ragged_plan             = nullptr;
+    const RaggedPrefillPlan* clef_plan = nullptr;
     RaggedPrefillPlan*  h_ragged_plan_pinned      = nullptr;
     uint32_t*           d_ragged_fin_rows         = nullptr;
     uint32_t*           h_ragged_fin_rows_pinned  = nullptr;
@@ -899,7 +905,7 @@ static void quantize_x_to_fp8_async(
         stream_override ? stream_override : eng->stream);
 }
 
-static bool run_cublaslt_fp8_matmul_raw(
+static bool run_cublaslt_fp8_matmul_single(
     Qwen4Engine* eng,
     const uint8_t* d_W_fp8,
     const uint8_t* d_X_fp8,
@@ -990,6 +996,33 @@ static bool run_cublaslt_fp8_matmul_raw(
     return true;
 }
 
+// Keep cuBLASLt heuristics identical to standalone prefill for score-only requests.
+// A different M can change the reduction order and downstream expert routing.
+static bool run_cublaslt_fp8_matmul_raw(
+    Qwen4Engine* eng, const uint8_t* W, const uint8_t* X, uint32_t N, uint32_t Tp,
+    uint32_t K, bool* bf16, void* dst = nullptr, cudaStream_t stream_override = nullptr)
+{
+    const auto* pack = eng->clef_plan;
+    if (!pack || K < 256 || Tp != q4gb10_align_up(pack->T_tot, 16ull))
+        return run_cublaslt_fp8_matmul_single(eng, W, X, N, Tp, K, bf16, dst, stream_override);
+    // Rows are independent in GEMM. A padded tail overlaps at most 15
+    // following rows, which the next slice overwrites on the same stream.
+    // The pipe reserves 16 scratch rows even after the last slice.
+    auto* base = static_cast<uint8_t*>(dst ? dst : (void*)eng->d_lt_raw_f32);
+    for (uint32_t i = 0; i < pack->n_seqs; ++i) {
+        const auto& seq = pack->seqs[i];
+        const size_t offset = seq.tok_offset;
+        const uint32_t padded = q4gb10_align_up(seq.tok_len, 16ull);
+        const size_t stride = (i == 0 || *bf16) ? 2 : 4;
+        bool is_bf16 = false;
+        if (offset + padded > eng->Tp_cap ||
+            !run_cublaslt_fp8_matmul_single(eng, W, X + offset * K, N, padded, K, &is_bf16, base + offset * N * stride, stream_override) ||
+            (i && is_bf16 != *bf16)) return false;
+        *bf16 = is_bf16;
+    }
+    return true;
+}
+
 /* Unified FP8_ROW / NVFP4(W4A8) raw cuBLASLt matmul (outputs unscaled BF16/FP32 to dst_raw + weight scales) */
 static bool run_w4a8_or_fp8_matmul_raw(
     Qwen4Engine* eng, const WeightTensor& w,
@@ -1021,6 +1054,12 @@ static bool run_w4a8_or_fp8_matmul_raw(
 /* Prefill aux_stream overlap helpers (100% bit-exact cuBLAS BF16 GEMMs overlapped with cuBLASLt FP8/W4A8 on main stream).
  * Gated to T in (64, 512] where GB10's 48 SMs are under-saturated; above T=512 main stream saturates SMs/L2 and aux_stream adds contention.
  * Safety invariant: main stream executes ONLY cuBLASLt / pure-CUDA kernels (never eng->cublas or d_x_bf16) until ev_moe_join. */
+// Whole-wave projections bypass Clef's per-request / 256-row GEMM plan.
+// Keep the upstream overlap policy for generation only.
+static inline bool use_prefill_aux(const Qwen4Engine* eng, uint32_t rows) {
+    return !eng->opts.hidden_out && rows > 64u && rows <= 512u;
+}
+
 static bool launch_gdn_ab_proj_aux(
     Qwen4Engine* eng, const Qwen4GDNWeights& gdn, uint32_t T, uint32_t Hv, uint32_t E,
     bool mixed_bf16_ready)
@@ -1436,15 +1475,20 @@ static bool linear_forward(
 
     const float alpha = 1.0f, beta = 0.0f;
     if (w.dtype == Q4GB10_DTYPE_BF16) {
-        CUBLAS_CHECK(cublasGemmEx(
-            eng->cublas, CUBLAS_OP_T, CUBLAS_OP_N,
-            (int)N, (int)T, (int)K,
-            &alpha,
-            w.data, CUDA_R_16BF, (int)K,
-            eng->d_x_bf16, CUDA_R_16BF, (int)K,
-            &beta,
-            out, CUDA_R_32F, (int)N,
-            CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
+        const auto* pack = eng->clef_plan;
+        for (uint32_t i = 0; i < (pack ? pack->n_seqs : 1u); ++i) {
+            const size_t off = pack ? pack->seqs[i].tok_offset : 0u;
+            const uint32_t rows = pack ? pack->seqs[i].tok_len : T;
+            CUBLAS_CHECK(cublasGemmEx(
+                eng->cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+                (int)N, (int)rows, (int)K,
+                &alpha,
+                w.data, CUDA_R_16BF, (int)K,
+                eng->d_x_bf16 + off*K, CUDA_R_16BF, (int)K,
+                &beta,
+                out + off*N, CUDA_R_32F, (int)N,
+                CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
+        }
         return true;
     }
 
@@ -2533,7 +2577,7 @@ static bool run_gdn_block(
     bool gdn_ab_done = false;
     if (fuse_gdn_fp8_prefill) {
         const bool use_gdn_ab_aux =
-            (T > 64u && T <= 512u) && !eng->in_batch_mtp_verify && ab_bf16_safe && (Hv > 8u) &&
+            use_prefill_aux(eng, T) && !eng->in_batch_mtp_verify && ab_bf16_safe && (Hv > 8u) &&
             (eng->aux_stream != nullptr && eng->ev_moe_fork != nullptr && eng->ev_moe_join != nullptr);
         if (use_gdn_ab_aux) {
             if (!launch_gdn_ab_proj_aux(eng, gdn, T, Hv, E, mixed_bf16_ready)) return false;
@@ -3055,7 +3099,7 @@ static bool run_qsa_block(
     if (!cache_only) {
         if (use_mq4_qsa) {
             const bool use_qsa_iqk_aux =
-                (T > 64u && T <= 512u) && !eng->in_batch_mtp_verify && mixed_bf16_ready && !i_is_fp8 &&
+                use_prefill_aux(eng, T) && !eng->in_batch_mtp_verify && mixed_bf16_ready && !i_is_fp8 &&
                 qsa.index_qk_proj.dtype == Q4GB10_DTYPE_BF16 && !qsa.index_qk_proj.diag_scale &&
                 (((Hi + 1u) * Di) > 8u) &&
                 (eng->aux_stream != nullptr && eng->ev_moe_fork != nullptr && eng->ev_moe_join != nullptr);
@@ -3710,7 +3754,7 @@ static bool run_moe_block(
         (!use_w4a16_bf16_moe && !use_w4a8_moe && use_nvfp4_moe &&
          (moe_ov != 2 || t64_verify_moe || eng->opts.prefill_mode == 0u) && !mixed_nvfp4_ready);
     const bool use_aux_sh_prefill =
-        sh_can_fuse && !routed_uses_lt_fp8 && (T > 64u && T <= 512u) &&
+        sh_can_fuse && !routed_uses_lt_fp8 && use_prefill_aux(eng, T) &&
         (eng->aux_stream != nullptr && eng->ev_moe_fork != nullptr && eng->ev_moe_join != nullptr);
     const bool sh_gate_skinny_safe = sh_gate_ready ||
         (moe.shared_exp_gate.dtype == Q4GB10_DTYPE_BF16 && !moe.shared_exp_gate.diag_scale &&
@@ -3886,7 +3930,7 @@ static bool run_moe_block(
     const uint32_t Tp_hc = (uint32_t)q4gb10_align_up(T, 16ull);
     const uint32_t rank = eng->cfg.hc_lowrank;
     const bool tile_next_hc =
-        fuse_next_hc && (T > HC_L2_STRIP) && (next_attn_hc_out != nullptr) && (out_next_hc_done != nullptr) &&
+        fuse_next_hc && (!eng->clef_plan && T > HC_L2_STRIP) && (next_attn_hc_out != nullptr) && (out_next_hc_done != nullptr) &&
         (E == 2048u) && (hc == 4u) && ((rank & 15u) == 0u) && (rank <= eng->max_linear_K) &&
         (next_attn_hc->up.dtype == Q4GB10_DTYPE_FP8_ROW && !next_attn_hc->up.diag_scale);
 
@@ -4305,7 +4349,7 @@ static bool enqueue_trunk_forward(
                 attn_hc_out.write_f32 = false;
             }
             bool tiled_attn_ok = false;
-            if (attn_can_skip_f32 && !next_attn_hc_fused && T > HC_L2_STRIP) {
+            if (attn_can_skip_f32 && !next_attn_hc_fused && !eng->clef_plan && T > HC_L2_STRIP) {
                 tiled_attn_ok = run_hc_mix_l2_tiled(
                     eng, lw.attn_hc, R_cur, T, true, r_bf16_active,
                     0, nullptr, nullptr, nullptr, &attn_hc_out);
@@ -4387,7 +4431,7 @@ static bool enqueue_trunk_forward(
         const uint32_t moe_nvfp4_min_t = std::min<uint32_t>(
             384u, std::max<uint32_t>(16u, (eng->cfg.num_experts * 24u) / std::max(1u, eng->cfg.num_experts_per_tok)));
         const bool moe_nvfp4_elig =
-            (!do_probes && T >= moe_nvfp4_min_t && T > MAX_BATCH_SESSIONS &&
+            (!do_probes && (eng->clef_plan || T >= moe_nvfp4_min_t) && T > MAX_BATCH_SESSIONS &&
              moe_ov_pre != 2 && eng->cublas_lt && eng->opts.prefill_mode == 1u &&
              E == 2048u && hc == 4u && eng->cfg.num_experts > 8u &&
              lw.moe.exp_gate.dtype == Q4GB10_DTYPE_NVFP4 &&
@@ -4411,7 +4455,7 @@ static bool enqueue_trunk_forward(
                 mlp_hc_out.write_f32 = !can_skip_f32;
             }
             bool tiled_mlp_ok = false;
-            if (moe_nvfp4_elig && store_bf16 && T > HC_L2_STRIP) {
+            if (moe_nvfp4_elig && store_bf16 && !eng->clef_plan && T > HC_L2_STRIP) {
                 tiled_mlp_ok = run_hc_mix_l2_tiled(
                     eng, lw.mlp_hc, R_cur, T, true, r_bf16_active,
                     blk_mode, blk_ptr, blk_w_scales, eng->d_lt_x_scale, &mlp_hc_out);
@@ -4448,7 +4492,7 @@ static bool enqueue_trunk_forward(
             ? &eng->layers[il + 1u].attn_hc : nullptr;
         next_attn_hc_saved = HcMixFusedOut{};
         const bool next_can_tile =
-            (next_hc != nullptr && !take_snaps && T > HC_L2_STRIP && eng->cublas_lt && eng->opts.prefill_mode == 1u &&
+            (next_hc != nullptr && !take_snaps && !eng->clef_plan && T > HC_L2_STRIP && eng->cublas_lt && eng->opts.prefill_mode == 1u &&
              E == 2048u && hc == 4u &&
              (eng->layers[il + 1u].is_full_attn || (eng->cfg.lin_num_v_heads == 32u && eng->cfg.lin_head_dim == 128u)));
         if (next_can_tile) {
@@ -4486,7 +4530,7 @@ static bool enqueue_trunk_forward(
     }
 
     if (r_bf16_active) {
-        if (keep_r_bf16 && !do_probes && !all_logit_rows && !take_snaps) {
+        if (keep_r_bf16 && !eng->opts.hidden_out && !do_probes && !all_logit_rows && !take_snaps) {
             /* Only convert the single final row (T - 1) for d_mtp_tail_R & final_hc;
              * packed BF16-R MTP prefill reads eng->d_R_bf16 directly (saves 192 MB/4K chunk!). */
             launch_bf16_to_f32(
@@ -4511,6 +4555,16 @@ static bool enqueue_trunk_forward(
             CUDA_CHECK(cudaMemcpyAsync(eng->d_mtp_saved_R, eng->d_R,
                                        (size_t)T * row_bytes, cudaMemcpyDeviceToDevice, eng->stream));
         }
+    }
+
+    if (eng->opts.hidden_out) {
+        if (sess != 0 || pos0 + T > eng->opts.max_ctx || compute_logits) return false;
+        if (!run_hc_mix(eng, eng->final_hc, eng->d_R, T, false, false)) return false;
+        CUDA_CHECK(cudaMemcpyAsync(eng->opts.hidden_out + (size_t)pos0 * E, eng->d_mixed,
+                                   (size_t)T * E * sizeof(float),
+                                   cudaMemcpyDeviceToDevice,
+                                   eng->stream));
+        CUDA_CHECK(cudaStreamSynchronize(eng->stream));
     }
 
     if (do_probes) {
@@ -4710,7 +4764,7 @@ static bool run_gdn_block_ragged(
     bool gdn_ab_done = false;
     if (fuse_gdn_fp8_prefill) {
         const bool use_gdn_ab_aux =
-            (T > 64u && T <= 512u) && !eng->in_batch_mtp_verify && ab_bf16_safe && (Hv > 8u) &&
+            use_prefill_aux(eng, T) && !eng->in_batch_mtp_verify && ab_bf16_safe && (Hv > 8u) &&
             (eng->aux_stream != nullptr && eng->ev_moe_fork != nullptr && eng->ev_moe_join != nullptr);
         if (use_gdn_ab_aux) {
             if (!launch_gdn_ab_proj_aux(eng, gdn, T, Hv, E, mixed_bf16_ready)) return false;
@@ -5070,7 +5124,7 @@ static bool run_qsa_block_ragged(
     bool qsa_iqk_done = false;
     if (use_mq4_qsa) {
         const bool use_qsa_iqk_aux =
-            (T > 64u && T <= 512u) && !eng->in_batch_mtp_verify && mixed_bf16_ready && !i_is_fp8 &&
+            use_prefill_aux(eng, T) && !eng->in_batch_mtp_verify && mixed_bf16_ready && !i_is_fp8 &&
             qsa.index_qk_proj.dtype == Q4GB10_DTYPE_BF16 && !qsa.index_qk_proj.diag_scale &&
             (((Hi + 1u) * Di) > 8u) &&
             (eng->aux_stream != nullptr && eng->ev_moe_fork != nullptr && eng->ev_moe_join != nullptr);
@@ -5426,6 +5480,18 @@ static bool enqueue_trunk_forward_ragged(
     const int32_t* const* seq_d_pos3d = nullptr,
     const int32_t* const* seq_d_bk_pos3d = nullptr)
 {
+    struct ClefScope {
+        Qwen4Engine* e;
+        ~ClefScope() { e->clef_plan = nullptr; }
+    } clefScope{eng};
+    if (eng->opts.hidden_out) {
+        if (n_fin || plan.T_tot + 16u > eng->T_cap) return false;
+        for (uint32_t i = 0; i < plan.n_seqs; ++i) {
+            if (plan.seqs[i].tok_len < 128u ||
+                (plan.seqs[i].tok_len < 384u) != (plan.seqs[0].tok_len < 384u)) return false;
+        }
+        eng->clef_plan = &plan;
+    }
     const uint32_t T      = plan.T_tot;
     const uint32_t E      = eng->cfg.hidden_size;
     const uint32_t hc     = eng->cfg.hc_count;
@@ -5509,7 +5575,7 @@ static bool enqueue_trunk_forward_ragged(
                 attn_hc_out.write_f32 = false;
             }
             bool tiled_attn_ok = false;
-            if (attn_can_skip_f32 && !next_attn_hc_fused && T > HC_L2_STRIP) {
+            if (attn_can_skip_f32 && !next_attn_hc_fused && !eng->clef_plan && T > HC_L2_STRIP) {
                 tiled_attn_ok = run_hc_mix_l2_tiled(
                     eng, lw.attn_hc, R_cur, T, true, r_bf16_active,
                     0, nullptr, nullptr, nullptr, &attn_hc_out);
@@ -5572,7 +5638,8 @@ static bool enqueue_trunk_forward_ragged(
         const uint32_t moe_nvfp4_min_t = std::min<uint32_t>(
             384u, std::max<uint32_t>(16u, (eng->cfg.num_experts * 24u) / std::max(1u, eng->cfg.num_experts_per_tok)));
         const bool moe_nvfp4_elig =
-            (T >= moe_nvfp4_min_t && T > MAX_BATCH_SESSIONS &&
+            // Keep the solo MLP mixer precision path. Clef groups requests by this boundary.
+            ((eng->opts.hidden_out ? plan.seqs[0].tok_len : T) >= moe_nvfp4_min_t && T > MAX_BATCH_SESSIONS &&
              moe_ov_rag != 2 && eng->cublas_lt && eng->opts.prefill_mode == 1u &&
              E == 2048u && hc == 4u && eng->cfg.num_experts > 8u &&
              lw.moe.exp_gate.dtype == Q4GB10_DTYPE_NVFP4 &&
@@ -5596,7 +5663,7 @@ static bool enqueue_trunk_forward_ragged(
                 mlp_hc_out.write_f32 = !can_skip_f32;
             }
             bool tiled_mlp_ok = false;
-            if (moe_nvfp4_elig && store_bf16 && T > HC_L2_STRIP) {
+            if (moe_nvfp4_elig && store_bf16 && !eng->clef_plan && T > HC_L2_STRIP) {
                 tiled_mlp_ok = run_hc_mix_l2_tiled(
                     eng, lw.mlp_hc, R_cur, T, true, r_bf16_active,
                     blk_mode, blk_ptr, blk_w_scales, eng->d_lt_x_scale, &mlp_hc_out);
@@ -5631,7 +5698,7 @@ static bool enqueue_trunk_forward_ragged(
             ? &eng->layers[il + 1u].attn_hc : nullptr;
         next_attn_hc_saved = HcMixFusedOut{};
         const bool next_can_tile =
-            (next_hc != nullptr && T > HC_L2_STRIP && eng->cublas_lt && eng->opts.prefill_mode == 1u &&
+            (next_hc != nullptr && !eng->clef_plan && T > HC_L2_STRIP && eng->cublas_lt && eng->opts.prefill_mode == 1u &&
              E == 2048u && hc == 4u &&
              (eng->layers[il + 1u].is_full_attn || (eng->cfg.lin_num_v_heads == 32u && eng->cfg.lin_head_dim == 128u)));
         if (next_can_tile) {
@@ -5661,13 +5728,23 @@ static bool enqueue_trunk_forward_ragged(
     }
 
     void* R_final_src = r_bf16_active ? (void*)eng->d_R_bf16 : (void*)eng->d_R;
-    if (r_bf16_active && need_full_R_f32) {
+    if (r_bf16_active && (need_full_R_f32 || eng->opts.hidden_out)) {
         launch_bf16_to_f32(eng->d_R, eng->d_R_bf16, (uint64_t)T * hc_dim, eng->stream);
         CUDA_CHECK(cudaGetLastError());
         R_final_src = (void*)eng->d_R;
         r_bf16_active = false;
     }
     if (out_r_f32_ready) *out_r_f32_ready = !r_bf16_active;
+
+    if (eng->opts.hidden_out) {
+        if (n_fin || T > eng->opts.max_ctx) return false;
+        if (!run_hc_mix(eng, eng->final_hc, eng->d_R, T, false, false)) return false;
+        CUDA_CHECK(cudaMemcpyAsync(eng->opts.hidden_out, eng->d_mixed,
+                                   (size_t)T * E * sizeof(float),
+                                   cudaMemcpyDeviceToDevice,
+                                   eng->stream));
+        CUDA_CHECK(cudaStreamSynchronize(eng->stream));
+    }
 
     if (n_fin > 0u) {
         for (uint32_t i = 0; i < n_fin; ++i) eng->h_ragged_fin_rows_pinned[i] = fin_row_indices[i];
@@ -8099,7 +8176,8 @@ static bool init_engine_arenas(Qwen4Engine* eng) {
         }
     }
 
-    if (!init_pruned_lm_head(eng)) return false;
+    // The native Clef head consumes hidden states and owns a separate BF16 lexicon.
+    if (!(eng->opts.ple_owner && eng->opts.hidden_out) && !init_pruned_lm_head(eng)) return false;
 
     if (!eng->opts.dflash2_dir.empty()) {
         uint64_t df_gpu_bytes = 0;
@@ -9114,6 +9192,11 @@ static bool open_and_queue_prebaked_ple_fp8(Qwen4Engine* eng,
         if (!eng->ple_disk.open(ple_fp8_path, eng->cfg.ple_row_dim, &phdr)) {
             return false;
         }
+        if (eng->opts.hidden_out && phdr.total_rows != eng->cfg.ple_total_rows) {
+            fprintf(stderr, "Clef-2 PLE row count mismatch\n");
+            eng->ple_disk.close();
+            return false;
+        }
         eng->ple.ngram_total_rows = phdr.total_rows;
         eng->cfg.ple_total_rows   = phdr.total_rows;
         eng->cfg.ple_num_shards   = phdr.num_shards;
@@ -9134,12 +9217,12 @@ static bool open_and_queue_prebaked_ple_fp8(Qwen4Engine* eng,
         fprintf(stderr, "qwen4_engine: cannot open pre-baked PLE FP8 file %s\n", ple_fp8_path);
         return false;
     }
+    out_ple_fd = pfd; // The loader owns this descriptor even on partial allocation failure.
     posix_fadvise(pfd, 0, 0, POSIX_FADV_SEQUENTIAL);
 
     ple_fp8_header_t phdr{};
     if (!pread_exact(pfd, &phdr, sizeof(phdr), 0)) {
         fprintf(stderr, "qwen4_engine: truncated PLEFP8 header in %s\n", ple_fp8_path);
-        close(pfd);
         return false;
     }
     const uint32_t expect_hcrc = q4gb10_crc32(&phdr, offsetof(ple_fp8_header_t, header_crc32));
@@ -9150,7 +9233,6 @@ static bool open_and_queue_prebaked_ple_fp8(Qwen4Engine* eng,
         phdr.scale_dtype != PLEFP8_SCALE_FP16 ||
         phdr.header_crc32 != expect_hcrc) {
         fprintf(stderr, "qwen4_engine: invalid PLEFP8 header/CRC in %s\n", ple_fp8_path);
-        close(pfd);
         return false;
     }
     if (phdr.row_dim != eng->cfg.ple_row_dim ||
@@ -9158,14 +9240,12 @@ static bool open_and_queue_prebaked_ple_fp8(Qwen4Engine* eng,
         phdr.scales_length != phdr.total_rows * sizeof(__half)) {
         fprintf(stderr, "qwen4_engine: PLEFP8 dimensions mismatch in %s (row_dim=%u vs %u)\n",
                 ple_fp8_path, phdr.row_dim, eng->cfg.ple_row_dim);
-        close(pfd);
         return false;
     }
     struct stat st{};
     if (fstat(pfd, &st) != 0 || (uint64_t)st.st_size != phdr.file_size) {
         fprintf(stderr, "qwen4_engine: PLEFP8 file size mismatch in %s (got %lld, expected %llu)\n",
                 ple_fp8_path, (long long)st.st_size, (unsigned long long)phdr.file_size);
-        close(pfd);
         return false;
     }
 
@@ -9176,13 +9256,11 @@ static bool open_and_queue_prebaked_ple_fp8(Qwen4Engine* eng,
 
     if (!dev_alloc(eng, (uint8_t**)&eng->ple.ngram_table, phdr.data_length, false) ||
         !dev_alloc(eng, (uint8_t**)&eng->ple.ngram_row_scales, phdr.scales_length, false)) {
-        close(pfd);
         return false;
     }
 
     enqueue_copy_chunks(copy_jobs, pfd, phdr.data_offset, phdr.data_length, eng->ple.ngram_table, nullptr);
     enqueue_copy_chunks(copy_jobs, pfd, phdr.scales_offset, phdr.scales_length, eng->ple.ngram_row_scales, nullptr);
-    out_ple_fd = pfd;
     return true;
 }
 
@@ -9444,6 +9522,27 @@ static bool alloc_and_queue_weight_tensor(
     Qwen4Engine* eng, int fd, const q4gb10_record_t& rec,
     WeightTensor& wt, std::vector<AsyncCopyJob>& jobs)
 {
+    if (const auto* owner = eng->opts.ple_owner) {
+        // Clef-2 shared mode is constructed before serving starts, on the owner's device.
+        auto equal = [fd](const void* ptr, uint64_t offset, uint64_t length) {
+            size_t chunk = std::min<uint64_t>(length, 4u << 20);
+            std::vector<uint8_t> file(chunk), device(chunk);
+            for (uint64_t i = 0; i < length; i += chunk) {
+                size_t n = std::min<uint64_t>(chunk, length - i);
+                if (!pread_exact(fd, file.data(), n, offset + i) ||
+                    cudaMemcpy(device.data(), static_cast<const uint8_t*>(ptr) + i, n,
+                               cudaMemcpyDeviceToHost) != cudaSuccess ||
+                    memcmp(device.data(), file.data(), n)) return false;
+            }
+            return true;
+        };
+        if (exact::borrow(owner->shareable, std::string(rec.name, strnlen(rec.name, sizeof(rec.name))),
+                          rec, wt, equal)) {
+            eng->borrowed_bytes += wt.data_bytes + wt.scale_bytes;
+            ++eng->borrowed_count;
+            return true; // Never register borrowed pointers in the consumer's free list.
+        }
+    }
     wt = {};
     wt.dtype = rec.dtype;
     wt.rank = rec.rank;
@@ -9471,6 +9570,12 @@ static bool alloc_and_queue_weight_tensor(
     if ((rec.flags & Q4GB10_RFLAG_HAS_DIAG_SCALE) && rec.transform_length > 0) {
         if (!dev_alloc(eng, (uint8_t**)&wt.diag_scale, rec.transform_length, false)) return false;
         enqueue_copy_chunks(jobs, fd, rec.transform_offset, rec.transform_length, wt.diag_scale, nullptr);
+    }
+    if (!eng->opts.ple_owner && exact::eligible(rec)) {
+        const char* mode = getenv("SPARKLES_CLEF");
+        if (mode && !strcmp(mode, "shared"))
+            eng->shareable.emplace(std::string(rec.name, strnlen(rec.name, sizeof(rec.name))),
+                                   exact::Entry{rec.crc32, wt});
     }
     return true;
 }
@@ -9536,7 +9641,16 @@ Qwen4Engine* qwen4_engine_load(const char* model_path,
     }
     const double t0 = now_sec();
     cudaDeviceSetLimit(cudaLimitStackSize, 0);
-    int fd = open(model_path, O_RDONLY);
+    // Allocation failures during indexing and byte comparison can unwind
+    // the loader before the async copy phase starts.
+    struct LoadFiles {
+        int model, ple;
+        ~LoadFiles() {
+            if (model >= 0) close(model);
+            if (ple >= 0) close(ple);
+        }
+    } files{open(model_path, O_RDONLY), -1};
+    int& fd = files.model;
     if (fd < 0) {
         fprintf(stderr, "qwen4_engine_load: cannot open %s: %s\n", model_path, strerror(errno));
         return nullptr;
@@ -9544,14 +9658,12 @@ Qwen4Engine* qwen4_engine_load(const char* model_path,
     struct stat st{};
     if (fstat(fd, &st) != 0) {
         fprintf(stderr, "qwen4_engine_load: fstat(%s) failed: %s\n", model_path, strerror(errno));
-        close(fd);
         return nullptr;
     }
     const uint64_t actual_file_size = (st.st_size >= 0) ? (uint64_t)st.st_size : 0ull;
     if (actual_file_size < sizeof(q4gb10_header_t)) {
         fprintf(stderr, "qwen4_engine_load: file %s too small (%llu bytes < header %zu bytes)\n",
                 model_path, (unsigned long long)actual_file_size, sizeof(q4gb10_header_t));
-        close(fd);
         return nullptr;
     }
     posix_fadvise(fd, 0, 0, POSIX_FADV_SEQUENTIAL);
@@ -9559,19 +9671,16 @@ Qwen4Engine* qwen4_engine_load(const char* model_path,
     q4gb10_header_t hdr{};
     if (!pread_exact(fd, &hdr, sizeof(hdr), 0)) {
         fprintf(stderr, "qwen4_engine_load: failed reading header in %s\n", model_path);
-        close(fd);
         return nullptr;
     }
     if (memcmp(hdr.magic, Q4GB10_MAGIC, 8) != 0 || hdr.version != Q4GB10_VERSION ||
         hdr.header_size != Q4GB10_HEADER_SIZE || hdr.record_size != Q4GB10_RECORD_SIZE) {
         fprintf(stderr, "qwen4_engine_load: invalid Q4GB10 header in %s\n", model_path);
-        close(fd);
         return nullptr;
     }
     if (actual_file_size != hdr.file_size) {
         fprintf(stderr, "qwen4_engine_load: file size mismatch in %s (actual=%llu, header=%llu)\n",
                 model_path, (unsigned long long)actual_file_size, (unsigned long long)hdr.file_size);
-        close(fd);
         return nullptr;
     }
     const uint64_t rec_table_bytes = (uint64_t)hdr.record_count * sizeof(q4gb10_record_t);
@@ -9582,14 +9691,12 @@ Qwen4Engine* qwen4_engine_load(const char* model_path,
                 "qwen4_engine_load: record table out of bounds in %s (off=%llu, count=%u, bytes=%llu, file_size=%llu)\n",
                 model_path, (unsigned long long)hdr.record_table_offset, hdr.record_count,
                 (unsigned long long)rec_table_bytes, (unsigned long long)hdr.file_size);
-        close(fd);
         return nullptr;
     }
 
     std::vector<q4gb10_record_t> recs(hdr.record_count);
     if (!pread_exact(fd, recs.data(), (size_t)rec_table_bytes, hdr.record_table_offset)) {
         fprintf(stderr, "qwen4_engine_load: failed to read record table in %s\n", model_path);
-        close(fd);
         return nullptr;
     }
 
@@ -9610,18 +9717,17 @@ Qwen4Engine* qwen4_engine_load(const char* model_path,
             !validate_range(rname.c_str(), "block_scale", r.block_scale_offset, r.block_scale_length) ||
             !validate_range(rname.c_str(), "global_or_row_scale", r.global_or_row_scale_offset, r.global_or_row_scale_length) ||
             !validate_range(rname.c_str(), "transform", r.transform_offset, r.transform_length)) {
-            close(fd);
             return nullptr;
         }
     }
     if (opts.verify_checksum) {
         if (!verify_q4gb10_record_crcs(fd, recs, opts.evict_pagecache)) {
-            close(fd);
             return nullptr;
         }
     }
 
-    Qwen4Engine* eng = new Qwen4Engine();
+    std::unique_ptr<Qwen4Engine, decltype(&qwen4_engine_free)> loading(new Qwen4Engine(), qwen4_engine_free);
+    Qwen4Engine* eng = loading.get();
     eng->cfg = qwen4_default_config();
     eng->opts = opts;
     eng->owns_weights = true;
@@ -9643,10 +9749,16 @@ Qwen4Engine* qwen4_engine_load(const char* model_path,
     std::vector<bool> layer_is_full;
     uint32_t ple_total_heads = 0;
 
+    bool saw_embedding = false;
     /* Pass 1: primary dimensions */
     for (const auto& r : recs) {
         std::string name(r.name, strnlen(r.name, sizeof(r.name)));
         if (name == "model.language_model.embed_tokens.weight") {
+            if (opts.hidden_out && (saw_embedding || !exact::clef_embedding(r))) {
+                fprintf(stderr, "Clef-2 requires one 248320 x 2048 embedding matrix\n");
+                return nullptr;
+            }
+            saw_embedding = true;
             eng->cfg.vocab_size = (uint32_t)r.logical_dims[0];
             eng->cfg.hidden_size = (uint32_t)r.logical_dims[1];
         } else if (name.rfind("mtp.", 0) == 0) {
@@ -9690,6 +9802,11 @@ Qwen4Engine* qwen4_engine_load(const char* model_path,
                 }
             }
         }
+    }
+
+    if (opts.hidden_out && (!saw_embedding || found_ple_layer < 0 || !(hdr.flags & Q4GB10_HFLAG_PLE_EXTERNAL))) {
+        fprintf(stderr, "Clef-2 requires a backbone with embeddings and external PLE\n");
+        return nullptr;
     }
 
     /* Pass 2: derived dimensions depending on Pass 1 */
@@ -9867,10 +9984,27 @@ Qwen4Engine* qwen4_engine_load(const char* model_path,
         }
     }
 
-    int prebaked_ple_fd = -1;
+    int& prebaked_ple_fd = files.ple;
     if (ok && (hdr.flags & Q4GB10_HFLAG_PLE_EXTERNAL) && eng->cfg.ple_layer_id >= 0 &&
         !engine_has_ple(eng)) {
-        if (!eng->opts.ple_fp8_file.empty()) {
+        if (const auto* owner = eng->opts.ple_owner) {
+            // Borrow only the resident table and scales. Keep projections, recurrent
+            // history, scratch, and the allocation ownership lists model-local.
+            ok = !eng->opts.ple_disk && !owner->opts.ple_disk && owner->ple.ple_is_fp8 &&
+                 !eng->opts.ple_fp8_file.empty() && eng->opts.ple_fp8_file == owner->opts.ple_fp8_file &&
+                 owner->ple.ngram_table && owner->ple.ngram_row_scales &&
+                 owner->cfg.ple_row_dim == eng->cfg.ple_row_dim &&
+                 owner->ple.ngram_total_rows == eng->cfg.ple_total_rows;
+            if (!ok) fprintf(stderr, "Clef-2 requires a matching resident FP8 PLE table and path\n");
+            if (ok) {
+                eng->ple.ple_is_fp8 = true;
+                eng->ple.ngram_table = owner->ple.ngram_table;
+                eng->ple.ngram_row_scales = owner->ple.ngram_row_scales;
+                eng->ple.ngram_total_rows = owner->ple.ngram_total_rows;
+                eng->cfg.ple_total_rows = owner->cfg.ple_total_rows;
+                eng->cfg.ple_num_shards = owner->cfg.ple_num_shards;
+            }
+        } else if (!eng->opts.ple_fp8_file.empty()) {
             ok = open_and_queue_prebaked_ple_fp8(eng, eng->opts.ple_fp8_file.c_str(), copy_jobs, prebaked_ple_fd);
         } else if (eng->opts.ple_disk) {
             fprintf(stderr, "qwen4_engine: --ple-disk requires --ple-fp8-file <path.bin>\n");
@@ -9884,9 +10018,11 @@ Qwen4Engine* qwen4_engine_load(const char* model_path,
     }
     cache_guard.maybe_evict_file(fd);
     close(fd);
+    fd = -1;
     if (prebaked_ple_fd >= 0) {
         cache_guard.maybe_evict_file(prebaked_ple_fd);
         close(prebaked_ple_fd);
+        prebaked_ple_fd = -1;
     }
     if (eng->ple_disk.is_open()) {
         cache_guard.maybe_evict_file(eng->ple_disk.fd());
@@ -9908,12 +10044,13 @@ Qwen4Engine* qwen4_engine_load(const char* model_path,
             eng->gpu_allocated_bytes += eng->vision_enc.weight_slab_bytes;
         }
     }
-    if (!ok) {
-        qwen4_engine_free(eng);
-        return nullptr;
-    }
+    if (!ok) return nullptr;
+    if (eng->opts.ple_owner)
+        fprintf(stderr, "[Clef-2] exact_matrices=%u borrowed_bytes=%llu private_gpu_bytes=%llu\n",
+                eng->borrowed_count, (unsigned long long)eng->borrowed_bytes,
+                (unsigned long long)eng->gpu_allocated_bytes);
     if (out_load_s) *out_load_s = now_sec() - t0;
-    return eng;
+    return loading.release();
 }
 
 Qwen4Engine* qwen4_engine_create_custom(const Qwen4Config& cfg,
@@ -15561,6 +15698,34 @@ bool qwen4_engine_prefill_chunk(Qwen4Engine* eng,
     return true;
 }
 
+// Keep full-context attention and PLE/GDN history. Only split the dense
+// projection GEMMs into fixed row tiles, independent of prefill dispatch size.
+// One scheduler tick. Fixed projection tiles preserve the arithmetic path
+// when generation pressure changes the number of tiles in a tick.
+bool qwen4_engine_clef_long(Qwen4Engine* eng, const int32_t* tokens, uint32_t n,
+                            uint32_t step, uint32_t start, const Qwen4VisionSpan* images, uint32_t num_images) {
+    if (!eng || !eng->opts.hidden_out || !tokens || !step || start >= n || n - start != step ||
+        eng->session_pos[0] != start || start % 256u || n > eng->opts.max_ctx || step > eng->T_cap ||
+        step > 256u * MAX_BATCH_SESSIONS || step % 256u) return false;
+    RaggedPrefillPlan projections{};
+    projections.T_tot = step;
+    for (uint32_t t = 0; t < step; t += 256u) {
+        auto& tile = projections.seqs[projections.n_seqs++];
+        tile.tok_offset = t;
+        tile.tok_len = 256u;
+    }
+    eng->clef_plan = &projections;
+    struct ClearPlan {
+        Qwen4Engine* engine;
+        ~ClearPlan() { engine->clef_plan = nullptr; }
+    } clear{eng};
+    const bool ok = num_images
+        ? qwen4_engine_prefill_multimodal(eng, 0, tokens + start, step, images, num_images, start,
+                                           nullptr, nullptr, false, nullptr, false)
+        : qwen4_engine_prefill_chunk(eng, 0, tokens + start, step, false, nullptr, nullptr);
+    return ok && eng->session_pos[0] == n;
+}
+
 uint32_t qwen4_engine_prefill_chunk_cap(const Qwen4Engine* eng) {
     return eng ? eng->T_cap : 0u;
 }
@@ -15662,15 +15827,23 @@ static bool encode_or_lookup_vision_span(
         fprintf(stderr, "qwen4_engine: VisionEmbedCache alloc_slot failed\n");
         return false;
     }
+    // alloc_slot publishes the key before encoding. Invalidate it on any
+    // early exit, including a C++ allocation exception in the encoder.
+    struct PendingEmbedding {
+        VisionEmbedCache& cache;
+        uint64_t key;
+        bool ready = false;
+        ~PendingEmbedding() { if (!ready) cache.erase(key); }
+    } pending{eng->vision_enc.cache, key};
     std::string verr;
     bool ok = qwen4_vision_encode(
         &eng->vision_enc, sp.patches_f32, sp.grid_t, sp.grid_h, sp.grid_w,
         d_slot, eng->stream, nullptr, &verr);
     if (!ok) {
-        eng->vision_enc.cache.erase(key);
         fprintf(stderr, "qwen4_engine: vision encode failed: %s\n", verr.c_str());
         return false;
     }
+    pending.ready = true;
     return true;
 }
 
@@ -15809,7 +15982,19 @@ static bool pack_mm_chunk_vision(
         const uint32_t span_end   = sp.tok_offset + sp.tok_len;
         if (span_end <= chunk_begin || span_begin >= chunk_end) continue;
         VisionCachedEmbed view{};
-        if (!encode_or_lookup_vision_span(eng, sp, &view)) return false;
+        // Both engines run on the same scheduler thread. Use the owner's
+        // stream for its encoder and cache, then copy into private staging.
+        auto* owner = eng->opts.vision_owner ? eng->opts.vision_owner : eng;
+        if (!encode_or_lookup_vision_span(owner, sp, &view)) return false;
+        if (owner != eng) {
+            const cudaError_t status = cudaStreamSynchronize(owner->stream);
+            if (status != cudaSuccess) {
+                // A cache slot is published before the asynchronous encoder finishes.
+                owner->vision_enc.cache.erase(view.content_hash);
+                fprintf(stderr, "Clef-2 vision stream failed: %s\n", cudaGetErrorString(status));
+                return false;
+            }
+        }
         const uint32_t ov_lo = std::max(span_begin, chunk_begin);
         const uint32_t ov_hi = std::min(span_end, chunk_end);
         const uint32_t ov_len = ov_hi - ov_lo;
