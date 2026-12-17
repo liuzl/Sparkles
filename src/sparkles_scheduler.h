@@ -37,6 +37,8 @@
 namespace sparkles {
 
 struct SchedulerConfig {
+    std::function<bool(bool)> auxiliary_step; // called on GPU owner, after one generation tick
+    std::function<bool()> auxiliary_pending; // lock-free, no GPU calls
     uint32_t mixed_prefill_quantum       = 256u;  /* Prefill slice when active_decodes > 0 */
     uint32_t solo_prefill_quantum        = 4096u; /* Prefill slice when active_decodes == 0 */
     uint32_t max_prefix_checkpoints      = 16u;   /* Bounded GPU Hybrid Checkpoint pool (0 disables) */
@@ -223,6 +225,7 @@ public:
     SparklesScheduler& operator=(const SparklesScheduler&) = delete;
 
     /* Start / stop the dedicated GPU worker thread. */
+    void wake_auxiliary();
     void start();
     void stop();
 

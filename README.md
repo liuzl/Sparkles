@@ -95,6 +95,9 @@ make clean && make -j8 all
 
 ### 4. Start serving
 
+Qwen4 builds also support an optional [native Clef-2 decision endpoint](docs/CLEF2.md).
+It is disabled by default and requires separate Clef-2 weights.
+
 ```bash
 # Qwen4-35B-A3B zero-flag universal server: c1..c32, 1K..1M context (60.75 GB UMA)
 ./build/sparkles_server --arch qwen4 --model models/qwen4_recipe_b_plus_h2.q4gb10

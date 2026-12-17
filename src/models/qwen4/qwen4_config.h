@@ -222,7 +222,9 @@ struct Qwen4MTPWeights {
     Qwen4HCWeights    final_hc;              /* MTP final HC mixer */
 };
 
+struct Qwen4Engine;
 struct Qwen4RuntimeOptions {
+    const Qwen4Engine* ple_owner = nullptr; // Owned by the primary, which must outlive this engine.
     uint32_t max_ctx          = 4096;
     uint32_t max_batch        = 1;     /* Concurrent sessions pool capacity (1..32) */
     uint32_t prefill_chunk    = 1024;
@@ -242,6 +244,7 @@ struct Qwen4RuntimeOptions {
     bool     suffix_spec      = false; /* Enable zero-VRAM CPU SuffixIndex drafter / hybrid (--suffix-spec) */
     uint32_t suffix_min_match = 0;     /* 0 = auto (4 standalone, 6 in DFlash2+Suffix hybrid) */
     bool     use_cuda_graph   = true;
+    float* hidden_out = nullptr; // Optional device [max_ctx, hidden_size] owned by Clef-2.
     bool     ple_host_mapped  = false;
     bool     ple_fp8          = false;
     std::string ple_fp8_file;          /* Optional pre-baked PLEFP8 binary file (--ple-fp8-file) */
@@ -473,6 +476,7 @@ bool qwen4_engine_prefill_ragged_chunks(Qwen4Engine* eng,
                                         uint32_t n_items,
                                         const Qwen4RaggedChunkItem* items,
                                         int32_t* next_tokens_out);
+bool qwen4_engine_clef_long(Qwen4Engine* eng, const int32_t* tokens, uint32_t n, uint32_t step, uint32_t start);
 uint32_t qwen4_engine_prefill_chunk_cap(const Qwen4Engine* eng);
 
 /* Dynamic-slot batched decode across arbitrary active slot_ids[0..B-1] (B in [1, max_batch]).

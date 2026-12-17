@@ -1,0 +1,266 @@
+// CPU-only integration: real scheduler, HTTP parser, tokenizer and response formatting.
+// No CUDA linkage. --gc-sections removes the regular server entry point.
+#define main unused_server_main
+#include "sparkles_server.cpp"
+#undef main
+#include "models/qwen4/qwen4_bpe.h"
+#include <cassert>
+#include <iostream>
+
+static Qwen4Tokenizer bpe;
+static std::string trace;
+static int last_batch, position;
+static bool inject_error, throw_error;
+struct MockHead final : joint::Head {
+    int encode(const char* text, int size, int* out, int cap) {
+        std::vector<int32_t> tokens;
+        if (!bpe.encode_bounded(std::string_view(text, size), true, cap, tokens))
+            return -1;
+        if (tokens.size() > size_t(cap))
+            return -1;
+        std::copy(tokens.begin(), tokens.end(), out);
+        return tokens.size();
+    }
+    int run(const int*, int n, const int* meta, int, float* out, int count) {
+        if (throw_error) throw std::runtime_error("mock run");
+        trace += 'S';
+        last_batch = meta[0];
+        assert(n <= 2032 && last_batch <= 6);
+        for (int i = 0; i < count; i++)
+            out[i] = float(i % 3);
+        return inject_error ? -1 : 0;
+    }
+    int slice(const int*, int n, const int* meta, int len, float* out, int count, int start, int end) {
+        if (throw_error) throw std::runtime_error("mock slice");
+        assert(len > 3 && meta[0] == 1 && meta[1] == n && meta[2] == 3);
+        if (!start)
+            position = 0;
+        assert(position == start && end - start <= 2048 && end % 256 == 0);
+        position = end;
+        trace += 'L';
+        if (end >= n)
+            std::fill_n(out, count, 0.f);
+        return 0;
+    }
+};
+
+struct Chat final : SparklesBackend {
+    BackendCapabilities c{};
+    unsigned pos = 0;
+    Chat() {
+        c.max_ctx = 4096;
+        c.vocab_size = 248320;
+        c.prefill_chunk_cap = 2048;
+    }
+    const BackendCapabilities& caps() const override { return c; }
+    double gpu_allocated_gb() const override { return 0; }
+    void sync_stream() override {}
+    void reset_session(uint32_t) override { pos = 0; }
+    uint32_t session_pos(uint32_t) const override { return pos; }
+    bool set_session_pages(uint32_t, const int32_t*, uint32_t) override { return true; }
+    bool copy_kv_page(int32_t, int32_t) override { return true; }
+    bool prefill_chunk(uint32_t, const int32_t*, uint32_t n, bool compute, const SamplingParams*,
+                       int32_t* next, bool) override {
+        trace += 'P';
+        pos += n;
+        if (compute)
+            *next = 7;
+        return true;
+    }
+    bool decode_batch(uint32_t n, const uint32_t*, const int32_t*, const SamplingParams*,
+                      int32_t* out) override {
+        assert(n == 1);
+        trace += 'D';
+        ++pos;
+        *out = 8;
+        return true;
+    }
+};
+
+static std::string post(ServerContext& ctx, std::string body, int status, int budget = 5000,
+                        std::string path = "/v1/systemone") {
+    int fd[2];
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, fd) == 0);
+    std::string wire = "POST " + path + " HTTP/1.1\r\nContent-Type: application/json\r\nX-Timeout-Ms: " +
+                       std::to_string(budget) + "\r\nContent-Length: " + std::to_string(body.size()) +
+                       "\r\n\r\n" + body;
+    assert(write(fd[1], wire.data(), wire.size()) == ssize_t(wire.size()));
+    assert(!handle_client(fd[0], &ctx, [](int) {}));
+    close(fd[0]);
+    std::string response;
+    char buf[4096];
+    ssize_t n;
+    while ((n = read(fd[1], buf, sizeof buf)) > 0)
+        response.append(buf, n);
+    close(fd[1]);
+    assert(response.find("HTTP/1.1 " + std::to_string(status)) == 0);
+    return response.substr(response.find("\r\n\r\n") + 4);
+}
+
+int main(int argc, char** argv) {
+    assert(argc >= 2 && bpe.load(argv[1]));
+    joint::Lane lane(std::make_unique<MockHead>());
+    auto make = [&](const std::string& body) {
+        return lane.prepare(body, joint::Clock::now() + std::chrono::seconds(15));
+    };
+    if (argc == 3) {
+        std::string line;
+        while (std::getline(std::cin, line)) {
+            auto j = make(line);
+            for (auto id : j->ids)
+                std::cout << id << " ";
+            std::cout << "|";
+            for (auto x : j->meta)
+                std::cout << x << " ";
+            std::cout << "\n";
+        }
+        return 0;
+    }
+    std::string body =
+        R"({"model":"clef-2-q4gb10","state":"确认","questions":{"a":{"type":"choice","criteria":{"z":"cancel","a":"do it"}},"b":{"type":"noul"},"c":{"type":"score","criteria":["low","mid","high"]}}})";
+    Chat chat;
+    SchedulerConfig cfg;
+    cfg.pin_pcores = false;
+    cfg.auxiliary_step = [&](bool active) { return lane.tick(active); };
+    cfg.auxiliary_pending = [&] { return lane.pending() != 0; };
+    SparklesScheduler scheduler(&chat, cfg);
+    auto generate = [&](int n) {
+        RequestSpec spec;
+        spec.prompt_tokens = {1, 2, 3};
+        spec.max_tokens = n;
+        return scheduler.submit(std::move(spec));
+    };
+    auto long_body = body;
+    // Use a repeating single-token character for a multi-tile input.
+    std::string text;
+    for (int i = 0; i < 1300; i++)
+        text += "山";
+    long_body.replace(body.find("确认"), 6, text);
+    auto long_job = make(long_body);
+    {
+        auto deferred = make(body);
+        auto response = deferred->done.get_future();
+        assert(lane.enqueue(deferred));
+        assert(!lane.tick(true, true) && lane.pending() == 1 && trace.empty());
+        assert(lane.tick(false, true) && response.get() == 200);
+        trace.clear();
+        auto cancelled = make(long_body);
+        assert(lane.enqueue(cancelled));
+        assert(!lane.tick(true, true));
+        cancelled->cancelled = true;
+        lane.tick(true, true);
+        assert(!lane.pending() && cancelled->done.get_future().get() == 504 && trace.empty());
+    }
+    assert(long_job->ids.size() > 1024);
+    auto answer = long_job->done.get_future();
+    auto generation = generate(10);
+    assert(lane.enqueue(long_job));
+    int limit = 32;
+    while (scheduler.has_pending_work()) {
+        assert(--limit > 0);
+        scheduler.step_once();
+    }
+    assert(generation->done && answer.get() == 200 && trace.find("PLDLDL") == 0);
+    std::cout << "long and generation: " << trace << "\n";
+    trace.clear();
+    auto first = make(body), second = make(body);
+    assert(lane.enqueue(first) && lane.enqueue(second));
+    scheduler.step_once();
+    assert(last_batch == 2 && !lane.pending() && first->scores[0] != second->scores[0]);
+    auto cancelled = make(long_body);
+    assert(lane.enqueue(cancelled));
+    lane.tick(true);
+    cancelled->cancelled = true;
+    lane.tick(true);
+    assert(cancelled->done.get_future().get() == 504);
+    assert(lane.enqueue(make(long_body)));
+    lane.tick(true);
+    assert(position == 256);
+    while (lane.pending())
+        lane.tick(false);
+    std::vector<joint::Task> waiting;
+    for (int i = 0; i < 8; i++) {
+        waiting.push_back(make(body));
+        assert(lane.enqueue(waiting.back()));
+    }
+    assert(!lane.enqueue(make(body)));
+    waiting.back()->cancelled = true;
+    auto replacement = make(body);
+    assert(lane.enqueue(replacement));
+    assert(waiting.back()->done.get_future().get() == 504 && lane.pending() == 8);
+    replacement->cancelled = true;
+    for (auto& j : waiting)
+        j->cancelled = true;
+    trace.clear();
+    scheduler.step_once();
+    assert(trace.empty() && !lane.pending());
+    ServerContext ctx{};
+    ctx.scheduler = &scheduler;
+    post(ctx, body, 404);
+    ctx.decisions = &lane;
+    post(ctx, body, 504, 1); // no worker yet
+    scheduler.step_once();
+    assert(trace.empty());
+    scheduler.start();
+    assert(post(ctx, body, 400, 5000, "/v1/chat/completions").find("only supports") != std::string::npos);
+    post(ctx, "{}", 400);
+    post(ctx, body, 400, 15001);
+    post(ctx, body, 400, 5000, "/v1/completions");
+    post(ctx, body, 400, 5000, "/v1/responses");
+    post(ctx, body, 400, 5000, "/v1/messages");
+    post(ctx, body, 400, 5000, "/v1/messages/count_tokens");
+    post(ctx, body, 400, 0);
+    post(ctx, "{\"state\":null," + body.substr(1), 400);
+    post(ctx, std::string(65537, 'x'), 413);
+    JsonValue obj;
+    auto result = post(ctx, body, 200);
+    assert(JsonParser::parse(result, obj));
+    auto answers = obj.get("answers");
+    assert(answers && answers->get("a")->str_or("choice", "") == "z");
+    assert(answers->get("b")->get("noul")->nval > .8 && answers->get("c")->get("legend"));
+    assert(obj.get("usage")->get("output_tokens")->nval == 0);
+    // Concurrent HTTP producers share a tokenizer and a single scheduler.
+    std::vector<std::future<std::string>> clients;
+    for (int i = 0; i < 8; ++i)
+        clients.emplace_back(std::async(std::launch::async, [&] { return post(ctx, body, 200); }));
+    for (auto& client : clients) {
+        JsonValue reply;
+        assert(JsonParser::parse(client.get(), reply));
+        assert(reply.get("answers") && reply.get("usage")->get("output_tokens")->nval == 0);
+    }
+    scheduler.stop();
+    for (bool long_first : {false, true}) {
+        joint::Lane broken(std::make_unique<MockHead>());
+        auto a = make(long_first ? long_body : body);
+        auto b = make(body), c = make(long_body);
+        assert(broken.enqueue(a) && broken.enqueue(b) && broken.enqueue(c));
+        throw_error = true;
+        assert(broken.tick(false));
+        throw_error = false;
+        assert(!broken.healthy() && broken.pending() == 0 && !broken.enqueue(make(body)));
+        assert(a->done.get_future().get() == 500);
+        assert(b->done.get_future().get() == (long_first ? 503 : 500));
+        assert(c->done.get_future().get() == 503);
+    }
+    auto active = make(long_body), queued = make(body);
+    {
+        joint::Lane stopping(std::make_unique<MockHead>());
+        assert(stopping.enqueue(active) && stopping.enqueue(queued));
+        assert(stopping.tick(true) && stopping.pending() == 2);
+    }
+    assert(active->done.get_future().get() == 503 && queued->done.get_future().get() == 503);
+    inject_error = true;
+    auto failure = make(body);
+    auto backlog = make(long_body);
+    assert(lane.enqueue(failure) && lane.enqueue(backlog));
+    lane.tick(false);
+    assert(!lane.pending() && backlog->done.get_future().get() == 503);
+    scheduler.start();
+    auto surviving = generate(3);
+    for (int i = 0; i < 1000 && !surviving->done; ++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    scheduler.stop();
+    assert(!surviving->rejected && surviving->done && chat.pos >= 3);
+    assert(failure->done.get_future().get() == 500 && !lane.healthy() && !lane.enqueue(make(body)));
+    std::cout << "HTTP, microbatch, admission, timeout, cancellation, failure: OK\n";
+}

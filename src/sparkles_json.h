@@ -205,8 +205,9 @@ struct JsonValue {
 
 class JsonParser {
 public:
-    static bool parse(std::string_view src, JsonValue& out, std::string* err = nullptr) {
+    static bool parse(std::string_view src, JsonValue& out, std::string* err = nullptr, bool strict_keys = false) {
         JsonParser p(src);
+        p.strict_keys_ = strict_keys;
         p.skip_ws();
         if (!p.parse_value(out, 0)) {
             if (err) *err = p.err_;
@@ -221,6 +222,7 @@ public:
     }
 
 private:
+    bool strict_keys_ = false;
     explicit JsonParser(std::string_view s) : src_(s) {}
 
     void skip_ws() {
@@ -430,6 +432,7 @@ private:
                 JsonValue v;
                 if (!parse_value(v, depth + 1)) return false;
                 if (out.obj.find(k) == out.obj.end()) out.obj_keys.push_back(k);
+                else if (strict_keys_) { err_="duplicate key"; return false; }
                 out.obj[std::move(k)] = std::move(v);
                 skip_ws();
                 if (pos_ < src_.size() && src_[pos_] == ',') { ++pos_; continue; }

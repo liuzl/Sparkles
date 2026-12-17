@@ -72,6 +72,7 @@ namespace {
 
 class Qwen4Backend final : public SparklesBackend {
 public:
+    const Qwen4Engine* ple_source() const { return eng_; }
     Qwen4Backend(Qwen4Engine* eng, bool owns_engine, bool vision_fp8 = false)
         : eng_(eng), owns_engine_(owns_engine), vision_fp8_(vision_fp8)
     {
@@ -851,6 +852,11 @@ std::unique_ptr<SparklesBackend> make_qwen4_backend(Qwen4Engine* eng, bool owns_
 
 std::unique_ptr<BackendFactory> make_qwen4_backend_factory() {
     return std::make_unique<Qwen4BackendFactory>();
+}
+
+const Qwen4Engine* clef_ple_source(const SparklesBackend* backend) {
+    auto q = dynamic_cast<const Qwen4Backend*>(backend);
+    return q ? q->ple_source() : nullptr;
 }
 
 } /* namespace sparkles */
