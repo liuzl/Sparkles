@@ -3804,9 +3804,9 @@ int main(int argc, char** argv) {
             fprintf(stderr,"Invalid SPARKLES_CLEF_IDLE or conflicting Clef alias\n");
             return 1;
         }
-        if (host!="127.0.0.1" || backend->caps().model_arch!="qwen4" ||
+        if (backend->caps().model_arch!="qwen4" ||
             joint::is_model(model_name) || (strcmp(mode,"disk") && strcmp(mode,"shared"))) {
-            fprintf(stderr,"Clef requires loopback Qwen4 and SPARKLES_CLEF=disk or shared\n");
+            fprintf(stderr,"Clef requires Qwen4 and SPARKLES_CLEF=disk or shared\n");
             return 1;
         }
         auto head = joint::load_head(dir && *dir ? dir : ".", !strcmp(mode,"disk") ? nullptr : backend.get());

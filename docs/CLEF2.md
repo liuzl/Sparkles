@@ -1,6 +1,6 @@
 # Native Clef-2 decisions
 
-A Qwen4 server can serve text and structured decisions on one loopback listener.
+A Qwen4 server can serve text and structured decisions on the same HTTP listener.
 Generation keeps its own model, tokenizer, KV cache, speculative decoding, and steering.
 Clef-2 uses a separate Q4GB10 backbone, a BF16 candidate vocabulary and the BF16 joint head.
 Both engines share a GPU worker. The decision path requires no Python runtime.
@@ -22,6 +22,12 @@ backbone and PLE files. It does not download or convert weights.
 | `hf/model-00032-of-00033.safetensors` | Clef-2 BF16 `lm_head.weight` |
 
 ## Run
+
+The default bind address is `127.0.0.1`. When Clef-2 is enabled,
+`/v1/systemone` follows the same `--host` and `--port` as generation.
+Clients with access to that listener can run decisions too. For remote
+access, bind to a trusted network interface or use an access-controlled
+proxy. The decision endpoint adds no separate authentication.
 
 In shared mode, verify that the two models use identical FP8 PLE files **before**
 pointing generation at the Clef-2 table. Use the same path string for both engines.
