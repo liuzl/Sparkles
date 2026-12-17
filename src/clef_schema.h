@@ -12,8 +12,7 @@ namespace joint {
 using sparkles::json_escape;
 using sparkles::JsonValue;
 using std::string;
-constexpr int context = 16384;
-constexpr size_t text_limit = 65536;
+constexpr size_t text_limit = 1u << 20;
 constexpr size_t body_limit = 2u << 20;
 struct TooLarge {};
 constexpr char model[] = "clef-2-q4gb10";

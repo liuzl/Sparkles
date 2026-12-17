@@ -939,7 +939,7 @@ static HttpReadStatus read_http_request(int fd, HttpRequest& req) {
         std::string k = to_lower_ascii(hline.substr(0, col));
         std::string v = trim_ows(std::string_view(hline).substr(col + 1u));
         if (req.path=="/v1/systemone" && k=="x-timeout-ms") {
-            if (!parse_decimal_size(v,15000,req.timeout_ms) || !req.timeout_ms)
+            if (!parse_decimal_size(v,60000,req.timeout_ms) || !req.timeout_ms)
                 return HttpReadStatus::BAD_REQUEST;
         } else if (req.path=="/v1/systemone" && k=="content-type") {
             req.media_type=to_lower_ascii(trim_ows(v.substr(0,v.find(';'))));
@@ -1403,6 +1403,9 @@ static void handle_health(int fd, const ServerContext& ctx) {
         << "\"kv_page_tokens\":" << caps.kv_page_tokens << ","
         << "\"clef_ready\":" << (ctx.decisions && ctx.decisions->healthy() ? "true":"false") << ","
         << "\"clef_vision\":" << (ctx.decisions && ctx.decisions->vision() ? "true":"false") << ","
+        << "\"webp_available\":" << (sparkles::detail::webp_decoder().info &&
+                                    sparkles::detail::webp_decoder().decode ? "true":"false") << ","
+        << "\"clef_max_tokens\":" << (ctx.decisions ? joint::context : 0) << ","
         << "\"clef_pending\":" << (ctx.decisions ? ctx.decisions->pending():0) << ","
         << "\"active_slots\":" << st.active_slots << ","
         << "\"decoding_slots\":" << st.decoding_slots << ","
@@ -3291,7 +3294,7 @@ static void handle_decision(int fd, const HttpRequest& req, const ServerContext&
     try {
         job=ctx.decisions->submit(req.body,end);
     } catch(const joint::TooLarge&) {
-        return send_error(fd,413,"Payload Too Large","Decision text exceeds 64 KiB");
+        return send_error(fd,413,"Payload Too Large","Decision text exceeds 1 MiB");
     } catch(const std::invalid_argument&) {
         return send_error(fd,400,"Bad Request","Invalid Clef request or token limit");
     }

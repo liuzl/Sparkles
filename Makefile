@@ -2,7 +2,7 @@ CUDA_HOME ?= /usr/local/cuda-13.5
 NVCC      := $(CUDA_HOME)/bin/nvcc
 ARCH_FLAG := -gencode arch=compute_121a,code=sm_121a
 NVCCFLAGS := $(ARCH_FLAG) -O3 -lineinfo -std=c++17 --ptxas-options=--warn-on-local-memory-usage -Xcompiler "-Wall -Wextra -Wno-unused-parameter -pthread" -Isrc -I$(CUDA_HOME)/include
-LDFLAGS   := -L$(CUDA_HOME)/lib64 -Xlinker -rpath,$(CUDA_HOME)/compat:$(CUDA_HOME)/lib64 -lcublasLt -lcublas -lpthread
+LDFLAGS   := -L$(CUDA_HOME)/lib64 -Xlinker -rpath,$(CUDA_HOME)/compat:$(CUDA_HOME)/lib64 -lcublasLt -lcublas -lpthread -ldl
 
 BUILD_DIR        := build
 CORE_BUILD       := $(BUILD_DIR)/core
@@ -117,7 +117,7 @@ $(VISION_TEST_BIN): $(BUILD_DIR)/test_qwen4_vision.o $(QWEN4_ENGINE_OBJS) $(QWEN
 	$(NVCC) $(ARCH_FLAG) $^ -o $@ $(LDFLAGS)
 
 $(IMAGE_TEST_BIN): tests/test_sparkles_image.cpp src/core/sparkles_image.h $(CORE_HEADERS) Makefile | $(BUILD_DIR)
-	$(CXX) $(CXXFLAGS) $< -o $@
+	$(CXX) $(CXXFLAGS) $< -o $@ -ldl
 
 $(BUILD_DIR)/quant_helper: tools/quant_helper.cu src/models/qwen4/q4gb10_format.h Makefile | $(BUILD_DIR)
 	$(NVCC) $(NVCCFLAGS) $< -o $@ $(LDFLAGS)
@@ -138,7 +138,7 @@ test-clef: $(BUILD_DIR)/sparkles_scheduler.o $(QWEN4_TOKENIZER_OBJS)
 	@test -f "$(CLEF_HF)/tiktoken.model" || { echo "Set CLEF_HF to the Clef-2 tokenizer directory"; exit 1; }
 	$(CXX) $(CXXFLAGS) tests/test_clef_reuse.cpp -o $(BUILD_DIR)/test_clef_reuse
 	./$(BUILD_DIR)/test_clef_reuse
-	$(CXX) $(CXXFLAGS) -O1 -ffunction-sections -fdata-sections tests/test_clef.cpp $^ -Wl,--gc-sections -o $(BUILD_DIR)/clef-offline
+	$(CXX) $(CXXFLAGS) -O1 -ffunction-sections -fdata-sections tests/test_clef.cpp $^ -Wl,--gc-sections -o $(BUILD_DIR)/clef-offline -ldl
 	timeout 30 ./$(BUILD_DIR)/clef-offline "$(CLEF_HF)"
 endif
 

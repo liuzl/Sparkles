@@ -1,6 +1,6 @@
 #pragma once
 /*
- * Zero-Dependency Header-Only Image Decoder & Base64 / Data-URI Parser
+ * Header-Only Image Decoder & Base64 / Data-URI Parser
  * for Sparkles Serving Engine.
  *
  * Supported formats (auto-detected by magic bytes, decoded to 8-bit RGB):
@@ -10,6 +10,7 @@
  *   - JPEG (ITU-T T.81: SOF0 Baseline, SOF1 Extended, SOF2 Progressive,
  *           1-comp Grayscale & 3-comp YCbCr/RGB, 4:4:4/4:2:2/4:2:0/4:4:0/4:1:1
  *           with fancy triangle chroma upsampling, DRI/RSTn restart markers)
+ *   - Static WebP (optional system libwebp.so.7 on Linux)
  *   - BMP  (24-bit and 32-bit uncompressed BI_RGB, bottom-up & top-down)
  *   - PPM  (P6 binary 8-bit / 16-bit RGB)
  *
@@ -17,6 +18,9 @@
  * working pixel/coefficient buffers to prevent OOM and zip-bomb DoS attacks.
  */
 
+#if defined(__linux__)
+#include <dlfcn.h>
+#endif
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -2463,6 +2467,59 @@ inline bool parse_image_data_uri(const std::string& uri,
     return true;
 }
 
+namespace detail {
+// Use the public simple decoder ABI. Keep the optional library loaded for
+// the process lifetime, including concurrent HTTP workers.
+struct WebPDecoder {
+    using Info = int (*)(const uint8_t*, size_t, int*, int*);
+    using Decode = uint8_t* (*)(const uint8_t*, size_t, uint8_t*, size_t, int);
+    Info info = nullptr;
+    Decode decode = nullptr;
+    WebPDecoder() {
+#if defined(__linux__)
+        if (void* lib = dlopen("libwebp.so.7", RTLD_LOCAL | RTLD_NOW)) {
+            info = reinterpret_cast<Info>(dlsym(lib, "WebPGetInfo"));
+            decode = reinterpret_cast<Decode>(dlsym(lib, "WebPDecodeRGBInto"));
+        }
+#endif
+    }
+};
+
+inline const WebPDecoder& webp_decoder() {
+    static const WebPDecoder decoder;
+    return decoder;
+}
+
+inline bool decode_webp_rgb(const uint8_t* data, size_t len, uint32_t& w, uint32_t& h,
+                            std::vector<uint8_t>& rgb, std::string& err,
+                            uint32_t max_dim, uint64_t max_pixels) {
+    if (len < 21 || read_le32(data + 4) != len - 8 ||
+        (!std::memcmp(data + 12, "VP8X", 4) && (data[20] & 2))) {
+        err = "invalid or animated WebP";
+        return false;
+    }
+    const auto& lib = webp_decoder();
+    if (!lib.info || !lib.decode) {
+        err = "WebP requires libwebp.so.7";
+        return false;
+    }
+    int width = 0, height = 0;
+    if (!lib.info(data, len, &width, &height) || width <= 0 || height <= 0 || width > INT32_MAX / 3) {
+        err = "invalid WebP header";
+        return false;
+    }
+    if (!check_image_dims(width, height, max_dim, max_pixels, err)) return false;
+    rgb.resize(size_t(width) * height * 3);
+    if (!lib.decode(data, len, rgb.data(), rgb.size(), width * 3)) {
+        err = "WebP decode failed";
+        return false;
+    }
+    w = width;
+    h = height;
+    return true;
+}
+} // namespace detail
+
 inline bool decode_image_rgb(const uint8_t* data, size_t len,
                              uint32_t& out_w, uint32_t& out_h,
                              std::vector<uint8_t>& out_rgb,
@@ -2480,7 +2537,9 @@ inline bool decode_image_rgb(const uint8_t* data, size_t len,
     }
 
     bool ok = false;
-    if (len >= 8u &&
+    if (len >= 12 && !std::memcmp(data, "RIFF", 4) && !std::memcmp(data + 8, "WEBP", 4)) {
+        ok = detail::decode_webp_rgb(data, len, out_w, out_h, out_rgb, err, max_dim, max_pixels);
+    } else if (len >= 8u &&
         data[0] == 0x89u && data[1] == 0x50u && data[2] == 0x4Eu && data[3] == 0x47u &&
         data[4] == 0x0Du && data[5] == 0x0Au && data[6] == 0x1Au && data[7] == 0x0Au) {
         ok = detail::decode_png_rgb(data, len, out_w, out_h, out_rgb, err, max_dim, max_pixels);

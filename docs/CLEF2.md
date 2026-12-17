@@ -77,13 +77,14 @@ tokens. Choice returns the winning key and probabilities. Noul returns the proba
 of true. Score returns an expected zero-based index, probabilities and a legend.
 State may be a string, object or array. Each question can include instructions.
 
-Limits are 64 KiB excluding the image URI, 16,384 tokens including the schema and image,
+Limits are 1 MiB excluding image URIs, 65,536 tokens including the schema and all images,
 1–64 questions and 2–255 options per choice or score. Eight requests may be
 pending including work in progress. An idle worker can batch up to six compatible
 short requests totaling at most 2,032 tokens. Long inputs use causal padding
 and fixed 256-token projection tiles. Padding is excluded from the head and usage.
 
-`X-Timeout-Ms` accepts 1–15,000 ms and defaults to 5,000. The budget includes
+`X-Timeout-Ms` accepts 1–60,000 ms and defaults to 5,000. For long prompts set
+`X-Timeout-Ms: 60000` and allow at least that long in the client. The budget includes
 parsing and queueing. Socket reads retain the server read deadline. A full queue
 returns 429, an expired request 504, and an unavailable decision engine 503.
 An expired or disconnected request may finish its current GPU step.
@@ -98,6 +99,15 @@ It is not a published calibration guarantee. Both IDs run the same local
 weights and use the same input limits and rejection behavior. The alias
 changes only the returned model name and confidence statistic.
 
+## Long inputs
+
+Check `clef_max_tokens` on `GET /health`. The 65,536 token budget includes
+the prompt template, questions, options, all visual tokens and the suffix.
+The server rejects over-budget requests instead of silently dropping the end
+of the state. Slot zero has a full context. The other five short slots each
+map 1,024 tokens of private FP16 KV pages. Long inputs still yield to generation
+between prefill chunks. The final joint decision head runs in one step.
+
 ## Image decisions
 
 Run in `shared` mode with the generation model's matching BF16
@@ -108,6 +118,12 @@ encoder and its embedding cache without comparing a second checkpoint at runtime
 The shared GPU worker synchronizes the encoder stream before copying embeddings
 to the decision engine's own staging buffer. Visual requests run individually, outside
 text microbatches. They use the same generation priority and timeout policy.
+
+The shared image decoder supports static lossy and lossless WebP on Linux
+when the system provides `libwebp.so.7`. Check `webp_available` on `GET /health`.
+Use a `data:image/webp;base64,...` URI. Animated WebP is rejected. The
+decoder reads RGB and ignores alpha. PNG and JPEG continue to work without
+the optional library.
 
 Pass up to 32 ordered base64 data URIs in the top-level `images` array.
 For a before/after comparison, put the earlier image first and specify which
@@ -164,6 +180,8 @@ python3 tests/test_clef_vision.py reference "$hf" < "$tmp/cases" > "$tmp/ref"
 build/clef-vision-encode "$hf" encode < "$tmp/cases" > "$tmp/native"
 diff -w "$tmp/ref" "$tmp/native"
 python3 tests/test_clef_vision.py live http://127.0.0.1:8000
+# Requires Pillow with WebP support and an idle test instance.
+python3 tests/test_clef_limits.py http://127.0.0.1:8000
 ```
 
 The live check varies the payment status, receipt total or tallest bar at two

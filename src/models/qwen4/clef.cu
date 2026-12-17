@@ -1,5 +1,7 @@
 // Native Clef-2 text head for Sparkles Qwen4. One owner, one device, no host hidden rows.
 #include "qwen4_config.h"
+#include "qwen4_kernels.h"
+#include <numeric>
 #include "qwen4_bpe.h"
 #include "sparkles_json.h"
 #include <cuda_bf16.h>
@@ -17,7 +19,11 @@ namespace clef {
 using B = __nv_bfloat16;
 using sparkles::JsonValue;
 using std::string;
-constexpr int D = 2048, W = 1024, F = 4096, V = 248320, Context = 16384, Threads = 256;
+constexpr int D = 2048, W = 1024, F = 4096, V = 248320, Context = joint::context, Threads = 256;
+// Peak at 64K: BF16 sequence + projection (384 MiB), normalized memory
+// and K/V (384 MiB), score tile (128 MiB), option buffers and alignment.
+// Reserve once, including the conservative bound of 64 x 255 options.
+constexpr size_t ArenaBytes = 1280ull << 20;
 #define REQUIRE(x)                                                                                           \
     do {                                                                                                     \
         if (!(x))                                                                                            \
@@ -265,6 +271,12 @@ struct Head final : joint::Head {
             has_vision = qwen4_engine_has_vision(owner);
             if (has_vision) o.vision_owner = owner;
             o.max_ctx = Context;
+            // Only slot zero ever owns a long or visual request. Permanently
+            // map disjoint pages for the short slots without six 64K caches.
+            constexpr int page = qwen4::KV_PAGE_TOKENS;
+            static_assert(Context % page == 0 && joint::short_context % page == 0);
+            o.paged_kv = true;
+            o.kv_pool_pages = (Context + (batch - 1) * joint::short_context) / page;
             o.prefill_chunk = 2048;
             o.max_batch = batch;
             o.mtp_depth = 0;
@@ -272,11 +284,19 @@ struct Head final : joint::Head {
             o.hidden_out = hidden;
             engine = qwen4_engine_load((dir + "/clef.q4gb10").c_str(), nullptr, o);
             REQUIRE(engine && qwen4_engine_config(engine).vocab_size == V);
+            std::vector<int32_t> pages(o.kv_pool_pages);
+            std::iota(pages.begin(), pages.end(), 0);
+            size_t offset = 0;
+            for (int i = 0; i < batch; ++i) {
+                const size_t count = (i == 0 ? Context : joint::short_context) / page;
+                REQUIRE(qwen4_engine_set_session_pages(engine, i, pages.data() + offset, count));
+                offset += count;
+            }
         }
         REQUIRE(cublasCreate(&blas) == CUBLAS_STATUS_SUCCESS);
         GPU(cudaMalloc(&lex, size_t(V) * D * sizeof(B)));
         File(dir + "/hf/model-00032-of-00033.safetensors").read("lm_head.weight", lex, {V, D});
-        GPU(cudaMalloc(&arena, 384ull << 20));
+        GPU(cudaMalloc(&arena, ArenaBytes));
     }
 
     B* w(const string& name, std::initializer_list<int> shape) {
@@ -293,7 +313,7 @@ struct Head final : joint::Head {
     template <typename T = B> T* alloc(size_t n) {
         size_t start = used;
         used += (sizeof(T) * n + 255) & ~size_t(255);
-        REQUIRE(used <= (384ull << 20));
+        REQUIRE(used <= (ArenaBytes));
         return (T*)((char*)arena + start);
     }
     template <typename T> T* upload(const T* src, size_t n) {
@@ -321,7 +341,7 @@ struct Head final : joint::Head {
             finish_linear<<<rows, Threads>>>(result, w(prefix + "bias", {width}) + offset, out, gelu);
         return result;
     }
-    // Sixteen interleaved heads. Bound temporary scores even at 16k context.
+    // Sixteen interleaved heads. Bound temporary scores even at 64K context.
     void attention(const string& name, B* residual, B* query, int n, B* memory, int m) {
         string proj = name + ".in_proj";
         B* q = linear(proj, query, n, W, W, true, false, 0);
@@ -440,7 +460,7 @@ std::vector<Record> parse(const int* data, int len, int rows, int scores, int la
         REQUIRE(r.n > 0 && r.n <= rows && q >= 1 && q <= 64);
         rows -= r.n;
         if (batch > 1)
-            REQUIRE(r.n >= 128 && r.n <= 1024 && (r.n < 384) == (records.front().n < 384));
+            REQUIRE(r.n >= 128 && r.n <= joint::short_context && (r.n < 384) == (records.front().n < 384));
         auto span = [&](int index) {
             Span s{next(), next(), index};
             REQUIRE(s.begin >= last && s.begin < s.end && s.end <= r.n);
@@ -480,7 +500,7 @@ namespace clef {
 // slot zero. A new request always resets it, including after cancellation.
 int Head::slice(const int* ids, int n, const int* meta, int len, float* out, int scores, int start,
                 int end, const std::vector<sparkles::ImageSpanPayload>& media) try {
-    REQUIRE(engine && ids && meta && out && n > 0 && (!media.empty() || n > 1024) && n <= Context);
+    REQUIRE(engine && ids && meta && out && n > 0 && (!media.empty() || n > joint::short_context) && n <= Context);
     REQUIRE(start >= 0 && start < end && start % 256 == 0 && end % 256 == 0 && end <= ((n + 255) & ~255) &&
             end - start <= 2048);
     auto records = parse(meta, len, n, scores, 1);

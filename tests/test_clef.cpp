@@ -113,7 +113,28 @@ static std::string post(ServerContext& ctx, std::string body, int status, int bu
     return response.substr(response.find("\r\n\r\n") + 4);
 }
 
+static void check_webp() {
+    // Static, lossless 4x3 RGB (19, 105, 204).
+    const uint8_t bytes[] = {82, 73, 70, 70, 30, 0, 0, 0, 87, 69, 66, 80, 86, 80, 56, 76, 17, 0, 0, 0, 47, 3, 128, 0, 0, 7, 208, 180, 78, 148, 185, 255, 129, 136, 232, 127, 0, 0};
+    uint32_t w, h;
+    std::vector<uint8_t> rgb;
+    std::string err;
+    auto decode = [&](size_t len, uint64_t limit) {
+        return sparkles::decode_image_rgb(bytes, len, w, h, rgb, err, 128, limit);
+    };
+    assert(!decode(sizeof(bytes) - 1, 12));
+    assert(!decode(sizeof(bytes), 11) && !w && !h && rgb.empty());
+    if (sparkles::detail::webp_decoder().decode) {
+        assert(decode(sizeof(bytes), 12) && w == 4 && h == 3 && rgb.size() == 36);
+        for (size_t i = 0; i < rgb.size(); i += 3)
+            assert(rgb[i] == 19 && rgb[i+1] == 105 && rgb[i+2] == 204);
+    } else {
+        assert(!decode(sizeof(bytes), 12) && err.find("libwebp") != std::string::npos);
+    }
+}
+
 int main(int argc, char** argv) {
+    check_webp();
     assert(argc >= 2 && bpe.load(argv[1]));
     joint::Lane lane(std::make_unique<MockHead>());
     auto make = [&](const std::string& body) {
@@ -157,6 +178,26 @@ int main(int argc, char** argv) {
     for (int i = 0; i < 1300; i++)
         text += "山";
     long_body.replace(body.find("确认"), 6, text);
+    // The schema and suffix count toward the limit. Never truncate the tail.
+    auto boundary = body;
+    boundary.replace(body.find("确认"), 6, "");
+    const auto overhead = make(boundary)->ids.size();
+    std::string filler;
+    for (size_t i = overhead; i < joint::context; ++i) filler += "山";
+    boundary.insert(body.find("确认"), filler);
+    auto full_ctx = make(boundary);
+    assert(full_ctx->ids.size() == 65536 && lane.enqueue(full_ctx));
+    for (int i = 0; i < 32; ++i) assert(lane.tick(false));
+    assert(!lane.pending() && position == 65536 && full_ctx->done.get_future().get() == 200);
+    trace.clear();
+    bool overflow = false;
+    try {
+        boundary.insert(body.find("确认"), "山");
+        make(boundary);
+    } catch (const std::invalid_argument&) {
+        overflow = true;
+    }
+    assert(overflow);
     auto long_job = make(long_body);
 #ifndef CLEF_TEST_VISION
     const auto visual = std::string(R"({"images":["data:image/png;base64,AQID"],)") + body.substr(1);
@@ -276,14 +317,20 @@ int main(int argc, char** argv) {
     for (auto media : {R"("images":null)", R"("images":["https://invalid.example/a.png"])",
                        R"("images":["a","b"])", R"("videos":["test"])"})
         post(ctx, std::string("{") + media + "," + body.substr(1), 400);
-    post(ctx, body, 400, 15001);
+    post(ctx, body, 400, 60001);
     post(ctx, body, 400, 5000, "/v1/completions");
     post(ctx, body, 400, 5000, "/v1/responses");
     post(ctx, body, 400, 5000, "/v1/messages");
     post(ctx, body, 400, 5000, "/v1/messages/count_tokens");
     post(ctx, body, 400, 0);
     post(ctx, "{\"state\":null," + body.substr(1), 400);
-    post(ctx, std::string(65537, 'x'), 413);
+    bool too_large = false;
+    try {
+        make(std::string(joint::text_limit + 1, 'x'));
+    } catch (const joint::TooLarge&) {
+        too_large = true;
+    }
+    assert(too_large);
     JsonValue obj;
     auto result = post(ctx, body, 200);
     assert(JsonParser::parse(result, obj));

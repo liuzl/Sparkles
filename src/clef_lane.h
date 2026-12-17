@@ -70,14 +70,14 @@ class Lane {
                 return true;
             }
             size_t n = current->ids.size();
-            if (n <= 1024 && current->media.empty()) {
+            if (n <= short_context && current->media.empty()) {
                 pack.reserve(6);
                 pack.push_back(std::move(current));
                 // Never wait to fill a batch or combine different precision regimes.
                 while (!chat && !waiting.empty() && pack.size() < 6) {
                     size_t m = waiting.front()->ids.size();
                     size_t first = pack.front()->ids.size();
-                    if (!waiting.front()->media.empty() || waiting.front()->expired() || first < 128 || m < 128 || m > 1024 ||
+                    if (!waiting.front()->media.empty() || waiting.front()->expired() || first < 128 || m < 128 || m > short_context ||
                         (first < 384) != (m < 384) || n + m > 2032)
                         break;
                     n += m;
