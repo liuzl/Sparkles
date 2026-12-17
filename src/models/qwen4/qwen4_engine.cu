@@ -241,7 +241,8 @@ struct Qwen4Engine {
     uint32_t mtp_session_pos[MAX_BATCH_SESSIONS] = {};
     float    slot_oov_ewma[MAX_BATCH_SESSIONS]      = {};
     bool     slot_oov_escalated[MAX_BATCH_SESSIONS] = {};
-    uint64_t gpu_allocated_bytes = 0;
+    // The GPU worker grows VMM slabs while HTTP workers read /health.
+    std::atomic<uint64_t> gpu_allocated_bytes{0};
     uint64_t checkpoint_header_hash = 0ull; /* 64-bit Q4GB10/custom checkpoint identity hash */
 
     /* Device control & pinned host staging */
