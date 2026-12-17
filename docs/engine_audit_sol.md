@@ -14,13 +14,13 @@ There is no GPU-derived latency, accuracy, acceptance-rate or register-spill evi
 
 ### F1 — CRITICAL integration blocker: the executable cannot run under the harness
 
-**Evidence:** [bench/harness.py:315–326](../bench/harness.py#L315) unconditionally sends `--bench-json <path>` and `--dump-tokens <path>`, and sends `--eval-positions <csv>` for quality evaluation. src/main.cu:93–105 supports none of them and rejects unknown options. Every standard benchmark/needle invocation fails first on `--bench-json`; quality cannot reach inference either.
+**Evidence:** `bench/harness.py:315–326` (`autoresearch/qwen4-gb10`) unconditionally sends `--bench-json <path>` and `--dump-tokens <path>`, and sends `--eval-positions <csv>` for quality evaluation. src/main.cu:93–105 supports none of them and rejects unknown options. Every standard benchmark/needle invocation fails first on `--bench-json`; quality cannot reach inference either.
 
 There are two further contract gaps after argument parsing is repaired:
 
 - The harness does **not** automatically add `--bench`. Engine metrics currently print only under `--bench` (src/main.cu:169–181).
-- The harness consumes `generated_token_ids`, or the requested token dump ([bench/harness.py:281–285](../bench/harness.py#L281), [bench/harness.py:382–387](../bench/harness.py#L382)); the engine emits `output_tokens` (src/main.cu:179), which the parser ignores.
-- Quality expects exactly `len(eval_positions) × vocab_size` little-endian FP32 values in requested position order ([bench/harness.py:560–561](../bench/harness.py#L560), [bench/harness.py:598](../bench/harness.py#L598)). Existing `--dump-logits` writes only the final prompt position, with optional generated-token rows (src/qwen4_engine.cu:2053–2054, src/qwen4_engine.cu:2088–2089). Those are not arbitrary teacher-forced evaluation positions.
+- The harness consumes `generated_token_ids`, or the requested token dump (`bench/harness.py:281–285`, `bench/harness.py:382–387`); the engine emits `output_tokens` (src/main.cu:179), which the parser ignores.
+- Quality expects exactly `len(eval_positions) × vocab_size` little-endian FP32 values in requested position order (`bench/harness.py:560–561`, `bench/harness.py:598`). Existing `--dump-logits` writes only the final prompt position, with optional generated-token rows (src/qwen4_engine.cu:2053–2054, src/qwen4_engine.cu:2088–2089). Those are not arbitrary teacher-forced evaluation positions.
 
 **Exact remedy:** implement all three flags in `main.cu`; write JSON with the harness's existing field names, write generated IDs to the requested token file, and expose `generated_token_ids` in machine-readable output. For evaluation, process the supplied token stream causally once and collect each requested prompt row at its zero-based position; preserve the caller's requested order, handle duplicates deliberately and reject out-of-range positions. Write only those rows to the evaluation file. The existing `qwen4_engine_forward_tokens(..., all_rows=true)` can supply chunks of up to four rows (src/qwen4_engine.cu:1811–1827), although a selective-head API will be much faster. Do not repair this by changing the oracle or pretending final-position logits satisfy the quality contract.
 
@@ -70,7 +70,7 @@ The supplied audit explicitly specifies the gated norm's intermediate BF16 conve
 - **Expert/ shared fused paths bypass optional diagonal transforms.** `linear_forward` applies `diag_scale` (src/qwen4_engine.cu:284–289), but direct expert/shared gate-up/down launches consume unscaled inputs (src/qwen4_engine.cu:674–678, src/qwen4_engine.cu:694–699, src/qwen4_engine.cu:640–645, src/qwen4_engine.cu:740–760). Current base quantizer records have no transforms, so this is conditional, not a bug in the converting base file. Reject transforms on these tensors until all fused consumers apply the same branch-local scaling. Validate matched gate/up dtype, stride and transform assumptions too.
 - **External PLE accepts incomplete shard sets.** Numeric concatenation is correct, but iteration stops on the first missing shard and accepts any nonempty prefix (src/qwen4_engine.cu:1292–1296, src/qwen4_engine.cu:1338–1345). A missing later shard can become an out-of-bounds gather. Validate all 128 expected BF16 `[1250028,128]` tensors and exactly 160003584 rows before loading; check row offsets/vocab metadata against the actual table.
 - **MTP debug lacks context-capacity checks.** `qwen4_engine_mtp_step_debug` checks nonzero trunk position but no upper bound (src/qwen4_engine.cu:1949–1951). Normal generation bounds verify room; keep the debug API within allocated cache positions as well.
-- **Benchmark interpretation:** decode timing includes the first CUDA Graph capture/instantiation (src/qwen4_engine.cu:2079, src/qwen4_engine.cu:1902–1913); each harness repetition launches a fresh process ([bench/harness.py:332](../bench/harness.py#L332)). The separate warmup process does not remove capture cost from later processes. Capture a graph before the measured decode interval without advancing model state, and report setup time separately. `peak_gpu_gb` is allocation bookkeeping, not a sampled system peak, and excludes host-mapped PLE; use the harness's unified-memory watchdog for admission.
+- **Benchmark interpretation:** decode timing includes the first CUDA Graph capture/instantiation (src/qwen4_engine.cu:2079, src/qwen4_engine.cu:1902–1913); each harness repetition launches a fresh process (`bench/harness.py:332`). The separate warmup process does not remove capture cost from later processes. Capture a graph before the measured decode interval without advancing model state, and report setup time separately. `peak_gpu_gb` is allocation bookkeeping, not a sampled system peak, and excludes host-mapped PLE; use the harness's unified-memory watchdog for admission.
 
 ## 2. Full HF-math checklist
 
@@ -158,7 +158,7 @@ Decode graph capture and eager decode use the same enqueue function and device-r
 | `--dump-logits` | Final prefill row only; incompatible with arbitrary eval positions |
 | `--dump-all-logits` | Normal decode appends generated rows; MTP missing rows, F7; neither implements teacher-forced eval selection |
 | stdout generated IDs | Wrong key `output_tokens`; expected `generated_token_ids` |
-| `--mtp N`, `--no-graph`, `--max-ctx`, `--prefill-chunk` via extra engine args | Accepted; harness's own `--mtp` is a boolean ceiling-reporting option, not automatic engine draft-depth configuration ([bench/harness.py:914](../bench/harness.py#L914)) |
+| `--mtp N`, `--no-graph`, `--max-ctx`, `--prefill-chunk` via extra engine args | Accepted; harness's own `--mtp` is a boolean ceiling-reporting option, not automatic engine draft-depth configuration (`bench/harness.py:914`) |
 
 ## 3. GB10 hot-kernel inventory and cost model
 
@@ -232,12 +232,12 @@ Inspected source SHA256 values (repository files were untracked at audit time, s
 
 | File | SHA256 |
 |---|---|
-| [bench/hf_math_audit.md](../bench/hf_math_audit.md) | `f8ccdf6ce7a0ebc9c775cca5c20cdc84b58ce01286158f34f783cf873405cc59` |
+| `bench/hf_math_audit.md` (`autoresearch/qwen4-gb10`) | `f8ccdf6ce7a0ebc9c775cca5c20cdc84b58ce01286158f34f783cf873405cc59` |
 | src/qwen4_config.h | `a52f8d4809517106fb639d6d9659f3dd10c74e56119ce767c049f3099a51a186` |
 | src/qwen4_kernels.cuh | `978606a5b84dd2f2049194191224e2edb02fe2e993a1bc44c42e871449d53f19` |
 | src/qwen4_engine.cu | `4312ccc4bd246fda82b0406b07b671f68f1295c7de61505852b99c356c68c3c2` |
 | src/main.cu | `b5d058755fb7bed77c3f4c27d3b66084d6785c8ecbb0fdb939ae7260b31e2b46` |
 | src/q4gb10_format.h | `4b510ebc9466749c6f03b99fe3ea931c9b7a3a5d21305371399bf0e4b33e1bae` |
-| [bench/harness.py](../bench/harness.py) | `d32cdeff555195636dfa3e476eb9654a9e5c4de37665305cb254ae7603fa1f93` |
+| `bench/harness.py` (`autoresearch/qwen4-gb10`) | `d32cdeff555195636dfa3e476eb9654a9e5c4de37665305cb254ae7603fa1f93` |
 
 All component PASS results are static algebra/layout findings. Full checkpoint content, converted-file integrity, BF16 quality, graph replay, long-context performance and MTP acceptance remain to be demonstrated by the serialized qualification above.

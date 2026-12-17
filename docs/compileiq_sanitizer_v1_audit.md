@@ -9,7 +9,7 @@
 - Compiler toolchain: `nvcc` and `ptxas` `Cuda compilation tools, release 13.5, V13.5.37` (`/usr/local/cuda-13.5/bin/{nvcc,ptxas}`), forward-compat driver `/usr/local/cuda-13.5/compat/libcuda.so.620.70.10`
 - Sanitizer tool: `/usr/local/cuda-13.0/bin/compute-sanitizer` `Version 2025.3.1.0 (build 36400806)` (`cuda-sanitizer-13-0` `13.0.85-1`; no `cuda-sanitizer-13-5` package installed on host)
 - Booster Pack catalog: `NVIDIA/CompileIQ` release `booster-packs-2026.11.10` (`booster-pack-debug.zip` SHA256 `b53df419c8c74b9a44bc769a298b4b986aac2ab35bbe68ef2ec8b8b7c6d36646`, `booster-pack-helion.zip` verified via `SHA256SUMS.txt`)
-- GPU lease serialization: all GPU runs executed under `/tmp/sparkles_gpu_ctl.py acquire --track qwen4` inside Rex session `sparkles`
+- GPU lease serialization: all GPU runs executed under the GPU lease coordinator (`${SPARKLES_GPU_CTL} acquire --track qwen4`) inside Rex session `sparkles`
 - Baseline binaries: built cleanly from `0cc8e37` with `-gencode arch=compute_121a,code=sm_121a -O3 -lineinfo --ptxas-options=--warn-on-local-memory-usage` (`0` compiler warnings, `0` `ptxas` local-memory spills). Uninstrumented baselines pass `./build/test_engine_parity` (`11/11`, `26s`) and `./build/test_serving_engine` (`18/18`, `5s`).
 
 ---

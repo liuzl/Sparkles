@@ -1,8 +1,27 @@
-# Sparkles v1.8.0 benchmarks on NVIDIA DGX Spark (GB10)
+# Sparkles benchmarks on NVIDIA DGX Spark (GB10)
 
-All measurements below ran uncontested under `/tmp/qwen4_gpu.lock` on `spark-2b4e` (NVIDIA DGX Spark GB10, `sm_121a`, 48 SMs, 24 MiB L2, 119.6 GiB unified LPDDR5X, ~255 to 259 GB/s `cudaMalloc` bandwidth, CUDA 13.5, cuBLASLt 13.10) with the canonical checkpoint `models/qwen4_recipe_b_plus_h2.q4gb10` (`--ple-fp8-file models/qwen4_ple_fp8.bin --kv-nvfp4 --indexer-fp8 --gdn-state-bf16`). The complete historical ledger across Sprints 1 through 20 is in [`docs/results_full.tsv`](results_full.tsv).
+All measurements below ran uncontested on NVIDIA DGX Spark GB10 (`sm_121a`, 48 SMs, 24 MiB L2, 119.6 GiB unified LPDDR5X, ~255 to 259 GB/s `cudaMalloc` bandwidth, CUDA 13.5, cuBLASLt 13.10). Qwen4-35B-A3B numbers use canonical checkpoint `models/qwen4_recipe_b_plus_h2.q4gb10` (`--ple-fp8-file models/qwen4_ple_fp8.bin --kv-nvfp4 --indexer-fp8 --gdn-state-bf16`). Inkling-2-Mini numbers use `models/Inkling-2-Mini` (`--kv-fp8 --dense-int8 --dspark-nvfp4`). Historical per-model experiment ledgers live on the `autoresearch/qwen4-gb10` and `autoresearch/inkling2-gb10` branches.
 
-## Cross-engine comparison on DGX Spark GB10
+## Inkling-2-Mini (Sprint 10C) benchmarks on DGX Spark GB10
+
+Sprint 10C completes the Inkling-2-Mini (`30B-A3B` looped MoE) SM121 backend with BF16-TC SWA prefill FA-2 (up to `9.4x` at `T=256`, `5.6x` at `T=1024`), 48-SM split-K fused `MessageGate` (`4.9x` cold), DSpark Layer-1 Group-32 FP8 KV cache with SM121 BF16-TC split-KV (`5x` at `1M`), permuted ASCII+special draft shortlist (`103,343` tokens), zero-DRAM online-argmax `lm_head`, and native 23-layer CUDA ViT (`--vision-fp8` opt-in).
+
+| Gate or workload | Configuration | Measured result | Notes |
+|---|---|---|---|
+| `8K` to `256K` long-context needle gate | `--kv-fp8 --dense-int8 --dspark-nvfp4` | `12/12` needles PASS | Exact needle retrieval across `8K`, `32K`, `128K`, and `256K` |
+| `c32` live concurrent serving | `--kv-fp8 --dense-int8 --dspark-nvfp4` | `959.5` agg / `1,122.6` dec_agg `tok/s` | Batched `K=1..3` DSpark graph saturation + zero-DRAM online-argmax `lm_head` |
+| Live `opencode_stress` | `--kv-fp8 --dense-int8 --dspark-nvfp4` | `4/4` PASS at `48.69` dec `tok/s` | Zero 5xx errors, zero tool-call parse failures, `lazy_graph_captures = 0` |
+| Disk prefix cache (`--kv-disk-dir`) | Cold restart (`tests/test_inkling2_serving.py`) | `1,434 ms` cold to `364 ms` warm TTFT (`3.94x`) | Exact greedy parity across cold server restart |
+| Multimodal Vision E2E | BF16 ViT and `--vision-fp8` (`tests/test_inkling2_vision_e2e.py`) | `100%` PASS | OpenAI `/v1/chat/completions`, Anthropic `/v1/messages`, prefix-cache collision safety, `640x640` chunk-split parity |
+| Build and `compute-sanitizer` | `make all build/test_dspark_parity build/test_inkling2_vision` | `0` warnings, `STACK:0 LOCAL:0`, `0` errors | `memcheck` and `synccheck` clean |
+| Offline logprob vectors | `make test-vectors-inkling2` (`--dense-int8 --kv-fp8`) | `4/4` PASS (`0.00000` max diff and KL) | Locked in `tests/test-vectors/inkling2/local-golden.vec.json` |
+| Curated `hard-smoke` gate | `--kv-fp8 --dense-int8 --dspark-nvfp4` (`c4`, greedy) | `11/12` (`91.67%`) pooled at `70.6 agg tok/s` | `3/3` MMLU-Pro, `2/3` Olympiad math, `3/3` LiveBench, `3/3` Code security (`bench/baselines/inkling2_sprint10c_hard_smoke.json`) |
+
+## Qwen4-35B-A3B (`v1.8.0`) offline vectors and `hard-smoke` baseline
+
+`make test-vectors-qwen4` passes `4/4` prompts (`0.00000` chosen and top-20 logprob diff, `0.00000` KL) against `tests/test-vectors/qwen4/local-golden.vec.json`. Live `build/sparkles_server --arch qwen4` scores `11/12` (`91.67%`) pooled on `tools/eval_suite.py --suite hard-smoke --arch qwen4 --retry-incomplete` (`3/3` MMLU-Pro, `2/3` Olympiad math, `3/3` LiveBench reasoning, `3/3` Code security, `257.3 agg tok/s`, DFlash2 `7.02` accept/round, `lazy_graph_captures = 0`), locked in `bench/baselines/qwen4_v1_8_0_hard_smoke.json`.
+
+## Qwen4-35B-A3B (`v1.8.0`) cross-engine comparison on DGX Spark GB10
 
 | Engine and recipe | Quantization and state | Speculation | `c1` decode (tok/s) | Prefill (tok/s) | Concurrency | Peak RAM | Startup |
 |---|---|---|---:|---:|---:|---:|---:|
@@ -121,7 +140,7 @@ Measured with 100% bit-exact parity across all 4 domains.
 |---|---|---:|---:|---|
 | `multilingual` (`B=32`) | `--mtp 3 --mtp-adaptive` | `1,046.30` | `32.70` | `95.1%` auto-escalated, lossless |
 | `prose` (`B=32`) | `--mtp 1 --draft-vocab 65536` | `757.22` | `23.66` | Lossless |
-| `c1` plain decode | `bench/harness.py` | `81.61` | `81.61` | `81.3%` DRAM ceiling, `0.0%` regression |
+| `c1` plain decode | `qwen4_engine` (`c1`, `128t`) | `81.61` | `81.61` | `81.3%` DRAM ceiling, `0.0%` regression |
 
 ### Live `sparkles_server` HTTP `c32` (`256` tok/req = `8,192` tok/wave, `cached=0`, `lazy_graph_captures=0`, `1207` MTP)
 
@@ -503,4 +522,11 @@ SPARKLES_PREFILL_MOE=w4a8 ./build/qwen4_engine --model models/qwen4_recipe_b_plu
 ./build/qwen4_engine --model models/qwen4_recipe_b_plus_h2.q4gb10 \
   --ple-fp8-file models/qwen4_ple_fp8.bin --kv-nvfp4 --indexer-fp8 --gdn-state-bf16 \
   --prefill-mode 2 --token-ids-file prompt_ids.txt --max-tokens 16 --bench
+
+# Inkling-2-Mini live server (Sprint 10C: FP8 KV, INT8 dense, NVFP4 DSpark, disk prefix cache)
+./build/sparkles_server --arch inkling2 --model models/Inkling-2-Mini \
+  --kv-fp8 --dense-int8 --dspark-nvfp4 --kv-disk-dir /var/cache/sparkles_ink2_kv
+
+# Inkling-2-Mini standalone engine and E2E verification suites
+make test-inkling2 INKLING2_MODEL=models/Inkling-2-Mini
 ```

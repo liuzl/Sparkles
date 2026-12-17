@@ -44,7 +44,7 @@ import urllib.request
 import zlib
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent.parent.parent
+ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_MODEL = os.environ.get("INKLING2_MODEL", str(ROOT / "models" / "Inkling-2-Mini"))
 DEFAULT_SERVER = str(ROOT / "build" / "sparkles_server")
 

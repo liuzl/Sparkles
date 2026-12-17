@@ -2,7 +2,7 @@
 
 > **Date**: 2026-12-04 · **Scope**: Analysis of SGLang Qwen4 Cookbook (sglang_qwen4_cookbook.md), `sojufx/Qwen4-35B-A3B-NVFP4-DGX-Spark-Recipe`, `tonyd2wild/Qwen4-35B-A3B-DGX-Spark`, and the upstream HuggingFace quantization configs of `RadixArk/Qwen4-35B-A3B-NVFP4`, `RadixArk/Qwen4-35B-A3B-Dflash2`, and `Qwen/Qwen4-35B-A3B-FP8` (saved under `refs/spark_recipes/hf_meta/`).
 >
-> **Baseline Comparison**: Our standalone GB10 CUDA engine (results.tsv, [quantization_research.md](quantization_research.md), [THEORY.md](../bench/THEORY.md)): **`83.01 tok/s`** plain Recipe B `mtp=0`, **`68.46 tok/s`** plain Recipe C `mtp=0`, **`95.86 tok/s`** Recipe B `mtp=1` (Exp 5), **`11.9 s`** cold load.
+> **Baseline Comparison**: Our standalone GB10 CUDA engine (`results.tsv`, [quantization_research.md](quantization_research.md), and `bench/THEORY.md` on `autoresearch/qwen4-gb10`): **`83.01 tok/s`** plain Recipe B `mtp=0`, **`68.46 tok/s`** plain Recipe C `mtp=0`, **`95.86 tok/s`** Recipe B `mtp=1` (Exp 5), **`11.9 s`** cold load.
 
 ---
 

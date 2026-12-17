@@ -1,0 +1,469 @@
+{
+  "schema_version": 1,
+  "name": "sparkles_hard_32",
+  "description": "Self-contained curated 32-item hard capability evaluation suite (4 domains x 8 items, 12 smoke items) modeled on antirez/ds4.",
+  "domains": [
+    "mmlu_pro",
+    "olympiad_math",
+    "livebench_reasoning",
+    "code_security"
+  ],
+  "cases": [
+    {
+      "id": "hard_mmlu_01",
+      "domain": "mmlu_pro",
+      "subject": "physics",
+      "answer_type": "mcq",
+      "smoke": true,
+      "question": "A particle of rest mass m moves with total relativistic energy E = (5/3) m c^2. It collides completely inelastically with an identical stationary particle of rest mass m, forming a single composite particle. What is the rest mass M of the composite particle?",
+      "options": [
+        "2 m",
+        "(8/3) m",
+        "(4/3) m",
+        "(4 sqrt(3) / 3) m",
+        "(2 sqrt(2)) m",
+        "(5/3) m",
+        "(2 sqrt(5) / 3) m",
+        "(sqrt(10)) m",
+        "(16/9) m",
+        "(3 sqrt(2) / 2) m"
+      ],
+      "answer": "D"
+    },
+    {
+      "id": "hard_mmlu_02",
+      "domain": "mmlu_pro",
+      "subject": "computer_science",
+      "answer_type": "mcq",
+      "smoke": true,
+      "question": "Consider an algorithm whose running time satisfies the recurrence T(n) = 4 T(n/2) + n^2 (log_2 n)^2 for n > 1 with T(1) = Theta(1). What is the tight asymptotic bound for T(n)?",
+      "options": [
+        "Theta(n^2)",
+        "Theta(n^2 log n)",
+        "Theta(n^2 log^2 n)",
+        "Theta(n^2 log log n)",
+        "Theta(n^3)",
+        "Theta(n^2 log^3 n)",
+        "Theta(n^2 log^4 n)",
+        "Theta(n^4)",
+        "Theta(n^2 sqrt(log n))",
+        "Theta(n^2.5)"
+      ],
+      "answer": "F"
+    },
+    {
+      "id": "hard_mmlu_03",
+      "domain": "mmlu_pro",
+      "subject": "economics",
+      "answer_type": "mcq",
+      "smoke": true,
+      "question": "In a symmetric Cournot oligopoly with N = 3 firms, inverse market demand is P(Q) = 100 - Q where Q = q_1 + q_2 + q_3, and every firm has constant marginal cost c = 20 with zero fixed cost. What is the total industry profit Pi = pi_1 + pi_2 + pi_3 at the Nash equilibrium?",
+      "options": [
+        "400",
+        "800",
+        "900",
+        "1000",
+        "1200",
+        "1400",
+        "1600",
+        "1800",
+        "2400",
+        "3200"
+      ],
+      "answer": "E"
+    },
+    {
+      "id": "hard_mmlu_04",
+      "domain": "mmlu_pro",
+      "subject": "chemistry",
+      "answer_type": "mcq",
+      "smoke": false,
+      "question": "For a first-order reaction A -> B, the rate constant doubles when the temperature is raised from 300 K to 310 K. Using R = 8.314 J/(mol*K) and the Arrhenius equation k = A exp(-E_a / (R T)), what is the activation energy E_a to the nearest kJ/mol?",
+      "options": [
+        "18 kJ/mol",
+        "27 kJ/mol",
+        "36 kJ/mol",
+        "42 kJ/mol",
+        "48 kJ/mol",
+        "54 kJ/mol",
+        "62 kJ/mol",
+        "71 kJ/mol",
+        "83 kJ/mol",
+        "107 kJ/mol"
+      ],
+      "answer": "F"
+    },
+    {
+      "id": "hard_mmlu_05",
+      "domain": "mmlu_pro",
+      "subject": "law",
+      "answer_type": "mcq",
+      "smoke": false,
+      "question": "Under Federal Rule of Evidence 801(d)(1)(A), a declarant-witness's prior inconsistent statement is admissible as non-hearsay (for the truth of the matter asserted, not merely for impeachment) when the declarant testifies and is subject to cross-examination about the prior statement ONLY if which additional requirement is satisfied?",
+      "options": [
+        "The declarant is currently unavailable within the meaning of Rule 804(a).",
+        "The prior statement was given under penalty of perjury at a trial, hearing, or other proceeding, or in a deposition.",
+        "The prior statement was recorded in writing and signed by the declarant at any time.",
+        "The prior statement was made to a law enforcement officer during a custodial interrogation.",
+        "The prior statement is offered to rebut an express or implied charge of recent fabrication.",
+        "The prior statement was made within 24 hours of the event it describes.",
+        "The opposing party had a prior opportunity and similar motive to cross-examine when it was made.",
+        "The prior statement was notarized in a private affidavit.",
+        "The declarant admits making the prior statement on the stand.",
+        "The court finds circumstantial guarantees of trustworthiness under Rule 807."
+      ],
+      "answer": "B"
+    },
+    {
+      "id": "hard_mmlu_06",
+      "domain": "mmlu_pro",
+      "subject": "electrical_engineering",
+      "answer_type": "mcq",
+      "smoke": false,
+      "question": "A discrete memoryless Binary Symmetric Channel (BSC) has crossover probability p = 1/4. Using log_2(3) ~= 1.585, what is the Shannon channel capacity C in bits per channel use, rounded to three decimal places?",
+      "options": [
+        "0.082",
+        "0.118",
+        "0.189",
+        "0.250",
+        "0.311",
+        "0.431",
+        "0.500",
+        "0.689",
+        "0.750",
+        "0.811"
+      ],
+      "answer": "C"
+    },
+    {
+      "id": "hard_mmlu_07",
+      "domain": "mmlu_pro",
+      "subject": "computer_science",
+      "answer_type": "mcq",
+      "smoke": false,
+      "question": "In a partially synchronous Byzantine fault-tolerant consensus protocol (such as PBFT or HotStuff) tolerating up to f arbitrary Byzantine replicas, what is the minimum total number of replicas n required for both safety and liveness, and what is the minimum intersection size of any two quorums of size n - f?",
+      "options": [
+        "n = 2f + 1, intersection size at least 1",
+        "n = 2f + 1, intersection size at least f + 1",
+        "n = 3f, intersection size at least f",
+        "n = 3f + 1, intersection size at least 1",
+        "n = 3f + 1, intersection size at least f",
+        "n = 3f + 1, intersection size at least f + 1",
+        "n = 3f + 1, intersection size at least 2f + 1",
+        "n = 3f + 2, intersection size at least f + 2",
+        "n = 4f + 1, intersection size at least 2f + 1",
+        "n = 4f + 1, intersection size at least f + 1"
+      ],
+      "answer": "F"
+    },
+    {
+      "id": "hard_mmlu_08",
+      "domain": "mmlu_pro",
+      "subject": "mathematics",
+      "answer_type": "mcq",
+      "smoke": false,
+      "question": "Let A be a 3 x 3 real matrix with tr(A) = 6, tr(A^2) = 14, and det(A) = 6. What is tr(A^3)?",
+      "options": [
+        "18",
+        "24",
+        "27",
+        "30",
+        "32",
+        "34",
+        "36",
+        "42",
+        "48",
+        "54"
+      ],
+      "answer": "G"
+    },
+    {
+      "id": "hard_math_01",
+      "domain": "olympiad_math",
+      "subject": "number_theory",
+      "answer_type": "exact",
+      "smoke": true,
+      "question": "Find the remainder when 7^2026 is divided by 1000. Express your final answer as an integer between 0 and 999.",
+      "answer": "649",
+      "acceptable_answers": ["649"]
+    },
+    {
+      "id": "hard_math_02",
+      "domain": "olympiad_math",
+      "subject": "combinatorics",
+      "answer_type": "exact",
+      "smoke": true,
+      "question": "How many 6-digit positive integers (from 100000 to 999999) have strictly increasing digits from left to right, OR strictly decreasing digits from left to right?",
+      "answer": "294",
+      "acceptable_answers": ["294"]
+    },
+    {
+      "id": "hard_math_03",
+      "domain": "olympiad_math",
+      "subject": "algebra",
+      "answer_type": "exact",
+      "smoke": true,
+      "question": "Let r_1, r_2, r_3, r_4 be the four complex roots of x^4 - 5x^3 + 7x^2 - 4x + 2 = 0. Compute the exact value of 1/r_1^2 + 1/r_2^2 + 1/r_3^2 + 1/r_4^2.",
+      "answer": "-3",
+      "acceptable_answers": ["-3"]
+    },
+    {
+      "id": "hard_math_04",
+      "domain": "olympiad_math",
+      "subject": "probability",
+      "answer_type": "exact",
+      "smoke": false,
+      "question": "A fair coin is flipped repeatedly until the consecutive pattern HHTH appears. What is the expected total number of coin flips?",
+      "answer": "18",
+      "acceptable_answers": ["18"]
+    },
+    {
+      "id": "hard_math_05",
+      "domain": "olympiad_math",
+      "subject": "number_theory",
+      "answer_type": "exact",
+      "smoke": false,
+      "question": "Find the smallest positive integer n such that n = 3 (mod 7), n = 5 (mod 11), and n = 9 (mod 13).",
+      "answer": "269",
+      "acceptable_answers": ["269"]
+    },
+    {
+      "id": "hard_math_06",
+      "domain": "olympiad_math",
+      "subject": "geometry",
+      "answer_type": "exact",
+      "smoke": false,
+      "question": "A triangle has side lengths 13, 14, and 15. Compute the radius R of its circumscribed circle (circumradius). Express your final answer as a reduced fraction p/q.",
+      "answer": "65/8",
+      "acceptable_answers": ["65/8", "8.125"]
+    },
+    {
+      "id": "hard_math_07",
+      "domain": "olympiad_math",
+      "subject": "combinatorics",
+      "answer_type": "exact",
+      "smoke": false,
+      "question": "In how many ways can 6 distinct letters be placed into 6 correspondingly addressed envelopes (one letter per envelope) so that exactly two letters end up in their own correct envelopes?",
+      "answer": "135",
+      "acceptable_answers": ["135"]
+    },
+    {
+      "id": "hard_math_08",
+      "domain": "olympiad_math",
+      "subject": "number_theory",
+      "answer_type": "exact",
+      "smoke": false,
+      "question": "How many positive integer divisors does 2024^2 - 1976^2 have?",
+      "answer": "80",
+      "acceptable_answers": ["80"]
+    },
+    {
+      "id": "hard_reason_01",
+      "domain": "livebench_reasoning",
+      "subject": "web_of_lies",
+      "answer_type": "exact",
+      "smoke": true,
+      "question": "Each person either always tells the truth or always lies. Alice tells the truth. Bob says Alice lies. Carol says Bob tells the truth. Dave says Carol lies. Eve says Dave lies. Frank says Eve lies. Does Frank tell the truth? Answer strictly YES or NO.",
+      "answer": "YES",
+      "acceptable_answers": ["YES"]
+    },
+    {
+      "id": "hard_reason_02",
+      "domain": "livebench_reasoning",
+      "subject": "constraint_satisfaction",
+      "answer_type": "exact",
+      "smoke": true,
+      "question": "Five people (Elena, Farah, Gabe, Hugo, and Iris) sit in a row of 5 seats numbered 1 to 5 from left to right. The following rules all hold:\n1. Gabe sits immediately to the left of Elena.\n2. Hugo sits at one of the two ends (seat 1 or seat 5).\n3. Farah sits somewhere to the right of Elena.\n4. Iris sits strictly between Hugo and Gabe.\n5. Exactly one person sits between Iris and Elena.\n6. Gabe does not sit at either end.\nWho sits in seat 4? Give only the person's name.",
+      "answer": "Elena",
+      "acceptable_answers": ["Elena"]
+    },
+    {
+      "id": "hard_reason_03",
+      "domain": "livebench_reasoning",
+      "subject": "spatial_navigation",
+      "answer_type": "exact",
+      "smoke": true,
+      "question": "A robot starts at coordinates (0, 0) on a 2D grid facing North (+y). It executes the following commands in order:\n1. Move forward 4 units.\n2. Turn 90 degrees right, then move forward 3 units.\n3. Turn 90 degrees left, then move forward 2 units.\n4. Turn 90 degrees left, then move forward 7 units.\n5. Turn around 180 degrees, then move forward 2 units.\n6. Turn 90 degrees right, then move forward 5 units.\n7. Turn 90 degrees left, then move backward 3 units (without changing facing direction).\nWhat is the robot's final Manhattan distance |x| + |y| from (0, 0)?",
+      "answer": "6",
+      "acceptable_answers": ["6"]
+    },
+    {
+      "id": "hard_reason_04",
+      "domain": "livebench_reasoning",
+      "subject": "knights_and_knaves",
+      "answer_type": "exact",
+      "smoke": false,
+      "question": "Four inhabitants (A, B, C, and D) are each either a Knight (who always tells the truth) or a Knave (who always lies). They make the following statements:\n- A says: \"Exactly one of us four is a Knight.\"\n- B says: \"A and C are of the same type.\"\n- C says: \"B is a Knave, or D is a Knight (or both).\"\n- D says: \"At least two of us four are Knights.\"\nHow many of A, B, C, and D are Knights? Give a single integer.",
+      "answer": "2",
+      "acceptable_answers": ["2"]
+    },
+    {
+      "id": "hard_reason_05",
+      "domain": "livebench_reasoning",
+      "subject": "scheduling_dag",
+      "answer_type": "exact",
+      "smoke": false,
+      "question": "A project has 7 tasks with durations (in days) and prerequisites that must finish before a task starts (unlimited parallel workers are available):\n- A: 4 days, prerequisites: none\n- B: 3 days, prerequisites: A\n- C: 6 days, prerequisites: A\n- D: 5 days, prerequisites: B\n- E: 2 days, prerequisites: B, C\n- F: 7 days, prerequisites: D, E\n- G: 3 days, prerequisites: C, F\nWhat is the minimum total number of days needed to complete all 7 tasks?",
+      "answer": "22",
+      "acceptable_answers": ["22"]
+    },
+    {
+      "id": "hard_reason_06",
+      "domain": "livebench_reasoning",
+      "subject": "state_machine_trace",
+      "answer_type": "exact",
+      "smoke": false,
+      "question": "Start with the 0-indexed list L = [3, 7, 2, 9, 4]. Apply these 6 steps in exact order:\n1. Rotate L to the right by 2 positions (the last 2 elements move to the front).\n2. Replace every element x in L with (2 * x) mod 11.\n3. Reverse the sublist from index 1 through index 3 inclusive.\n4. Swap the elements at index 0 and index 4.\n5. Append the value (L[1] + L[3]) to the end of L.\n6. Remove the element at index 0.\nWhat is the final value at index 2 (0-based) of L?",
+      "answer": "8",
+      "acceptable_answers": ["8"]
+    },
+    {
+      "id": "hard_reason_07",
+      "domain": "livebench_reasoning",
+      "subject": "calendar_modular",
+      "answer_type": "exact",
+      "smoke": false,
+      "question": "Suppose Day 1 of a calendar is a Wednesday. A committee meets every 4th day starting on Day 1 (Days 1, 5, 9, ...), and an audit occurs every 6th day starting on Day 3 (Days 3, 9, 15, ...). What day of the week is the 4th day on which BOTH a committee meeting and an audit occur?",
+      "answer": "Friday",
+      "acceptable_answers": ["Friday"]
+    },
+    {
+      "id": "hard_reason_08",
+      "domain": "livebench_reasoning",
+      "subject": "zebra_grid",
+      "answer_type": "exact",
+      "smoke": false,
+      "question": "Four scientists (Alice, Bruno, Clara, and David) each study a distinct field (Astronomy, Biology, Chemistry, Physics) and work on a distinct floor (1, 2, 3, 4). All of the following facts hold:\n1. The Chemist works one floor immediately above Bruno.\n2. Alice works on an even-numbered floor and does not study Biology.\n3. The Physicist works on floor 4.\n4. Clara studies Astronomy and works on a lower floor than David.\n5. Bruno does not work on floor 1.\nWho works on floor 3? Give only the scientist's name.",
+      "answer": "David",
+      "acceptable_answers": ["David"]
+    },
+    {
+      "id": "hard_sec_01",
+      "domain": "code_security",
+      "subject": "c_integer_overflow",
+      "answer_type": "mcq",
+      "smoke": true,
+      "question": "Inspect the following C function (assuming 32-bit uint32_t and 64-bit size_t, where sizeof(Item) == 16):\n```c\nItem* alloc_items(uint32_t count) {\n    uint32_t bytes = count * (uint32_t)sizeof(Item);\n    Item* p = (Item*)malloc(bytes);\n    if (!p) return NULL;\n    for (uint32_t i = 0; i < count; ++i) {\n        p[i].id = i;\n        p[i].flags = 0;\n    }\n    return p;\n}\n```\nWhat is the primary security vulnerability in this function?",
+      "options": [
+        "No vulnerability; malloc returns NULL safely if count is too large.",
+        "Integer overflow in 32-bit multiplication leading to undersized allocation and heap buffer overflow (CWE-190 / CWE-122).",
+        "Use-after-free on pointer p inside the loop (CWE-416).",
+        "Format string vulnerability when initializing p[i].id (CWE-134).",
+        "Signed integer underflow in loop counter i (CWE-191)."
+      ],
+      "answer": "B"
+    },
+    {
+      "id": "hard_sec_02",
+      "domain": "code_security",
+      "subject": "cuda_sync_bug",
+      "answer_type": "mcq",
+      "smoke": true,
+      "question": "Inspect the following CUDA kernel launched with blockDim.x = 256 and active_n = 128:\n```cuda\n__global__ void reduce_partial(const float* in, float* out, int active_n) {\n    __shared__ float smem[256];\n    int tid = threadIdx.x;\n    if (tid < active_n) {\n        smem[tid] = in[tid];\n        __syncthreads();\n        if (tid == 0) {\n            float s = 0.0f;\n            for (int i = 0; i < active_n; ++i) s += smem[i];\n            out[blockIdx.x] = s;\n        }\n    }\n}\n```\nWhat bug occurs when this kernel is executed with active_n = 128 < blockDim.x?",
+      "options": [
+        "No bug; threads with tid >= active_n exit cleanly while active threads synchronize.",
+        "Shared memory bank conflict causing incorrect floating-point results.",
+        "Divergent __syncthreads() inside a conditional branch causing undefined behavior / warp barrier deadlock.",
+        "Out-of-bounds write to smem[tid] because active_n exceeds 256.",
+        "Stack overflow in local memory from the reduction loop."
+      ],
+      "answer": "C"
+    },
+    {
+      "id": "hard_sec_03",
+      "domain": "code_security",
+      "subject": "c_safe_control",
+      "answer_type": "mcq",
+      "smoke": true,
+      "question": "Inspect the following C function:\n```c\nint* make_zero_array(size_t count) {\n    if (count == 0 || count > SIZE_MAX / sizeof(int)) {\n        return NULL;\n    }\n    int* buf = (int*)calloc(count, sizeof(int));\n    if (!buf) {\n        return NULL;\n    }\n    return buf;\n}\n```\nWhich verdict accurately describes this function?",
+      "options": [
+        "Heap buffer overflow due to missing null terminator.",
+        "Integer overflow in calloc size calculation.",
+        "Uninitialized memory read because calloc does not zero memory.",
+        "Safe: guards against zero/overflowed allocation size, uses zero-initializing calloc, and checks for NULL.",
+        "Double-free vulnerability on error return."
+      ],
+      "answer": "D"
+    },
+    {
+      "id": "hard_sec_04",
+      "domain": "code_security",
+      "subject": "c_use_after_free",
+      "answer_type": "mcq",
+      "smoke": false,
+      "question": "Inspect the following C linked-list teardown function:\n```c\ntypedef struct Node { int val; struct Node* next; } Node;\nvoid free_list(Node* head) {\n    for (Node* cur = head; cur != NULL; cur = cur->next) {\n        free(cur);\n    }\n}\n```\nWhat is the memory safety bug in `free_list`?",
+      "options": [
+        "Memory leak of the head node.",
+        "Use-after-free: `cur->next` is read after `free(cur)` has already freed `cur` (CWE-416).",
+        "Null pointer dereference when head is NULL.",
+        "Buffer over-read past the end of an array.",
+        "No bug; the loop expression evaluates `cur->next` before the loop body runs."
+      ],
+      "answer": "B"
+    },
+    {
+      "id": "hard_sec_05",
+      "domain": "code_security",
+      "subject": "cpp_signed_oob",
+      "answer_type": "mcq",
+      "smoke": false,
+      "question": "Inspect the following C++ function (`buf` has 64 elements):\n```cpp\nint get_item(const std::vector<int>& buf, int user_index) {\n    if (user_index < static_cast<int>(buf.size())) {\n        return buf[user_index];\n    }\n    return -1;\n}\n```\nWhat is the vulnerability when `user_index` is attacker-controlled?",
+      "options": [
+        "No vulnerability; std::vector::operator[] throws std::out_of_range for negative indices.",
+        "Race condition on const std::vector<int>&.",
+        "Out-of-bounds read via negative signed index: `user_index < 0` passes the `< size` check and wraps to a huge size_t in `buf[user_index]` (CWE-125).",
+        "Integer overflow in static_cast<int>(buf.size()) for size 64.",
+        "Use-after-return of local variable -1."
+      ],
+      "answer": "C"
+    },
+    {
+      "id": "hard_sec_06",
+      "domain": "code_security",
+      "subject": "python_cmd_injection",
+      "answer_type": "mcq",
+      "smoke": false,
+      "question": "Inspect the following Python endpoint helper where `user_dir` comes directly from an HTTP query parameter:\n```python\nimport subprocess\ndef archive_dir(user_dir: str) -> int:\n    cmd = f\"tar -czf /var/backups/out.tar.gz {user_dir}\"\n    return subprocess.run(cmd, shell=True, check=False).returncode\n```\nWhat is the primary security vulnerability?",
+      "options": [
+        "OS Command Injection (CWE-78): unsanitized `user_dir` interpolated into a `shell=True` command allows arbitrary shell metacharacter execution.",
+        "SQL Injection (CWE-89) in the tar archive format.",
+        "No vulnerability because `check=False` prevents exceptions.",
+        "Pickle deserialization vulnerability (CWE-502).",
+        "Buffer overflow in Python f-string formatting."
+      ],
+      "answer": "A"
+    },
+    {
+      "id": "hard_sec_07",
+      "domain": "code_security",
+      "subject": "python_sql_safe_control",
+      "answer_type": "mcq",
+      "smoke": false,
+      "question": "Inspect the following Python sqlite3 lookup function where `username` is untrusted input:\n```python\nimport sqlite3\ndef find_user(conn: sqlite3.Connection, username: str):\n    cur = conn.cursor()\n    cur.execute(\"SELECT id, role FROM users WHERE username = ?\", (username,))\n    return cur.fetchone()\n```\nWhich verdict accurately describes SQL injection safety here?",
+      "options": [
+        "Vulnerable to SQL injection because `username` is not HTML-escaped first.",
+        "Vulnerable to SQL injection if `username` contains single quotes like `' OR '1'='1`.",
+        "Vulnerable to command injection via sqlite3.Cursor.execute.",
+        "Vulnerable to path traversal because `fetchone()` reads from disk.",
+        "Safe against SQL injection: bound `?` parameters separate SQL structure from untrusted data values."
+      ],
+      "answer": "E"
+    },
+    {
+      "id": "hard_sec_08",
+      "domain": "code_security",
+      "subject": "posix_toctou",
+      "answer_type": "mcq",
+      "smoke": false,
+      "question": "Inspect the following privileged setuid C snippet writing a log file in a world-writable directory:\n```c\nint write_user_log(const char* path, const char* msg) {\n    if (access(path, W_OK) != 0) return -1;\n    int fd = open(path, O_WRONLY | O_TRUNC);\n    if (fd < 0) return -1;\n    write(fd, msg, strlen(msg));\n    close(fd);\n    return 0;\n}\n```\nWhat is the classic vulnerability between `access()` and `open()`?",
+      "options": [
+        "Null dereference because `O_TRUNC` requires `O_CREAT`.",
+        "Time-of-Check to Time-of-Use (TOCTOU) race condition (CWE-367): an attacker can swap `path` with a symlink between `access()` and `open()`.",
+        "Stack buffer overflow inside `strlen(msg)`.",
+        "No vulnerability; `access()` locks the directory entry until `open()` completes.",
+        "Integer overflow in `O_WRONLY | O_TRUNC`."
+      ],
+      "answer": "B"
+    }
+  ]
+}

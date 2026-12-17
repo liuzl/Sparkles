@@ -11,6 +11,7 @@ SERVER           := $(BUILD_DIR)/sparkles_server
 TEST_BIN         := $(BUILD_DIR)/test_engine_parity
 SERVING_TEST_BIN := $(BUILD_DIR)/test_serving_engine
 VISION_TEST_BIN  := $(BUILD_DIR)/test_qwen4_vision
+IMAGE_TEST_BIN   := $(BUILD_DIR)/test_sparkles_image
 CXX              := g++
 CXXFLAGS         := -O3 -std=c++17 -Wall -Wextra -Wno-unused-parameter -pthread -Isrc
 
@@ -48,11 +49,29 @@ SERVING_HEADERS := \
 CORE_OBJS    := $(CORE_BUILD)/sparkles_registry.o
 SERVING_OBJS := $(BUILD_DIR)/sparkles_scheduler.o $(CORE_OBJS)
 
-.PHONY: all server serve clean test test-serving test-opencode-stress test-opencode-stress-quick test-opencode-stress-rex test-opencode-stress-quick-rex test-opencode-stress-selftest rex-showcase
+.PHONY: all server serve clean test test-serving test-cpu test-vectors test-vectors-qwen4 test-vectors-inkling2 test-quality-smoke test-quality-hard test-inkling2 test-vision test-opencode-stress test-opencode-stress-quick test-opencode-stress-rex test-opencode-stress-quick-rex test-opencode-stress-selftest rex-showcase
 
-CANONICAL_MODEL ?= models/qwen4_recipe_b_plus_h2.q4gb10
+CANONICAL_MODEL  ?= models/qwen4_recipe_b_plus_h2.q4gb10
+QWEN4_PLE_FP8    ?= models/qwen4_ple_fp8.bin
+INKLING2_MODEL   ?= models/Inkling-2-Mini
+PYTHON           ?= $(firstword $(wildcard venv-ref/bin/python ../venvs/venv-ref/bin/python) python3)
+ARCH             ?= qwen4
+MODEL            ?=
+BASE_URL         ?= http://127.0.0.1:8000
+QWEN4_VEC_FLAGS  ?= --ple-fp8-file $(QWEN4_PLE_FP8) --kv-nvfp4 --indexer-fp8 --gdn-state-bf16
+INK2_VEC_FLAGS   ?= --dense-int8 --kv-fp8
+VECTOR_ARGS      ?=
+EVAL_ARGS        ?=
 
-all: $(ENGINE) $(SERVER)
+ALL_TARGETS := $(SERVER)
+ifeq ($(ENABLE_QWEN4),1)
+ALL_TARGETS += $(ENGINE)
+endif
+ifeq ($(ENABLE_INKLING2),1)
+ALL_TARGETS += $(INK2_ENGINE)
+endif
+
+all: $(ALL_TARGETS)
 
 server: $(SERVER)
 
@@ -96,6 +115,9 @@ $(BUILD_DIR)/test_qwen4_vision.o: tests/test_qwen4_vision.cu $(QWEN4_HOST_HEADER
 $(VISION_TEST_BIN): $(BUILD_DIR)/test_qwen4_vision.o $(QWEN4_ENGINE_OBJS) $(QWEN4_TOKENIZER_OBJS)
 	$(NVCC) $(ARCH_FLAG) $^ -o $@ $(LDFLAGS)
 
+$(IMAGE_TEST_BIN): tests/test_sparkles_image.cpp src/core/sparkles_image.h $(CORE_HEADERS) Makefile | $(BUILD_DIR)
+	$(CXX) $(CXXFLAGS) $< -o $@
+
 $(BUILD_DIR)/quant_helper: tools/quant_helper.cu src/models/qwen4/q4gb10_format.h Makefile | $(BUILD_DIR)
 	$(NVCC) $(NVCCFLAGS) $< -o $@ $(LDFLAGS)
 
@@ -104,6 +126,47 @@ test: $(TEST_BIN) $(ENGINE)
 
 test-serving: $(SERVING_TEST_BIN)
 	./$(SERVING_TEST_BIN)
+
+test-cpu: $(IMAGE_TEST_BIN) test-opencode-stress-selftest
+	./$(IMAGE_TEST_BIN)
+	$(PYTHON) tools/test_rex_board.py
+	PYTHONPATH=. $(PYTHON) tools/svec_lab/test_svec_lab.py
+	$(PYTHON) tools/eval_suite.py --self-test
+	$(PYTHON) tests/test_logprob_vectors.py --self-test
+	$(PYTHON) .agents/skills/sparkles-model-bootstrap/scripts/bootstrap_model.py --self-test
+
+test-vectors: $(if $(filter inkling2,$(ARCH)),$(INK2_ENGINE),$(ENGINE))
+	$(PYTHON) tests/test_logprob_vectors.py --verify --arch $(ARCH) \
+	  --model $(if $(MODEL),$(MODEL),$(if $(filter inkling2,$(ARCH)),$(INKLING2_MODEL),$(CANONICAL_MODEL))) \
+	  $(if $(VECTOR_ARGS),$(VECTOR_ARGS),--extra-args "$(if $(filter inkling2,$(ARCH)),$(INK2_VEC_FLAGS),$(QWEN4_VEC_FLAGS))")
+
+test-vectors-qwen4: $(ENGINE)
+	$(PYTHON) tests/test_logprob_vectors.py --verify --arch qwen4 \
+	  --model $(if $(MODEL),$(MODEL),$(CANONICAL_MODEL)) \
+	  $(if $(VECTOR_ARGS),$(VECTOR_ARGS),--extra-args "$(QWEN4_VEC_FLAGS)")
+
+test-vectors-inkling2: $(INK2_ENGINE)
+	$(PYTHON) tests/test_logprob_vectors.py --verify --arch inkling2 \
+	  --model $(if $(MODEL),$(MODEL),$(INKLING2_MODEL)) \
+	  $(if $(VECTOR_ARGS),$(VECTOR_ARGS),--extra-args "$(INK2_VEC_FLAGS)")
+
+test-quality-smoke:
+	$(PYTHON) tools/eval_suite.py --suite hard-smoke --server-url $(BASE_URL) --arch $(ARCH) $(EVAL_ARGS)
+
+test-quality-hard:
+	$(PYTHON) tools/eval_suite.py --suite hard --server-url $(BASE_URL) --arch $(ARCH) $(EVAL_ARGS)
+
+test-inkling2: $(SERVER) $(BUILD_DIR)/test_dspark_parity
+	./$(BUILD_DIR)/test_dspark_parity
+	$(PYTHON) tests/test_inkling2_serving.py --server $(SERVER) --model $(INKLING2_MODEL)
+	$(PYTHON) tests/test_inkling2_vision_e2e.py --server-bin $(SERVER) --model $(INKLING2_MODEL)
+
+test-vision: $(SERVER)
+ifeq ($(ARCH),inkling2)
+	$(PYTHON) tests/test_inkling2_vision_e2e.py --server-bin $(SERVER) --model $(INKLING2_MODEL)
+else
+	$(PYTHON) tests/test_vision_server_e2e.py
+endif
 
 SKILL_DIR       := .agents/skills/verify-sparkles-serving/scripts
 STRESS_TIERS    ?= burst,128k,256k,1m

@@ -27,9 +27,14 @@ quant_helper
 test_*
 !tests/test_*
 
-# Autoresearch logs & untracked experiment table
+# Autoresearch logs, recordings, and untracked experiment table
 run.log
 results.tsv
+recordings/
+bench/ledger.jsonl
+*.mp4
+*.gif
+*.tar.gz
 *.nsys-rep
 *.sqlite
 __pycache__/
@@ -40,5 +45,6 @@ bench/eval_datasets/*.jsonl
 bench/baselines/*.jsonl
 
 # Nix
-/result*
+/result
+/result-*
 /.direnv/

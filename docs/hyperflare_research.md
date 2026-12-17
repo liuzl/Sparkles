@@ -1,6 +1,6 @@
 # NVIDIA Hyperflare Deep Research Report — SM121 / GB10 / Qwen4-35B-A3B Optimization Blueprint
 
-> **Scope**: Exhaustive engineering extraction from NVIDIA's local inference stack cloned under `refs/hyperflare-inference/` and mapped directly onto our standalone C/CUDA `Qwen/Qwen4-35B-A3B` engine ([src/qwen4_kernels.cuh](../src/qwen4_kernels.cuh), [src/qwen4_engine.cu](../src/qwen4_engine.cu)) running on DGX Spark GB10 (`sm_121a`, 48 SMs, 24 MiB L2 @ 2.25 TB/s, 255–259 GB/s LPDDR5X unified RAM, CUDA 13.0).
+> **Scope**: Exhaustive engineering extraction from NVIDIA's local inference stack cloned under `refs/hyperflare-inference/` and mapped directly onto our standalone C/CUDA `Qwen/Qwen4-35B-A3B` engine ([src/models/qwen4/qwen4_kernels.h](../src/models/qwen4/qwen4_kernels.h), [src/models/qwen4/qwen4_engine.cu](../src/models/qwen4/qwen4_engine.cu)) running on DGX Spark GB10 (`sm_121a`, 48 SMs, 24 MiB L2 @ 2.25 TB/s, 255–259 GB/s LPDDR5X unified RAM, CUDA 13.0).
 
 ---
 

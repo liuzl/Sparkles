@@ -18,7 +18,7 @@ Output binary container (.h2bin):
   [16..]   UTF-8 JSON index mapping canonical Q4GB10 tensor names -> (offset, shape, kind)
   [64B-aligned payload] contiguous little-endian float32 arrays
 
-Usage (wrap with /tmp/sparkles_gpu_ctl.py):
+Usage (optionally wrap with a GPU lease coordinator via ${SPARKLES_GPU_CTL}):
   .venv-ref/bin/python tools/collect_hessian.py \\
       --out models/qwen4_hessian_diag.h2bin \\
       --full-out models/qwen4_hessian_full.h2bin \\

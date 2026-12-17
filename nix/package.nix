@@ -12,7 +12,7 @@ let
 in
 backendStdenv.mkDerivation {
   pname = "sparkles";
-  version = "0-unstable";
+  version = "1.8.0";
 
   src = lib.fileset.toSource {
     root = ../.;
@@ -40,8 +40,11 @@ backendStdenv.mkDerivation {
     "ENABLE_INKLING2=${if enableInkling2 then "1" else "0"}"
   ];
 
-  # `all` = server + qwen4_engine; the engine binary only exists with Qwen4 enabled.
-  buildFlags = [ "server" ] ++ lib.optional enableQwen4 "build/qwen4_engine";
+  # `all` builds server plus each enabled per-model standalone engine binary.
+  buildFlags =
+    [ "server" ]
+    ++ lib.optional enableQwen4 "build/qwen4_engine"
+    ++ lib.optional enableInkling2 "build/inkling2_engine";
 
   enableParallelBuilding = true;
 
@@ -50,6 +53,9 @@ backendStdenv.mkDerivation {
     install -Dm755 build/sparkles_server -t $out/bin
     if [ -e build/qwen4_engine ]; then
       install -Dm755 build/qwen4_engine -t $out/bin
+    fi
+    if [ -e build/inkling2_engine ]; then
+      install -Dm755 build/inkling2_engine -t $out/bin
     fi
     runHook postInstall
   '';

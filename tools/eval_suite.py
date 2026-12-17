@@ -39,6 +39,7 @@ from __future__ import annotations
 import argparse
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from fractions import Fraction
 import gc
 import hashlib
 import json
@@ -62,8 +63,12 @@ from typing import Any
 
 ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_DATASETS_DIR = ROOT / "bench" / "eval_datasets"
+DEFAULT_HARD_CASES_PATH = ROOT / "tests" / "eval_cases_hard.json"
 DEFAULT_SEED = 42
 ALL_BENCHMARKS = ("humaneval", "gsm8k", "mmlu_pro", "ifeval")
+HARD_DOMAINS = ("mmlu_pro", "olympiad_math", "livebench_reasoning", "code_security")
+SUPPORTED_SUITES = ("default", "hard", "hard-smoke")
+SUPPORTED_ARCHES = ("auto", "qwen4", "inkling2")
 
 DATASET_TARGETS = {
     "humaneval": {"filename": "humaneval_164.jsonl", "count": 164},
@@ -408,11 +413,74 @@ def load_benchmark_items(
     return sorted(pool[:limit], key=lambda r: int(r.get("index", 0)))
 
 
+def load_hard_suite_items(
+    cases_path: Path = DEFAULT_HARD_CASES_PATH,
+    smoke_only: bool = False,
+    domains: list[str] | None = None,
+    limit: int = 0,
+) -> tuple[dict[str, Any], dict[str, list[dict[str, Any]]]]:
+    """Load curated zero-download hard capability cases from tests/eval_cases_hard.json."""
+    raw = json.loads(cases_path.read_text(encoding="utf-8"))
+    if int(raw.get("schema_version", 0)) != 1:
+        raise ValueError(f"Unsupported hard cases schema_version: {raw.get('schema_version')}")
+    allowed_domains = list(domains) if domains else list(raw.get("domains") or HARD_DOMAINS)
+    for d in allowed_domains:
+        if d not in HARD_DOMAINS:
+            raise ValueError(f"Unknown hard suite domain '{d}'. Valid: {HARD_DOMAINS}")
+
+    by_domain: dict[str, list[dict[str, Any]]] = {d: [] for d in allowed_domains}
+    for c in raw.get("cases") or []:
+        dom = str(c["domain"])
+        if dom not in by_domain:
+            continue
+        if smoke_only and not bool(c.get("smoke", False)):
+            continue
+        item = dict(c)
+        item["benchmark"] = dom
+        item["category"] = c.get("subject", dom)
+        item["suite"] = "hard-smoke" if smoke_only else "hard"
+        by_domain[dom].append(item)
+
+    if limit > 0:
+        for dom in allowed_domains:
+            by_domain[dom] = by_domain[dom][:limit]
+
+    meta = {
+        "name": raw.get("name", "sparkles_hard_32"),
+        "file": cases_path.name,
+        "sha256": sha256_file(cases_path),
+        "smoke_only": smoke_only,
+        "count": sum(len(v) for v in by_domain.values()),
+    }
+    return meta, by_domain
+
+
 # ============================================================================
 # Prompt Builders (Identical Chat Messages for OpenAI HTTP & BF16 PyTorch)
 # ============================================================================
 
 def build_messages(item: dict[str, Any]) -> list[dict[str, str]]:
+    if item.get("suite") in ("hard", "hard-smoke") or "answer_type" in item:
+        atype = item.get("answer_type", "exact")
+        if atype == "mcq":
+            letters = "ABCDEFGHIJ"
+            opts = item["options"]
+            opts_lines = [f"{letters[i]}. {opt}" for i, opt in enumerate(opts)]
+            last_letter = letters[len(opts) - 1]
+            user = (
+                "Analyze the problem carefully and concisely, then end your response with "
+                f"`FINAL ANSWER: (X)` where X is a single letter from A to {last_letter}.\n\n"
+                f"Question: {item['question']}\n\n"
+                "Options:\n" + "\n".join(opts_lines)
+            )
+            return [{"role": "user", "content": user}]
+        user = (
+            "Solve the following problem carefully. Show concise reasoning, then end your response "
+            "on the last line in the exact format `FINAL ANSWER: <answer>`.\n\n"
+            f"Question: {item['question']}"
+        )
+        return [{"role": "user", "content": user}]
+
     bench = item["benchmark"]
     if bench == "humaneval":
         user = (
@@ -1034,7 +1102,290 @@ def grade_ifeval(item: dict[str, Any], response: str) -> dict[str, Any]:
     }
 
 
+# ============================================================================
+# Grader 5: ds4-Style Post-</think> Strict & Lenient Extractors (Hard Suite)
+# ============================================================================
+
+def strip_thinking_blocks(response: str) -> tuple[str, bool]:
+    """Strip <think>...</think> (and Inkling-2 thinking tags) from raw responses.
+
+    Returns (visible_text, truncated_in_think).
+    If an opening <think> tag is present without a closing </think>, returns ("", True)
+    so partial reasoning inside an unclosed thinking block is never mis-scored as an answer.
+    """
+    if not response:
+        return "", False
+    text = response
+    # Handle Inkling-2 raw thinking tag if ever present in raw text
+    if "<|content_thinking|>" in text:
+        if "<|content_text|>" in text:
+            text = text.rsplit("<|content_text|>", 1)[1]
+        elif "<|end_message|>" in text:
+            text = text.rsplit("<|end_message|>", 1)[1]
+        else:
+            return "", True
+    # Strip any residual Inkling-2 protocol tokens
+    text = re.sub(r"<\|(?:message_model|content_text|end_message|content_model_end_sampling)\|>", "", text)
+
+    low = text.lower()
+    if "</think>" in low:
+        idx = low.rfind("</think>")
+        visible = text[idx + len("</think>") :].strip()
+        return visible, False
+    if "<think>" in low:
+        return "", True
+    return text.strip(), False
+
+
+def _normalize_exact_token(raw: str) -> str:
+    s = raw.strip()
+    # Strip markdown emphasis / inline code / math dollar delimiters
+    s = re.sub(r"^[\*`\$]+", "", s)
+    s = re.sub(r"[\*`\$]+$", "", s)
+    s = s.strip()
+    # Unwrap simple \text{...} or \mathrm{...}
+    m_txt = re.fullmatch(r"\\(?:text|mathrm|mathbf)\{(.+)\}", s)
+    if m_txt:
+        s = m_txt.group(1).strip()
+    # Strip trailing period/comma/semicolon/colon (keep minus sign and fraction slash)
+    s = s.rstrip(".,;:!?")
+    return s.strip()
+
+
+def _parse_exact_rational(raw: str) -> Fraction | None:
+    s = _normalize_exact_token(raw).replace(",", "")
+    if not s:
+        return None
+    m_lfrac = re.fullmatch(r"([+-])?\\(?:d|t)?frac\{([+-]?\d+)\}\{([+-]?\d+)\}", s)
+    if m_lfrac:
+        sign = -1 if m_lfrac.group(1) == "-" else 1
+        num = int(m_lfrac.group(2))
+        den = int(m_lfrac.group(3))
+        return Fraction(sign * num, den) if den != 0 else None
+    m_pfrac = re.fullmatch(r"([+-]?\d+)\s*/\s*([+-]?\d+)", s)
+    if m_pfrac:
+        den = int(m_pfrac.group(2))
+        return Fraction(int(m_pfrac.group(1)), den) if den != 0 else None
+    m_dec = re.fullmatch(r"[+-]?\d+(?:\.\d+)?", s)
+    if m_dec:
+        try:
+            return Fraction(s)
+        except ValueError:
+            return None
+    return None
+
+
+def extract_answer_strict(
+    response: str,
+    answer_type: str = "exact",
+    num_options: int = 10,
+) -> str | None:
+    """Strict ds4-style extractor: strips <think>...</think> and requires an explicit answer marker."""
+    visible, truncated = strip_thinking_blocks(response)
+    if truncated or not visible:
+        return None
+
+    if answer_type == "mcq":
+        valid = set("ABCDEFGHIJ"[:num_options])
+        patterns = [
+            r"final\s+answer\s*(?:is|:)\s*\*{0,2}\(?\s*([A-J])\s*\)?\*{0,2}(?:\b|\.)",
+            r"(?:the\s+)?answer\s*(?:is|:)\s*\*{0,2}\(?\s*([A-J])\s*\)?\*{0,2}(?:\b|\.)",
+            r"####\s*\(?\s*([A-J])\s*\)?(?:\b|\.)",
+        ]
+        for pat in patterns:
+            matches = re.findall(pat, visible, re.IGNORECASE)
+            for m in reversed(matches):
+                ch = m.upper()
+                if ch in valid:
+                    return ch
+        for bx in reversed(_extract_boxed_contents(visible)):
+            m = re.fullmatch(r"[\s\(\[]*([A-J])[\s\)\]\.]*", bx.strip().upper())
+            if m and m.group(1) in valid:
+                return m.group(1)
+        return None
+
+    # Exact answer strict patterns (prefer last explicit marker in visible post-</think> text)
+    # 1. FINAL ANSWER: <val>
+    fa = re.findall(r"final\s+answer\s*(?::|is)\s*([^\n]+)", visible, re.IGNORECASE)
+    for cand in reversed(fa):
+        tok = _normalize_exact_token(cand)
+        if tok:
+            return tok
+    # 2. #### <val>
+    hashes = re.findall(r"####\s*([^\n]+)", visible)
+    for cand in reversed(hashes):
+        tok = _normalize_exact_token(cand)
+        if tok:
+            return tok
+    # 3. \boxed{...}
+    boxed = _extract_boxed_contents(visible)
+    for cand in reversed(boxed):
+        tok = _normalize_exact_token(cand)
+        if tok:
+            return tok
+    # 4. "The answer is <val>" / "Answer: <val>"
+    ans = re.findall(r"(?:the\s+answer\s+is|answer\s*:)\s*([^\n]+)", visible, re.IGNORECASE)
+    for cand in reversed(ans):
+        tok = _normalize_exact_token(cand)
+        if tok:
+            return tok
+    return None
+
+
+def extract_answer_lenient(
+    response: str,
+    answer_type: str = "exact",
+    num_options: int = 10,
+    prefer_numeric: bool = False,
+) -> str | None:
+    """Lenient ds4-style extractor: strips <think>...</think>, tries strict first, then structured fallbacks."""
+    visible, truncated = strip_thinking_blocks(response)
+    if truncated or not visible:
+        return None
+
+    strict = extract_answer_strict(visible, answer_type=answer_type, num_options=num_options)
+    if strict is not None:
+        return strict
+
+    if answer_type == "mcq":
+        return extract_mmlu_pro_letter(visible, num_options=num_options)
+
+    # Lenient exact fallback on post-</think> visible text
+    lines = [ln.strip() for ln in visible.splitlines() if ln.strip()]
+    if not lines:
+        return None
+    last_line = _normalize_exact_token(lines[-1])
+    if last_line:
+        if prefer_numeric:
+            m_fracs = re.findall(r"([+-]?\d+\s*/\s*[+-]?\d+|[+-]?\\(?:d|t)?frac\{[+-]?\d+\}\{[+-]?\d+\})", last_line)
+            if m_fracs:
+                return _normalize_exact_token(m_fracs[-1])
+            m_nums = re.findall(r"(?<![A-Za-z0-9_])[+-]?\d[\d,]*(?:\.\d+)?(?![A-Za-z0-9_])", last_line)
+            if m_nums:
+                return _normalize_exact_token(m_nums[-1].replace(",", ""))
+        # Check if last line ends directly with a fraction or number
+        m_end_frac = re.search(r"([+-]?\d+\s*/\s*[+-]?\d+|[+-]?\\(?:d|t)?frac\{[+-]?\d+\}\{[+-]?\d+\})\s*$", last_line)
+        if m_end_frac:
+            return _normalize_exact_token(m_end_frac.group(1))
+        m_end_num = re.search(r"(?<![A-Za-z0-9_])([+-]?\d[\d,]*(?:\.\d+)?)\s*$", last_line)
+        if m_end_num:
+            return _normalize_exact_token(m_end_num.group(1).replace(",", ""))
+        # Short declarative conclusion line ending in a word (e.g., "Seat 4 is occupied by Elena.")
+        words = re.findall(r"[A-Za-z0-9_/\-]+", last_line)
+        if words and len(words) <= 12:
+            return words[-1]
+
+    # Fallback across full visible text
+    fracs = re.findall(r"([+-]?\d+\s*/\s*[+-]?\d+|[+-]?\\(?:d|t)?frac\{[+-]?\d+\}\{[+-]?\d+\})", visible)
+    if fracs:
+        return _normalize_exact_token(fracs[-1])
+    nums = re.findall(r"(?<![A-Za-z0-9_])[+-]?\d[\d,]*(?:\.\d+)?(?![A-Za-z0-9_])", visible)
+    if nums:
+        return _normalize_exact_token(nums[-1].replace(",", ""))
+    words = re.findall(r"[A-Za-z]+", lines[-1])
+    if words:
+        return words[-1]
+    return None
+
+
+def _exact_values_match(pred: str | None, accepted: list[str]) -> bool:
+    if pred is None:
+        return False
+    p_norm = _normalize_exact_token(pred)
+    if not p_norm:
+        return False
+    p_frac = _parse_exact_rational(p_norm)
+    for gold in accepted:
+        g_norm = _normalize_exact_token(str(gold))
+        if p_norm.lower() == g_norm.lower():
+            return True
+        g_frac = _parse_exact_rational(g_norm)
+        if p_frac is not None and g_frac is not None and p_frac == g_frac:
+            return True
+        # Also allow extracting exact matching rational/number from short phrase like "649 (mod 1000)"
+        if g_frac is not None:
+            m_lead = re.match(r"^([+-]?\d+(?:/\d+|\.\d+)?)\b", p_norm.replace(",", ""))
+            if m_lead:
+                pf2 = _parse_exact_rational(m_lead.group(1))
+                if pf2 is not None and pf2 == g_frac:
+                    return True
+        else:
+            # Word boundary match inside short phrase like "Elena sits in seat 4" or "YES, Frank tells the truth"
+            if len(p_norm.split()) <= 8 and re.search(rf"\b{re.escape(g_norm)}\b", p_norm, re.IGNORECASE):
+                return True
+    return False
+
+
+def grade_hard_case(item: dict[str, Any], response: str) -> dict[str, Any]:
+    atype = item.get("answer_type", "exact")
+    visible, truncated = strip_thinking_blocks(response)
+    num_opts = len(item.get("options") or []) if atype == "mcq" else 0
+    gold = str(item["answer"]).strip()
+    accepted = [str(x) for x in (item.get("acceptable_answers") or [gold])]
+    if gold not in accepted:
+        accepted.insert(0, gold)
+
+    pred_strict = extract_answer_strict(response, answer_type=atype, num_options=num_opts)
+    gold_is_num = (atype != "mcq") and (_parse_exact_rational(gold) is not None)
+    pred_lenient = extract_answer_lenient(
+        response, answer_type=atype, num_options=num_opts, prefer_numeric=gold_is_num
+    )
+
+    if atype == "mcq":
+        gold_u = gold.upper()
+        strict_ok = (pred_strict == gold_u)
+        lenient_ok = (pred_lenient == gold_u)
+    else:
+        strict_ok = _exact_values_match(pred_strict, accepted)
+        lenient_ok = _exact_values_match(pred_lenient, accepted)
+
+    if truncated:
+        reason = "truncated_in_think"
+    elif lenient_ok:
+        reason = "ok" if strict_ok else "ok_lenient"
+    elif pred_lenient is None:
+        reason = "no_answer"
+    else:
+        reason = "wrong_answer"
+
+    return {
+        "passed": lenient_ok,
+        "strict_passed": strict_ok,
+        "lenient_passed": lenient_ok,
+        "pred_strict": pred_strict,
+        "pred_lenient": pred_lenient,
+        "pred": pred_lenient,
+        "gold": gold,
+        "truncated_in_think": truncated,
+        "category": item.get("subject") or item.get("category") or item["benchmark"],
+        "reason": reason,
+    }
+
+
+def is_incomplete_response(item: dict[str, Any], resp: dict[str, Any], grade: dict[str, Any]) -> bool:
+    """Detect generations that truncated inside <think> or yielded no extractable answer."""
+    if resp.get("error"):
+        return True
+    if grade.get("truncated_in_think"):
+        return True
+    content = resp.get("content") or ""
+    visible, truncated = strip_thinking_blocks(content)
+    if truncated:
+        return True
+    if not visible.strip():
+        return True
+    reason = str(grade.get("reason") or "")
+    if reason in ("no_answer", "no_letter", "no_number", "empty_response", "truncated_in_think"):
+        return True
+    if resp.get("finish_reason") == "length" and not grade.get("passed", False):
+        if grade.get("pred") is None and grade.get("pred_lenient") is None:
+            return True
+    return False
+
+
 def grade_item(item: dict[str, Any], response: str, he_timeout: float = 5.0) -> dict[str, Any]:
+    if item.get("suite") in ("hard", "hard-smoke") or "answer_type" in item:
+        return grade_hard_case(item, response)
     b = item["benchmark"]
     if b == "humaneval":
         return grade_humaneval(item, response, timeout_s=he_timeout)
@@ -1170,24 +1521,99 @@ def _split_think_text(raw_text: str, start_in_think: bool) -> tuple[str, str]:
     return raw_text, ""
 
 
-def _load_bf16_text_model_and_tokenizer(model_path_or_id: str, device: str = "cuda"):
-    """Load exact BF16 Qwen4-35B-A3B text trunk with zero-RAM ShardedMmapPLEEmbedding."""
+def detect_model_arch(model_path_or_id: str, arch_arg: str = "auto") -> str:
+    """Resolve model architecture ('qwen4' | 'inkling2' | 'generic') from explicit flag, config.json, or name."""
+    a = (arch_arg or "auto").strip().lower()
+    if a in ("qwen4", "inkling2"):
+        return a
+    if model_path_or_id:
+        p = Path(model_path_or_id)
+        cfg_path = p / "config.json" if p.is_dir() else None
+        if cfg_path and cfg_path.exists():
+            try:
+                cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+                mtype = str(cfg.get("model_type") or "").lower()
+                archs = " ".join(str(x).lower() for x in (cfg.get("architectures") or []))
+                if "inkling" in mtype or "inkling" in archs:
+                    return "inkling2"
+                if "qwen4" in mtype or "qwen4" in archs:
+                    return "qwen4"
+            except Exception:
+                pass
+        low = model_path_or_id.lower()
+        if "inkling" in low:
+            return "inkling2"
+        if "qwen4" in low or "q4gb10" in low:
+            return "qwen4"
+    return "qwen4"
+
+
+def _apply_chat_template_safe(tok: Any, msgs: list[dict[str, str]], enable_thinking: bool, effort: str, arch: str) -> str:
+    """Apply tokenizer chat template across Qwen4, Inkling-2-Mini, and generic HF models."""
+    if arch == "inkling2":
+        ink_effort = effort if effort not in ("off", "none") else "0.0"
+        for kwargs in (
+            {"tokenize": False, "add_generation_prompt": True, "reasoning_effort": ink_effort},
+            {"tokenize": False, "add_generation_prompt": True, "enable_thinking": enable_thinking},
+            {"tokenize": False, "add_generation_prompt": True},
+        ):
+            try:
+                return tok.apply_chat_template(msgs, **kwargs)
+            except TypeError:
+                continue
+    for kwargs in (
+        {"tokenize": False, "add_generation_prompt": True, "reasoning_effort": effort},
+        {"tokenize": False, "add_generation_prompt": True, "enable_thinking": enable_thinking},
+        {"tokenize": False, "add_generation_prompt": True},
+    ):
+        try:
+            return tok.apply_chat_template(msgs, **kwargs)
+        except TypeError:
+            continue
+    return "\n".join(f"{m['role']}: {m['content']}" for m in msgs) + "\nassistant: "
+
+
+def _load_bf16_text_model_and_tokenizer(model_path_or_id: str, device: str = "cuda", arch: str = "auto"):
+    """Load BF16 text model & tokenizer (Qwen4 ShardedMmapPLE or generic/Inkling-2 AutoModelForCausalLM)."""
     import numpy as np
     import torch
     import torch.nn as nn
     from safetensors import safe_open
-    from transformers import AutoTokenizer
+    from transformers import AutoModelForCausalLM, AutoTokenizer
 
     model_dir = Path(model_path_or_id)
     if not model_dir.exists():
         from huggingface_hub import snapshot_download
-        log(f"Downloading HF snapshot for {model_path_or_id} (skipping visual/audio/mtp shards if unused)...")
+        log(f"Downloading HF snapshot for {model_path_or_id}...")
         model_dir = Path(snapshot_download(model_path_or_id))
+
+    resolved_arch = detect_model_arch(str(model_dir), arch_arg=arch)
 
     tok = AutoTokenizer.from_pretrained(str(model_dir), trust_remote_code=True)
     tok.padding_side = "left"
     if tok.pad_token_id is None:
         tok.pad_token_id = tok.eos_token_id
+
+    if resolved_arch != "qwen4":
+        avail_before = _get_mem_available_gib()
+        if 0.0 <= avail_before < 10.0:
+            raise RuntimeError(
+                f"Refusing to load BF16 {resolved_arch} model with only {avail_before:.2f} GiB MemAvailable "
+                f"(need >= 10.0 GiB)."
+            )
+        log(f"Loading BF16 {resolved_arch} model via AutoModelForCausalLM from {model_dir}...")
+        model = AutoModelForCausalLM.from_pretrained(
+            str(model_dir),
+            torch_dtype=torch.bfloat16,
+            trust_remote_code=True,
+            device_map=device if device == "cuda" else None,
+        )
+        if device != "cuda":
+            model = model.to(device)
+        model.eval()
+        if device == "cuda":
+            torch.cuda.empty_cache()
+        return model, tok
 
     avail_before = _get_mem_available_gib()
     if 0.0 <= avail_before < 75.0:
@@ -1318,6 +1744,9 @@ def run_hf_bf16_generation(
     existing_by_id: dict[str, dict[str, Any]],
     jsonl_fh,
     he_timeout: float,
+    arch: str = "auto",
+    retry_incomplete: bool = False,
+    max_retries: int = 2,
 ) -> list[dict[str, Any]]:
     import torch
 
@@ -1326,28 +1755,31 @@ def run_hf_bf16_generation(
     if not pending:
         return [results_map[it["id"]] for it in items]
 
-    model, tok = _load_bf16_text_model_and_tokenizer(model_path_or_id, device="cuda")
+    resolved_arch = detect_model_arch(model_path_or_id, arch_arg=arch)
+    model, tok = _load_bf16_text_model_and_tokenizer(model_path_or_id, device="cuda", arch=resolved_arch)
     effort = reasoning_effort or ("high" if enable_thinking else "off")
     start_in_think = (effort != "off")
 
-    eos_ids = [248046, 248044]
+    eos_ids: list[int] = []
     if tok.eos_token_id is not None:
         if isinstance(tok.eos_token_id, list):
-            eos_ids = list(dict.fromkeys(tok.eos_token_id + eos_ids))
-        elif tok.eos_token_id not in eos_ids:
-            eos_ids.insert(0, int(tok.eos_token_id))
+            eos_ids.extend(int(x) for x in tok.eos_token_id)
+        else:
+            eos_ids.append(int(tok.eos_token_id))
+    if resolved_arch == "qwen4":
+        for eid in (248046, 248044):
+            if eid not in eos_ids:
+                eos_ids.append(eid)
+    elif resolved_arch == "inkling2":
+        if 200006 not in eos_ids:
+            eos_ids.append(200006)
 
     # Render prompts & group by benchmark + prompt length to minimize padding/tail waste
-    bench_order = {b: i for i, b in enumerate(ALL_BENCHMARKS)}
+    bench_order = {b: i for i, b in enumerate(list(ALL_BENCHMARKS) + list(HARD_DOMAINS))}
     rendered: list[tuple[int, int, dict[str, Any], str]] = []
     for it in pending:
         msgs = build_messages(it)
-        prompt_text = tok.apply_chat_template(
-            msgs,
-            tokenize=False,
-            add_generation_prompt=True,
-            reasoning_effort=effort,
-        )
+        prompt_text = _apply_chat_template_safe(tok, msgs, enable_thinking, effort, resolved_arch)
         tok_len = len(tok.encode(prompt_text, add_special_tokens=False))
         rendered.append((bench_order.get(it["benchmark"], 99), tok_len, it, prompt_text))
     rendered.sort(key=lambda x: (x[0], x[1]))
@@ -1356,76 +1788,92 @@ def run_hf_bf16_generation(
     total_count = len(items)
     t_start = time.perf_counter()
 
+    def _run_batch(batch_items: list[tuple[int, int, dict[str, Any], str]], cur_max_tokens: int) -> list[dict[str, Any]]:
+        prompt_texts = [x[3] for x in batch_items]
+        enc = tok(prompt_texts, return_tensors="pt", padding=True, add_special_tokens=False)
+        input_ids = enc["input_ids"].to("cuda")
+        attn_mask = enc["attention_mask"].to("cuda")
+        in_len = input_ids.shape[1]
+
+        tb0 = time.perf_counter()
+        gen_ids = model.generate(
+            input_ids=input_ids,
+            attention_mask=attn_mask,
+            max_new_tokens=cur_max_tokens,
+            do_sample=False,
+            temperature=None,
+            top_p=None,
+            top_k=None,
+            use_cache=True,
+            eos_token_id=eos_ids if eos_ids else None,
+            pad_token_id=tok.pad_token_id,
+        )
+        torch.cuda.synchronize()
+        tb = time.perf_counter() - tb0
+        gen_cpu = gen_ids[:, in_len:].detach().cpu().tolist()
+        del enc, input_ids, attn_mask, gen_ids
+        torch.cuda.empty_cache()
+
+        batch_recs: list[dict[str, Any]] = []
+        for j, (_bi, orig_plen, it, _pt) in enumerate(batch_items):
+            out_toks = gen_cpu[j]
+            trimmed: list[int] = []
+            hit_eos = False
+            for tid in out_toks:
+                if tid in eos_ids or tid == tok.pad_token_id:
+                    hit_eos = True
+                    break
+                trimmed.append(tid)
+            raw_text = tok.decode(trimmed, skip_special_tokens=False)
+            reasoning_text, content_text = _split_think_text(raw_text, start_in_think)
+            content_clean = re.sub(r"<\|[^|]+\|>", "", content_text)
+            grade = grade_item(it, content_clean if content_clean.strip() else raw_text, he_timeout=he_timeout)
+            batch_recs.append({
+                "id": it["id"],
+                "benchmark": it["benchmark"],
+                "category": it.get("category"),
+                "passed": bool(grade["passed"]),
+                "grade": grade,
+                "content": content_clean,
+                "reasoning_content": reasoning_text,
+                "finish_reason": "stop" if hit_eos else "length",
+                "prompt_tokens": int(orig_plen),
+                "completion_tokens": len(trimmed),
+                "latency_s": round(tb / len(batch_items), 4),
+                "retries": 0,
+                "error": None,
+            })
+        return batch_recs
+
     with torch.inference_mode():
         for b0 in range(0, len(rendered), batch_size):
             batch = rendered[b0 : b0 + batch_size]
-            prompt_texts = [x[3] for x in batch]
-            enc = tok(prompt_texts, return_tensors="pt", padding=True, add_special_tokens=False)
-            input_ids = enc["input_ids"].to("cuda")
-            attn_mask = enc["attention_mask"].to("cuda")
-            in_len = input_ids.shape[1]
-
             tb0 = time.perf_counter()
-            gen_ids = model.generate(
-                input_ids=input_ids,
-                attention_mask=attn_mask,
-                max_new_tokens=max_tokens,
-                do_sample=False,
-                temperature=None,
-                top_p=None,
-                top_k=None,
-                use_cache=True,
-                eos_token_id=eos_ids,
-                pad_token_id=tok.pad_token_id,
-            )
-            torch.cuda.synchronize()
-            tb = time.perf_counter() - tb0
-            gen_cpu = gen_ids[:, in_len:].detach().cpu().tolist()
-            del enc, input_ids, attn_mask, gen_ids
-            torch.cuda.empty_cache()
-
-            for j, (_bi, orig_plen, it, _pt) in enumerate(batch):
-                out_toks = gen_cpu[j]
-                # Trim at first EOS/PAD token
-                trimmed: list[int] = []
-                hit_eos = False
-                for tid in out_toks:
-                    if tid in eos_ids or tid == tok.pad_token_id:
-                        hit_eos = True
-                        break
-                    trimmed.append(tid)
-                raw_text = tok.decode(trimmed, skip_special_tokens=False)
-                reasoning_text, content_text = _split_think_text(raw_text, start_in_think)
-                # Strip any residual special tokens in visible content
-                content_clean = re.sub(r"<\|[^|]+\|>", "", content_text)
-                grade = grade_item(it, content_clean, he_timeout=he_timeout)
-                rec = {
-                    "id": it["id"],
-                    "benchmark": it["benchmark"],
-                    "category": it.get("category"),
-                    "passed": bool(grade["passed"]),
-                    "grade": grade,
-                    "content": content_clean,
-                    "reasoning_content": reasoning_text,
-                    "finish_reason": "stop" if hit_eos else "length",
-                    "prompt_tokens": int(orig_plen),
-                    "completion_tokens": len(trimmed),
-                    "latency_s": round(tb / len(batch), 4),
-                    "error": None,
-                }
+            recs = _run_batch(batch, max_tokens)
+            for item_tuple, rec in zip(batch, recs):
+                it = item_tuple[2]
+                if retry_incomplete and max_retries > 0:
+                    for attempt in range(1, max_retries + 1):
+                        if not is_incomplete_response(it, rec, rec["grade"]):
+                            break
+                        retry_max_toks = min(max_tokens * (2 ** attempt), 8192)
+                        retry_rec = _run_batch([item_tuple], retry_max_toks)[0]
+                        retry_rec["retries"] = attempt
+                        rec = retry_rec
                 results_map[it["id"]] = rec
                 if jsonl_fh is not None:
                     jsonl_fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
             if jsonl_fh is not None:
                 jsonl_fh.flush()
 
+            tb = time.perf_counter() - tb0
             done_count += len(batch)
             elapsed = time.perf_counter() - t_start
             comp_sum = sum(results_map[x[2]["id"]]["completion_tokens"] for x in batch)
             avail_gib = _get_mem_available_gib()
             b_name = batch[0][2]["benchmark"]
             log(
-                f"  [BF16:{b_name}] {done_count}/{total_count} done "
+                f"  [BF16:{resolved_arch}:{b_name}] {done_count}/{total_count} done "
                 f"(batch={len(batch)}, {comp_sum} tok in {tb:.1f}s = {comp_sum / max(tb, 1e-6):.1f} tok/s, "
                 f"avail={avail_gib:.1f} GiB, elapsed={elapsed:.0f}s)"
             )
@@ -1513,6 +1961,18 @@ def aggregate_benchmark_results(
         summary["inst_strict_total"] = len(i_strict_all)
         summary["inst_strict_pct"] = round(100.0 * sum(i_strict_all) / len(i_strict_all), 2) if i_strict_all else 0.0
         summary["inst_loose_pct"] = round(100.0 * sum(i_loose_all) / len(i_loose_all), 2) if i_loose_all else 0.0
+
+    if any("strict_passed" in (r.get("grade") or {}) for r in records):
+        n_strict = sum(1 for r in records if (r.get("grade") or {}).get("strict_passed"))
+        n_lenient = sum(1 for r in records if (r.get("grade") or {}).get("lenient_passed"))
+        n_trunc = sum(1 for r in records if (r.get("grade") or {}).get("truncated_in_think"))
+        n_retried = sum(1 for r in records if int(r.get("retries") or 0) > 0)
+        summary["strict_passed"] = n_strict
+        summary["strict_pct"] = round(100.0 * n_strict / n, 2) if n else 0.0
+        summary["lenient_passed"] = n_lenient
+        summary["lenient_pct"] = round(100.0 * n_lenient / n, 2) if n else 0.0
+        summary["truncated_in_think"] = n_trunc
+        summary["retried"] = n_retried
 
     return summary
 
@@ -1679,14 +2139,97 @@ def _compute_spec_delta(h_before: dict[str, Any], h_after: dict[str, Any]) -> di
     }
 
 
-def run_evaluation(args: argparse.Namespace) -> int:
-    datasets_dir = Path(args.datasets_dir)
-    manifest = prepare_datasets(datasets_dir, seed=args.seed)
+def eval_single_item_with_retry(
+    item: dict[str, Any],
+    call_fn,
+    max_tokens: int,
+    temperature: float,
+    retry_incomplete: bool,
+    max_retries: int,
+    he_timeout: float,
+) -> dict[str, Any]:
+    """Evaluate one item with optional ds4-style --retry-incomplete recovery."""
+    attempts = 1 + (max(0, int(max_retries)) if retry_incomplete else 0)
+    last_resp: dict[str, Any] = {}
+    last_grade: dict[str, Any] = {"passed": False, "reason": "no_attempt"}
+    retries_used = 0
+    for attempt in range(attempts):
+        cur_max = min(max_tokens * (2 ** attempt), 8192)
+        cur_temp = temperature if attempt == 0 else (temperature if temperature > 0.0 else 0.2)
+        resp = call_fn(cur_max, cur_temp, attempt)
+        if resp.get("error"):
+            grade = {"passed": False, "reason": "http_error", "error": resp["error"]}
+        else:
+            raw_content = resp.get("content") or ""
+            # If server split reasoning_content and left content empty while truncating, preserve signal
+            if not raw_content.strip() and resp.get("reasoning_content"):
+                raw_content = "<think>" + str(resp["reasoning_content"])
+            grade = grade_item(item, raw_content, he_timeout=he_timeout)
+        last_resp = resp
+        last_grade = grade
+        retries_used = attempt
+        if not retry_incomplete or not is_incomplete_response(item, resp, grade):
+            break
 
-    benchmarks = [b.strip() for b in args.benchmarks.split(",") if b.strip()]
-    for b in benchmarks:
-        if b not in ALL_BENCHMARKS:
-            raise ValueError(f"Unknown benchmark '{b}'. Valid: {ALL_BENCHMARKS}")
+    return {
+        "id": item["id"],
+        "benchmark": item["benchmark"],
+        "category": item.get("category"),
+        "passed": bool(last_grade["passed"]),
+        "grade": last_grade,
+        "content": last_resp.get("content") or "",
+        "reasoning_content": last_resp.get("reasoning_content") or "",
+        "finish_reason": last_resp.get("finish_reason") or "",
+        "prompt_tokens": int(last_resp.get("prompt_tokens") or 0),
+        "completion_tokens": int(last_resp.get("completion_tokens") or 0),
+        "latency_s": round(float(last_resp.get("latency_s") or 0.0), 4),
+        "retries": retries_used,
+        "error": last_resp.get("error"),
+    }
+
+
+def run_evaluation(args: argparse.Namespace) -> int:
+    suite = (getattr(args, "suite", "default") or "default").strip().lower()
+    if suite not in SUPPORTED_SUITES:
+        raise ValueError(f"Unknown --suite '{suite}'. Valid: {SUPPORTED_SUITES}")
+    is_hard_suite = suite in ("hard", "hard-smoke")
+
+    datasets_dir = Path(args.datasets_dir)
+    hard_meta: dict[str, Any] | None = None
+    hard_items_by_domain: dict[str, list[dict[str, Any]]] = {}
+    manifest: dict[str, Any] = {"datasets": {}}
+
+    if is_hard_suite:
+        default_bench_str = ",".join(ALL_BENCHMARKS)
+        if args.benchmarks and args.benchmarks.strip() != default_bench_str:
+            benchmarks = [b.strip() for b in args.benchmarks.split(",") if b.strip()]
+        else:
+            benchmarks = list(HARD_DOMAINS)
+        for b in benchmarks:
+            if b not in HARD_DOMAINS:
+                raise ValueError(f"Unknown hard-suite domain '{b}'. Valid: {HARD_DOMAINS}")
+        hard_cases_path = Path(getattr(args, "hard_cases_file", str(DEFAULT_HARD_CASES_PATH)))
+        hard_meta, hard_items_by_domain = load_hard_suite_items(
+            cases_path=hard_cases_path,
+            smoke_only=(suite == "hard-smoke"),
+            domains=benchmarks,
+            limit=args.limit,
+        )
+        manifest["datasets"] = {
+            b: {
+                "file": hard_meta["file"],
+                "count": len(hard_items_by_domain[b]),
+                "sha256": hard_meta["sha256"],
+                "source": f"local:{hard_meta['name']}:{suite}",
+            }
+            for b in benchmarks
+        }
+    else:
+        manifest = prepare_datasets(datasets_dir, seed=args.seed)
+        benchmarks = [b.strip() for b in args.benchmarks.split(",") if b.strip()]
+        for b in benchmarks:
+            if b not in ALL_BENCHMARKS:
+                raise ValueError(f"Unknown benchmark '{b}'. Valid: {ALL_BENCHMARKS}")
 
     steering_obj: dict[str, Any] | None = None
     if args.steering_json:
@@ -1721,12 +2264,15 @@ def run_evaluation(args: argparse.Namespace) -> int:
     model_name = args.model or (
         Path(args.hf_bf16_model).name if args.hf_bf16_model else fetch_server_model_id(args.server_url)
     )
+    resolved_arch = detect_model_arch(args.hf_bf16_model or model_name, arch_arg=getattr(args, "arch", "auto"))
 
     if backend_name == "openai_http":
         health_before = fetch_server_health(args.server_url)
         if health_before:
+            if getattr(args, "arch", "auto") == "auto" and health_before.get("model"):
+                resolved_arch = detect_model_arch(str(health_before.get("model")), arch_arg="auto")
             log(
-                f"Server /health: model={health_before.get('model')} kv_nvfp4={health_before.get('kv_nvfp4')} "
+                f"Server /health: model={health_before.get('model')} arch={resolved_arch} kv_nvfp4={health_before.get('kv_nvfp4')} "
                 f"gdn_state_bf16={health_before.get('gdn_state_bf16')} dflash2={health_before.get('dflash2')} "
                 f"dflash2_tree={health_before.get('dflash2_tree')} lazy_graph_captures={health_before.get('lazy_graph_captures')} "
                 f"steering_vectors={health_before.get('steering_vectors')}"
@@ -1744,13 +2290,21 @@ def run_evaluation(args: argparse.Namespace) -> int:
             bk, cnt_s = tok_spec.split(":", 1)
             strat_counts[bk.strip()] = int(cnt_s.strip())
 
+    def _get_items_for_bench(b: str) -> list[dict[str, Any]]:
+        if is_hard_suite:
+            return list(hard_items_by_domain[b])
+        cap = strat_counts.get(b, args.limit)
+        return load_benchmark_items(
+            datasets_dir, b, limit=cap, stratified=(b in strat_counts), seed=args.seed
+        )
+
     rex_ctx = None
     board = None
     if getattr(args, "rex", False) or getattr(args, "board_dir", ""):
         from tools.rex_board import RexBoardContext
 
         bdir = Path(args.board_dir) if getattr(args, "board_dir", "") else (
-            (Path(args.out_summary).parent if args.out_summary else Path("/tmp/sparkles_eval_board"))
+            (Path(args.out_summary).parent if args.out_summary else Path(tempfile.gettempdir()) / "sparkles_eval_board")
             / "rex_board"
         )
         run_label = args.label or model_name
@@ -1769,30 +2323,29 @@ def run_evaluation(args: argparse.Namespace) -> int:
             state="RUNNING",
             done=0,
             total=len(benchmarks),
-            kpis={"backend": backend_name, "effort": reasoning_effort},
+            kpis={"backend": backend_name, "arch": resolved_arch, "suite": suite, "effort": reasoning_effort},
         )
         for b in benchmarks:
             board.emit_row(b, b, done=0, total=1, badge="PENDING")
 
     eval_ok = False
+    retry_incomplete = bool(getattr(args, "retry_incomplete", False))
+    max_retries = int(getattr(args, "max_retries", 2))
     try:
         if backend_name == "hf_bf16":
             # Load model once across all requested benchmarks
             all_items: list[dict[str, Any]] = []
             by_bench_items: dict[str, list[dict[str, Any]]] = {}
             for b in benchmarks:
-                cap = strat_counts.get(b, args.limit)
-                b_items = load_benchmark_items(
-                    datasets_dir, b, limit=cap, stratified=(b in strat_counts), seed=args.seed
-                )
+                b_items = _get_items_for_bench(b)
                 by_bench_items[b] = b_items
                 all_items.extend(b_items)
                 if board is not None:
                     board.emit_row(b, b, done=0, total=len(b_items), badge="PENDING")
             if board is not None:
                 board.emit_header(done=len(existing_by_id), total=len(all_items), state="RUNNING")
-                board.emit_stream(f"Loading BF16 model {args.hf_bf16_model} for {len(all_items)} items...", kind="log", state="RUNNING")
-            log(f"Running BF16 PyTorch eval on {len(all_items)} items across {benchmarks} (batch_size={args.batch_size}, effort={reasoning_effort})...")
+                board.emit_stream(f"Loading BF16 model {args.hf_bf16_model} ({resolved_arch}) for {len(all_items)} items...", kind="log", state="RUNNING")
+            log(f"Running BF16 PyTorch eval ({resolved_arch}, suite={suite}) on {len(all_items)} items across {benchmarks} (batch_size={args.batch_size}, effort={reasoning_effort})...")
             t0 = time.perf_counter()
             all_recs = run_hf_bf16_generation(
                 items=all_items,
@@ -1804,6 +2357,9 @@ def run_evaluation(args: argparse.Namespace) -> int:
                 existing_by_id=existing_by_id,
                 jsonl_fh=jsonl_fh,
                 he_timeout=args.humaneval_timeout,
+                arch=resolved_arch,
+                retry_incomplete=retry_incomplete,
+                max_retries=max_retries,
             )
             wall_all = time.perf_counter() - t0
             recs_by_id = {r["id"]: r for r in all_recs}
@@ -1819,10 +2375,7 @@ def run_evaluation(args: argparse.Namespace) -> int:
             grand_total = 0
             per_bench_items: dict[str, list[dict[str, Any]]] = {}
             for b in benchmarks:
-                cap = strat_counts.get(b, args.limit)
-                b_items = load_benchmark_items(
-                    datasets_dir, b, limit=cap, stratified=(b in strat_counts), seed=args.seed
-                )
+                b_items = _get_items_for_bench(b)
                 per_bench_items[b] = b_items
                 grand_total += len(b_items)
                 if board is not None:
@@ -1838,8 +2391,9 @@ def run_evaluation(args: argparse.Namespace) -> int:
                 items = per_bench_items[b]
                 pending = [it for it in items if it["id"] not in existing_by_id]
                 log(
-                    f"Running [{b}] ({len(items)} items, {len(pending)} pending, "
-                    f"concurrency={args.concurrency}, effort={reasoning_effort}, max_tokens={args.max_tokens})..."
+                    f"Running [{b}] (suite={suite}, {len(items)} items, {len(pending)} pending, "
+                    f"concurrency={args.concurrency}, effort={reasoning_effort}, max_tokens={args.max_tokens}, "
+                    f"retry_incomplete={retry_incomplete})..."
                 )
                 if board is not None:
                     board.emit_stream(f"[{b}] Starting {len(pending)}/{len(items)} items (c={args.concurrency})", kind="log", state="RUNNING")
@@ -1850,34 +2404,28 @@ def run_evaluation(args: argparse.Namespace) -> int:
 
                 def _eval_one(it: dict[str, Any]) -> dict[str, Any]:
                     msgs = build_messages(it)
-                    payload = build_openai_payload(
-                        messages=msgs,
-                        model=model_name,
+
+                    def _call(cur_max: int, cur_temp: float, _attempt: int) -> dict[str, Any]:
+                        payload = build_openai_payload(
+                            messages=msgs,
+                            model=model_name,
+                            max_tokens=cur_max,
+                            temperature=cur_temp,
+                            enable_thinking=enable_thinking,
+                            reasoning_effort=reasoning_effort,
+                            steering_obj=steering_obj,
+                        )
+                        return call_openai_chat(args.server_url, payload, timeout=args.request_timeout)
+
+                    return eval_single_item_with_retry(
+                        item=it,
+                        call_fn=_call,
                         max_tokens=args.max_tokens,
                         temperature=args.temperature,
-                        enable_thinking=enable_thinking,
-                        reasoning_effort=reasoning_effort,
-                        steering_obj=steering_obj,
+                        retry_incomplete=retry_incomplete,
+                        max_retries=max_retries,
+                        he_timeout=args.humaneval_timeout,
                     )
-                    resp = call_openai_chat(args.server_url, payload, timeout=args.request_timeout)
-                    if resp["error"]:
-                        grade = {"passed": False, "reason": "http_error", "error": resp["error"]}
-                    else:
-                        grade = grade_item(it, resp["content"], he_timeout=args.humaneval_timeout)
-                    return {
-                        "id": it["id"],
-                        "benchmark": it["benchmark"],
-                        "category": it.get("category"),
-                        "passed": bool(grade["passed"]),
-                        "grade": grade,
-                        "content": resp["content"],
-                        "reasoning_content": resp["reasoning_content"],
-                        "finish_reason": resp["finish_reason"],
-                        "prompt_tokens": resp["prompt_tokens"],
-                        "completion_tokens": resp["completion_tokens"],
-                        "latency_s": round(resp["latency_s"], 4),
-                        "error": resp["error"],
-                    }
 
                 done = len(results_map)
                 comp_toks_b = sum(int(r.get("completion_tokens") or 0) for r in results_map.values())
@@ -1959,6 +2507,8 @@ def run_evaluation(args: argparse.Namespace) -> int:
     summary_doc = {
         "schema_version": 1,
         "label": args.label or model_name,
+        "arch": resolved_arch,
+        "suite": suite,
         "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "git_commit": _git_short_rev(),
         "backend": backend_name,
@@ -1969,6 +2519,8 @@ def run_evaluation(args: argparse.Namespace) -> int:
             "temperature": args.temperature,
             "max_tokens": args.max_tokens,
             "concurrency": args.concurrency if backend_name == "openai_http" else args.batch_size,
+            "retry_incomplete": retry_incomplete,
+            "max_retries": max_retries if retry_incomplete else 0,
             "steering": steering_obj,
             "seed": args.seed,
         },
@@ -2147,6 +2699,108 @@ def run_self_tests() -> int:
         str(pl),
     )
 
+    # 8. Curated Hard Capability Suite (tests/eval_cases_hard.json) full validation
+    check("hard_cases_file_exists", DEFAULT_HARD_CASES_PATH.exists(), str(DEFAULT_HARD_CASES_PATH))
+    hard_meta, hard_by_dom = load_hard_suite_items(DEFAULT_HARD_CASES_PATH, smoke_only=False)
+    smoke_meta, smoke_by_dom = load_hard_suite_items(DEFAULT_HARD_CASES_PATH, smoke_only=True)
+    all_hard = [it for dom in HARD_DOMAINS for it in hard_by_dom[dom]]
+    all_smoke = [it for dom in HARD_DOMAINS for it in smoke_by_dom[dom]]
+    check("hard_total_32", len(all_hard) == 32 and hard_meta["count"] == 32, f"got {len(all_hard)}")
+    check("hard_smoke_12", len(all_smoke) == 12 and smoke_meta["count"] == 12, f"got {len(all_smoke)}")
+    check("hard_unique_ids", len({it["id"] for it in all_hard}) == 32)
+    for dom in HARD_DOMAINS:
+        check(f"hard_dom_{dom}_8", len(hard_by_dom[dom]) == 8, f"{dom}: {len(hard_by_dom[dom])}")
+        check(f"hard_smoke_{dom}_3", len(smoke_by_dom[dom]) == 3, f"{dom}: {len(smoke_by_dom[dom])}")
+    for it in all_hard:
+        check(f"hard_q_nonempty_{it['id']}", bool(str(it.get("question", "")).strip()))
+        msgs = build_messages(it)
+        check(f"hard_msgs_{it['id']}", len(msgs) == 1 and msgs[0]["role"] == "user")
+        if it["answer_type"] == "mcq":
+            opts = it.get("options") or []
+            valid_letters = set("ABCDEFGHIJ"[: len(opts)])
+            ans = str(it["answer"]).strip().upper()
+            check(f"hard_mcq_valid_{it['id']}", len(opts) >= 4 and ans in valid_letters, f"{it['id']} ans={ans}")
+            g_ok = grade_item(it, f"<think>Eliminating options...</think>\nFINAL ANSWER: ({ans})")
+            check(f"hard_mcq_grade_ok_{it['id']}", g_ok["passed"] and g_ok["strict_passed"], str(g_ok))
+        else:
+            ans = str(it["answer"]).strip()
+            check(f"hard_exact_nonempty_{it['id']}", bool(ans))
+            g_ok = grade_item(it, f"<think>Working out solution...</think>\nFINAL ANSWER: {ans}")
+            check(f"hard_exact_grade_ok_{it['id']}", g_ok["passed"] and g_ok["strict_passed"], str(g_ok))
+
+    # 9. ds4-style post-</think> strict & lenient extraction edge cases
+    # 9a. Wrong answer inside <think>, correct answer after </think>
+    mcq_sample = hard_by_dom["mmlu_pro"][0]  # answer = "D"
+    resp_distractor = "<think>First guess: The answer is (A). Wait, let me recompute invariant mass...</think>\nFINAL ANSWER: (D)"
+    check("think_distractor_strict", extract_answer_strict(resp_distractor, "mcq", 10) == "D")
+    check("think_distractor_lenient", extract_answer_lenient(resp_distractor, "mcq", 10) == "D")
+    # 9b. Truncated inside <think> without </think> -> must NOT extract anything
+    resp_trunc = "<think>Let me work through this... The answer is (D) maybe..."
+    check("think_truncated_strict_none", extract_answer_strict(resp_trunc, "mcq", 10) is None)
+    check("think_truncated_lenient_none", extract_answer_lenient(resp_trunc, "mcq", 10) is None)
+    g_trunc = grade_hard_case(mcq_sample, resp_trunc)
+    check("think_truncated_flagged", (not g_trunc["passed"]) and g_trunc["truncated_in_think"] is True and g_trunc["reason"] == "truncated_in_think", str(g_trunc))
+    # 9c. Fraction equivalence (\boxed{\frac{65}{8}} and decimal 8.125 match 65/8)
+    frac_item = [it for it in hard_by_dom["olympiad_math"] if it["id"] == "hard_math_06"][0]
+    g_frac_latex = grade_hard_case(frac_item, r"<think>s=21, K=84</think>Therefore \boxed{\frac{65}{8}}.")
+    check("hard_frac_latex", g_frac_latex["passed"] and g_frac_latex["strict_passed"], str(g_frac_latex))
+    g_frac_dec = grade_hard_case(frac_item, "<think>computing...</think>\nFINAL ANSWER: 8.125")
+    check("hard_frac_decimal", g_frac_dec["passed"] and g_frac_dec["strict_passed"], str(g_frac_dec))
+    # 9d. Strict rejects bare prose while lenient recovers final word
+    reason_item = [it for it in hard_by_dom["livebench_reasoning"] if it["id"] == "hard_reason_02"][0]  # Elena
+    g_bare = grade_hard_case(reason_item, "<think>Hugo Iris Gabe Elena Farah</think>\nSeat 4 is occupied by Elena.")
+    check("hard_strict_vs_lenient", (not g_bare["strict_passed"]) and g_bare["lenient_passed"] and g_bare["passed"], str(g_bare))
+
+    # 10. --retry-incomplete recovery logic
+    attempt_log: list[tuple[int, float, int]] = []
+
+    def _mock_retry_call(cur_max: int, cur_temp: float, attempt: int) -> dict[str, Any]:
+        attempt_log.append((cur_max, cur_temp, attempt))
+        if attempt == 0:
+            return {
+                "content": "",
+                "reasoning_content": "Still thinking and hit max tokens...",
+                "finish_reason": "length",
+                "prompt_tokens": 50,
+                "completion_tokens": cur_max,
+                "latency_s": 0.1,
+                "error": None,
+            }
+        return {
+            "content": "FINAL ANSWER: (D)",
+            "reasoning_content": "Concise reasoning.",
+            "finish_reason": "stop",
+            "prompt_tokens": 50,
+            "completion_tokens": 32,
+            "latency_s": 0.1,
+            "error": None,
+        }
+
+    rec_retry = eval_single_item_with_retry(
+        item=mcq_sample,
+        call_fn=_mock_retry_call,
+        max_tokens=512,
+        temperature=0.0,
+        retry_incomplete=True,
+        max_retries=2,
+        he_timeout=5.0,
+    )
+    check(
+        "retry_incomplete_recovers",
+        rec_retry["passed"]
+        and rec_retry["retries"] == 1
+        and len(attempt_log) == 2
+        and attempt_log[0][0] == 512
+        and attempt_log[1][0] == 1024,
+        f"rec={rec_retry} log={attempt_log}",
+    )
+
+    # 11. Multi-arch detection (qwen4 & inkling2)
+    check("arch_explicit_ink2", detect_model_arch("foo", "inkling2") == "inkling2")
+    check("arch_explicit_qwen4", detect_model_arch("foo", "qwen4") == "qwen4")
+    check("arch_auto_ink2", detect_model_arch("models/Inkling-2-Mini", "auto") == "inkling2")
+    check("arch_auto_qwen4", detect_model_arch("models/qwen4_recipe_b_plus_h2.q4gb10", "auto") == "qwen4")
+
     print(f"SELF-TEST PASS: {passed}/{total} checks passed (0 failures).")
     return 0
 
@@ -2161,13 +2815,16 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
     # Evaluation backend
     ap.add_argument("--server-url", type=str, default="", help="OpenAI-compatible server base URL (e.g. http://127.0.0.1:8000)")
-    ap.add_argument("--hf-bf16-model", type=str, default="", help="Local dir or HF repo ID for BF16 Qwen4-35B-A3B")
+    ap.add_argument("--hf-bf16-model", type=str, default="", help="Local dir or HF repo ID for BF16 PyTorch model (Qwen4 or Inkling-2-Mini)")
+    ap.add_argument("--arch", type=str, choices=SUPPORTED_ARCHES, default="auto", help="Model architecture metadata/loader hint (auto|qwen4|inkling2)")
     ap.add_argument("--model", type=str, default="", help="Override model ID in OpenAI requests")
     ap.add_argument("--label", type=str, default="", help="Human-readable run label saved in summary JSON")
 
     # Evaluation parameters
-    ap.add_argument("--benchmarks", type=str, default=",".join(ALL_BENCHMARKS), help="Comma-separated benchmarks")
-    ap.add_argument("--limit", type=int, default=0, help="Optional per-benchmark item cap (0 = full frozen pack)")
+    ap.add_argument("--suite", type=str, choices=SUPPORTED_SUITES, default="default", help="Evaluation suite: default (HF 4-pack), hard (32 local curated cases), hard-smoke (12 local smoke cases)")
+    ap.add_argument("--hard-cases-file", type=str, default=str(DEFAULT_HARD_CASES_PATH), help="Path to local curated hard cases JSON (default: tests/eval_cases_hard.json)")
+    ap.add_argument("--benchmarks", type=str, default=",".join(ALL_BENCHMARKS), help="Comma-separated benchmarks (or hard-suite domains when --suite hard|hard-smoke)")
+    ap.add_argument("--limit", type=int, default=0, help="Optional per-benchmark item cap (0 = full pack)")
     ap.add_argument("--stratified-counts", type=str, default="", help="Optional stratified per-benchmark counts (e.g. humaneval:164,gsm8k:100,mmlu_pro:140,ifeval:100)")
     ap.add_argument("--concurrency", type=int, default=16, help="Concurrent HTTP requests for OpenAI server backend")
     ap.add_argument("--batch-size", type=int, default=16, help="Batch size for HF BF16 PyTorch backend")
@@ -2175,6 +2832,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--reasoning-effort", type=str, default="", help="Explicit reasoning effort (off|low|medium|high)")
     ap.add_argument("--max-tokens", type=int, default=1024, help="Max completion tokens per question")
     ap.add_argument("--temperature", type=float, default=0.0, help="Sampling temperature (default: 0.0 greedy)")
+    ap.add_argument("--retry-incomplete", action="store_true", help="Retry items that truncate inside <think> or produce no extractable answer")
+    ap.add_argument("--max-retries", type=int, default=2, help="Max retry attempts per incomplete item when --retry-incomplete is set (default: 2)")
     ap.add_argument("--steering-json", type=str, default="", help="Optional JSON object passed as extra_body.steering")
     ap.add_argument("--request-timeout", type=float, default=600.0, help="Per-request HTTP timeout in seconds")
     ap.add_argument("--humaneval-timeout", type=float, default=5.0, help="Per-problem HumanEval subprocess timeout (s)")

@@ -58,7 +58,7 @@ When `tools/collect_hessian.py` is absent, `extract.py` uses its built-in sharde
 
 ### Local GB10 extraction
 
-Pass `--gpu-lock` on DGX Spark GB10 so `extract.py` acquires a lease through `/tmp/sparkles_gpu_ctl.py`:
+Pass `--gpu-lock` on DGX Spark GB10 when `SPARKLES_GPU_CTL` points to a GPU lease coordinator script:
 
 ```bash
 .venv-ref/bin/python -m tools.svec_lab.extract \

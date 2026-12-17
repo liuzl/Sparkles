@@ -48,7 +48,7 @@ AWQ is a calibration method, not one unique binary format; group size and zero r
 
 E2M1 uses bit3 for sign, bits2:1 for exponent and bit0 for mantissa. Codes `0..7` are `[0, .5, 1, 1.5, 2, 3, 4, 6]`; `8..15` negate them, including negative zero. There are no infinity/NaN encodings in E2M1. NVFP4's positive scale uses the positive E4M3 code space: zero `0x00`, one `0x38`, maximum finite 448 at `0x7e`; never emit NaN `0x7f` or a set sign bit. UE8M0's finite scale code `e` represents `2^(e-127)` for `0..254`; `255` is NaN, and it has no zero scale code. Represent an all-zero MX block using zero data codes with an arbitrary finite scale.
 
-NVIDIA describes the two-level NVFP4 scaling and its purpose in [Introducing NVFP4](https://developer.nvidia.com/blog/introducing-nvfp4-for-efficient-and-accurate-low-precision-inference/). Its accuracy examples concern other models, not Qwen4. The local [CUDA FP4 conversion header](/usr/local/cuda/include/cuda_fp4.hpp:245) confirms adjacent-element low/high-nibble packing and native conversion. This differs from ds4's GGML MXFP4 arrangement, where one byte's low nibble represents element `j` and high nibble `j+16`.
+NVIDIA describes the two-level NVFP4 scaling and its purpose in [Introducing NVFP4](https://developer.nvidia.com/blog/introducing-nvfp4-for-efficient-and-accurate-low-precision-inference/). Its accuracy examples concern other models, not Qwen4. The CUDA FP4 conversion header (`cuda_fp4.hpp:245`) confirms adjacent-element low/high-nibble packing and native conversion. This differs from ds4's GGML MXFP4 arrangement, where one byte's low nibble represents element `j` and high nibble `j+16`.
 
 ### 1.3 Decode cost: native conversion, not a software codebook
 

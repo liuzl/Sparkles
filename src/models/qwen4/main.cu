@@ -12,10 +12,163 @@
 #include <sys/stat.h>
 #include <algorithm>
 #include <chrono>
+#include <cmath>
+#include <cstdio>
 #include <fstream>
+#include <limits>
 #include <sstream>
 #include <string>
+#include <utility>
 #include <vector>
+
+struct LogprobStepRecord {
+    uint32_t step = 0u;
+    int32_t  chosen_id = 0;
+    double   chosen_logprob = 0.0;
+    std::vector<std::pair<int32_t, double>> top_k;
+};
+
+static std::string json_escape_str(const std::string& s) {
+    std::string out;
+    out.reserve(s.size() + 8u);
+    for (unsigned char c : s) {
+        switch (c) {
+            case '"':  out += "\\\""; break;
+            case '\\': out += "\\\\"; break;
+            case '\b': out += "\\b";  break;
+            case '\f': out += "\\f";  break;
+            case '\n': out += "\\n";  break;
+            case '\r': out += "\\r";  break;
+            case '\t': out += "\\t";  break;
+            default:
+                if (c < 0x20u) {
+                    char buf[8];
+                    snprintf(buf, sizeof(buf), "\\u%04x", (unsigned int)c);
+                    out += buf;
+                } else {
+                    out.push_back((char)c);
+                }
+                break;
+        }
+    }
+    return out;
+}
+
+static LogprobStepRecord compute_step_logprobs(
+    uint32_t step,
+    const float* logits,
+    uint32_t vocab_size,
+    int32_t chosen_id,
+    uint32_t top_k)
+{
+    LogprobStepRecord rec;
+    rec.step = step;
+    rec.chosen_id = chosen_id;
+    const uint32_t k = std::min(std::max(1u, top_k), vocab_size);
+
+    double max_v = -std::numeric_limits<double>::infinity();
+    for (uint32_t i = 0u; i < vocab_size; ++i) {
+        const double v = (double)logits[i];
+        if (std::isfinite(v) && v > max_v) max_v = v;
+    }
+    double sum_exp = 0.0;
+    if (std::isfinite(max_v)) {
+        for (uint32_t i = 0u; i < vocab_size; ++i) {
+            const double v = (double)logits[i];
+            if (std::isfinite(v)) sum_exp += std::exp(v - max_v);
+        }
+    }
+    const double lse = (sum_exp > 0.0 && std::isfinite(max_v))
+        ? (max_v + std::log(sum_exp))
+        : 0.0;
+
+    auto safe_lp = [](double v) -> double {
+        return std::isfinite(v) ? v : -1e9;
+    };
+
+    if (chosen_id >= 0 && (uint32_t)chosen_id < vocab_size && std::isfinite(logits[chosen_id])) {
+        rec.chosen_logprob = safe_lp((double)logits[chosen_id] - lse);
+    } else {
+        rec.chosen_logprob = -1e9;
+    }
+
+    std::vector<std::pair<float, int32_t>> best;
+    best.reserve(k);
+    size_t worst_idx = 0u;
+    auto is_better = [](const std::pair<float, int32_t>& a, const std::pair<float, int32_t>& b) -> bool {
+        if (a.first != b.first) return a.first > b.first;
+        return a.second < b.second;
+    };
+    for (uint32_t i = 0u; i < vocab_size; ++i) {
+        const float x = logits[i];
+        if (!std::isfinite(x)) continue;
+        const std::pair<float, int32_t> cand{x, (int32_t)i};
+        if (best.size() < k) {
+            best.push_back(cand);
+            if (best.size() == k) {
+                worst_idx = 0u;
+                for (size_t j = 1u; j < best.size(); ++j) {
+                    if (is_better(best[worst_idx], best[j])) worst_idx = j;
+                }
+            }
+        } else if (is_better(cand, best[worst_idx])) {
+            best[worst_idx] = cand;
+            worst_idx = 0u;
+            for (size_t j = 1u; j < best.size(); ++j) {
+                if (is_better(best[worst_idx], best[j])) worst_idx = j;
+            }
+        }
+    }
+    std::sort(best.begin(), best.end(), is_better);
+    rec.top_k.reserve(best.size());
+    for (const auto& kv : best) {
+        rec.top_k.emplace_back(kv.second, safe_lp((double)kv.first - lse));
+    }
+    return rec;
+}
+
+static bool write_logprobs_json(
+    const char* path,
+    const char* arch,
+    uint32_t top_k,
+    const std::vector<int32_t>& prompt_tokens,
+    const std::vector<int32_t>& generated_tokens,
+    const std::string& generated_text,
+    const std::vector<LogprobStepRecord>& steps)
+{
+    FILE* fp = fopen(path, "w");
+    if (!fp) return false;
+    fprintf(fp, "{\n");
+    fprintf(fp, "  \"schema_version\": 1,\n");
+    fprintf(fp, "  \"arch\": \"%s\",\n", arch);
+    fprintf(fp, "  \"top_k\": %u,\n", top_k);
+    fprintf(fp, "  \"prompt_token_ids\": [");
+    for (size_t i = 0u; i < prompt_tokens.size(); ++i) {
+        fprintf(fp, "%s%d", i ? ", " : "", prompt_tokens[i]);
+    }
+    fprintf(fp, "],\n");
+    fprintf(fp, "  \"generated_token_ids\": [");
+    for (size_t i = 0u; i < generated_tokens.size(); ++i) {
+        fprintf(fp, "%s%d", i ? ", " : "", generated_tokens[i]);
+    }
+    fprintf(fp, "],\n");
+    fprintf(fp, "  \"generated_text\": \"%s\",\n", json_escape_str(generated_text).c_str());
+    fprintf(fp, "  \"steps\": [\n");
+    for (size_t s = 0u; s < steps.size(); ++s) {
+        const auto& st = steps[s];
+        fprintf(fp, "    {\"step\": %u, \"chosen_id\": %d, \"chosen_logprob\": %.6f, \"top_k\": [",
+                st.step, st.chosen_id, st.chosen_logprob);
+        for (size_t j = 0u; j < st.top_k.size(); ++j) {
+            fprintf(fp, "%s[%d, %.6f]", j ? ", " : "", st.top_k[j].first, st.top_k[j].second);
+        }
+        fprintf(fp, "]}%s\n", (s + 1u < steps.size()) ? "," : "");
+    }
+    fprintf(fp, "  ]\n");
+    fprintf(fp, "}\n");
+    const bool ok = (ferror(fp) == 0);
+    fclose(fp);
+    return ok;
+}
 
 static bool load_batch_prompts_file(const char* path, std::vector<std::vector<int32_t>>& out) {
     out.clear();
@@ -122,6 +275,8 @@ static void print_usage(const char* prog) {
         "  --eval-positions <csv>   Zero-based prompt positions for teacher-forced --dump-logits\n"
         "  --dump-logits <path>     Dump FP32 logits (eval-positions, or last prefill token)\n"
         "  --dump-all-logits        Also append FP32 logits for every committed decode step\n"
+        "  --dump-logprobs <path>   Write per-step exact FP64 top-K logprobs JSON\n"
+        "  --logprobs-top-k <K>     Top-K entries per step for --dump-logprobs (1..64, default: 20)\n"
         "  --dump-tokens <path>     Write generated token IDs to file\n"
         "  --dump-dflash2-taps <p>  Prefill-only dump of DFlash2 BF16 target taps (.taps) and exit\n"
         "  --bench-json <path>      Write benchmark metrics and generated_token_ids JSON\n"
@@ -139,12 +294,14 @@ int main(int argc, char** argv) {
     std::string batch_prompts_file;
     std::string eval_positions_str;
     std::string dump_logits_path;
+    std::string dump_logprobs_path;
     std::string dump_tokens_path;
     std::string dump_dflash2_taps_path;
     std::string bench_json_path;
     uint32_t max_tokens = 64;
     uint32_t batch_size = 1;
     uint32_t bench_reps = 1;
+    uint32_t logprobs_top_k = 20u;
     bool dump_all_logits = false;
     bool bench = false;
     bool prefill_chunk_explicit = false;
@@ -305,6 +462,13 @@ int main(int argc, char** argv) {
             dump_logits_path = need(a);
         } else if (strcmp(a, "--dump-all-logits") == 0) {
             dump_all_logits = true;
+        } else if (strcmp(a, "--dump-logprobs") == 0) {
+            dump_logprobs_path = need(a);
+        } else if (strcmp(a, "--logprobs-top-k") == 0) {
+            unsigned long v = strtoul(need(a), nullptr, 10);
+            if (v < 1ul) v = 1ul;
+            if (v > 64ul) v = 64ul;
+            logprobs_top_k = (uint32_t)v;
         } else if (strcmp(a, "--dump-tokens") == 0) {
             dump_tokens_path = need(a);
         } else if (strcmp(a, "--dump-dflash2-taps") == 0) {
@@ -480,6 +644,17 @@ int main(int argc, char** argv) {
         }
     }
 
+    if (!dump_logprobs_path.empty()) {
+        if (batch_size > 1u) {
+            fprintf(stderr, "Error: --dump-logprobs is only supported with --batch 1\n");
+            return 1;
+        }
+        if (!eval_positions.empty()) {
+            fprintf(stderr, "Error: --dump-logprobs cannot be combined with --eval-positions\n");
+            return 1;
+        }
+    }
+
     double load_s = 0.0;
     Qwen4Engine* eng = qwen4_engine_load(
         model_path.c_str(),
@@ -562,22 +737,74 @@ int main(int argc, char** argv) {
     } else {
         std::vector<double> dec_tps_runs, pref_tps_runs;
         double cap_ms_first = 0.0;
+        const bool want_logprobs = !dump_logprobs_path.empty();
+        const bool temp_logits_file = want_logprobs && dump_logits_path.empty();
+        const std::string effective_logits_path = temp_logits_file
+            ? (dump_logprobs_path + ".logits.tmp")
+            : dump_logits_path;
+        const bool effective_dump_all = dump_all_logits || want_logprobs;
         for (uint32_t rep = 0; rep < bench_reps; ++rep) {
             Qwen4BenchStats rstats{};
+            const bool is_last_rep = (rep + 1u == bench_reps);
             ok = qwen4_engine_generate(
                 eng,
                 prompt_tokens,
                 max_tokens,
                 output_tokens,
                 &rstats,
-                (rep + 1u == bench_reps && !dump_logits_path.empty()) ? dump_logits_path.c_str() : nullptr,
-                dump_all_logits,
+                (is_last_rep && !effective_logits_path.empty()) ? effective_logits_path.c_str() : nullptr,
+                effective_dump_all,
                 eval_positions.empty() ? nullptr : &eval_positions);
             if (!ok) break;
             if (rep == 0u) cap_ms_first = rstats.graph_capture_ms;
             pref_tps_runs.push_back(rstats.prefill_ms > 0.0 ? (1000.0 * rstats.prefill_tokens / rstats.prefill_ms) : 0.0);
             dec_tps_runs.push_back(rstats.decode_ms > 0.0 ? (1000.0 * rstats.decode_tokens / rstats.decode_ms) : 0.0);
             stats = rstats;
+        }
+        if (ok && want_logprobs) {
+            const uint32_t V = qwen4_engine_config(eng).vocab_size;
+            std::vector<LogprobStepRecord> lp_steps;
+            if (!output_tokens.empty()) {
+                FILE* lf = fopen(effective_logits_path.c_str(), "rb");
+                if (!lf) {
+                    fprintf(stderr, "Failed to read dumped logits for --dump-logprobs from %s\n",
+                            effective_logits_path.c_str());
+                    ok = false;
+                } else {
+                    std::vector<float> row(V);
+                    lp_steps.reserve(output_tokens.size());
+                    for (size_t step = 0u; step < output_tokens.size(); ++step) {
+                        if (fread(row.data(), sizeof(float), V, lf) != V) {
+                            fprintf(stderr, "Short read on logits file at step %zu (expected %zu steps)\n",
+                                    step, output_tokens.size());
+                            ok = false;
+                            break;
+                        }
+                        lp_steps.push_back(compute_step_logprobs(
+                            (uint32_t)step, row.data(), V, output_tokens[step], logprobs_top_k));
+                    }
+                    fclose(lf);
+                }
+            }
+            if (temp_logits_file) {
+                std::remove(effective_logits_path.c_str());
+            }
+            if (ok) {
+                if (!write_logprobs_json(
+                        dump_logprobs_path.c_str(),
+                        "qwen4",
+                        logprobs_top_k,
+                        prompt_tokens,
+                        output_tokens,
+                        std::string(),
+                        lp_steps)) {
+                    fprintf(stderr, "Failed to write --dump-logprobs JSON to %s\n",
+                            dump_logprobs_path.c_str());
+                    ok = false;
+                }
+            }
+        } else if (temp_logits_file) {
+            std::remove(effective_logits_path.c_str());
         }
         if (ok && bench_reps > 1u) {
             auto median_of = [](std::vector<double> v) -> double {

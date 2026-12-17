@@ -12,7 +12,7 @@ for Colab G4 and branches without `collect_hessian.py`), keeping resident VRAM
 around ~69 GiB on Colab G4 (96 GB) or local DGX Spark GB10 (128 GB UMA).
 
 Usage:
-  # Local GB10 (acquires /tmp/sparkles_gpu_ctl.py lease)
+  # Local GB10 (acquires optional ${SPARKLES_GPU_CTL} lease)
   .venv-ref/bin/python -m tools.svec_lab.extract \
       --spec tools/svec_lab/examples/concise.json \
       --model models/Qwen4-35B-A3B \
@@ -49,7 +49,12 @@ from .spec import BehaviorSpec, ContrastPair, VALID_POSITIONS, load_spec
 
 ROOT = Path(__file__).resolve().parent.parent.parent
 DEFAULT_MODEL_DIR = ROOT / "models" / "Qwen4-35B-A3B"
-GPU_CTL_SCRIPT = Path("/tmp/sparkles_gpu_ctl.py")
+GPU_CTL_ENV = "SPARKLES_GPU_CTL"
+
+
+def _get_gpu_ctl_script() -> Path | None:
+    raw = os.environ.get(GPU_CTL_ENV, "").strip()
+    return Path(raw) if raw else None
 
 
 def _get_mem_available_gib() -> float:
@@ -679,15 +684,19 @@ def save_activation_cache(cache: dict[str, Any], out_path: str | Path) -> Path:
 def _reexec_with_gpu_lock(argv: list[str], purpose: str, mem_gib: float) -> int:
     if os.environ.get("SVEC_LAB_GPU_LOCKED") == "1":
         return -1
-    if not GPU_CTL_SCRIPT.is_file():
-        _log(f"Warning: {GPU_CTL_SCRIPT} not found; continuing without GPU lease wrapper.")
+    gpu_ctl_script = _get_gpu_ctl_script()
+    if gpu_ctl_script is None:
+        _log(f"Warning: {GPU_CTL_ENV} is not set; continuing without GPU lease wrapper.")
+        return -1
+    if not gpu_ctl_script.is_file():
+        _log(f"Warning: {gpu_ctl_script} not found; continuing without GPU lease wrapper.")
         return -1
     filtered = [a for a in argv if a != "--gpu-lock"]
     if "--no-gpu-lock" not in filtered:
         filtered.append("--no-gpu-lock")
     cmd = [
         sys.executable,
-        str(GPU_CTL_SCRIPT),
+        str(gpu_ctl_script),
         "acquire",
         "--track",
         "qwen4",
@@ -705,7 +714,7 @@ def _reexec_with_gpu_lock(argv: list[str], purpose: str, mem_gib: float) -> int:
     ]
     env = os.environ.copy()
     env["SVEC_LAB_GPU_LOCKED"] = "1"
-    _log(f"Acquiring GB10 GPU lease via {GPU_CTL_SCRIPT}...")
+    _log(f"Acquiring GB10 GPU lease via {gpu_ctl_script}...")
     proc = subprocess.run(cmd, env=env, check=False)
     return proc.returncode
 
@@ -734,7 +743,7 @@ def main(argv: list[str] | None = None) -> int:
     lock_group.add_argument(
         "--gpu-lock",
         action="store_true",
-        help="Wrap extraction with /tmp/sparkles_gpu_ctl.py acquire (for local GB10)",
+        help="Wrap extraction with ${SPARKLES_GPU_CTL} acquire when set (for local GB10)",
     )
     lock_group.add_argument(
         "--no-gpu-lock",

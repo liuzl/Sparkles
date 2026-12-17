@@ -6,20 +6,193 @@
 #include "inkling2_config.h"
 #include "inkling2_tokenizer.h"
 
+#include <algorithm>
+#include <cctype>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <limits>
 #include <sstream>
 #include <string>
+#include <utility>
 #include <vector>
+
+struct Ink2LogprobStepRecord {
+    uint32_t step = 0u;
+    int32_t  chosen_id = 0;
+    double   chosen_logprob = 0.0;
+    std::vector<std::pair<int32_t, double>> top_k;
+};
+
+static std::string ink2_json_escape_str(const std::string& s) {
+    std::string out;
+    out.reserve(s.size() + 8u);
+    for (unsigned char c : s) {
+        switch (c) {
+            case '"':  out += "\\\""; break;
+            case '\\': out += "\\\\"; break;
+            case '\b': out += "\\b";  break;
+            case '\f': out += "\\f";  break;
+            case '\n': out += "\\n";  break;
+            case '\r': out += "\\r";  break;
+            case '\t': out += "\\t";  break;
+            default:
+                if (c < 0x20u) {
+                    char buf[8];
+                    std::snprintf(buf, sizeof(buf), "\\u%04x", (unsigned int)c);
+                    out += buf;
+                } else {
+                    out.push_back((char)c);
+                }
+                break;
+        }
+    }
+    return out;
+}
+
+static Ink2LogprobStepRecord ink2_compute_step_logprobs(
+    uint32_t step,
+    const float* logits,
+    uint32_t vocab_size,
+    int32_t chosen_id,
+    uint32_t top_k)
+{
+    Ink2LogprobStepRecord rec;
+    rec.step = step;
+    rec.chosen_id = chosen_id;
+    const uint32_t k = std::min(std::max(1u, top_k), vocab_size);
+
+    double max_v = -std::numeric_limits<double>::infinity();
+    for (uint32_t i = 0u; i < vocab_size; ++i) {
+        const double v = (double)logits[i];
+        if (std::isfinite(v) && v > max_v) max_v = v;
+    }
+    double sum_exp = 0.0;
+    if (std::isfinite(max_v)) {
+        for (uint32_t i = 0u; i < vocab_size; ++i) {
+            const double v = (double)logits[i];
+            if (std::isfinite(v)) sum_exp += std::exp(v - max_v);
+        }
+    }
+    const double lse = (sum_exp > 0.0 && std::isfinite(max_v))
+        ? (max_v + std::log(sum_exp))
+        : 0.0;
+
+    auto safe_lp = [](double v) -> double {
+        return std::isfinite(v) ? v : -1e9;
+    };
+
+    if (chosen_id >= 0 && (uint32_t)chosen_id < vocab_size && std::isfinite(logits[chosen_id])) {
+        rec.chosen_logprob = safe_lp((double)logits[chosen_id] - lse);
+    } else {
+        rec.chosen_logprob = -1e9;
+    }
+
+    std::vector<std::pair<float, int32_t>> best;
+    best.reserve(k);
+    size_t worst_idx = 0u;
+    auto is_better = [](const std::pair<float, int32_t>& a, const std::pair<float, int32_t>& b) -> bool {
+        if (a.first != b.first) return a.first > b.first;
+        return a.second < b.second;
+    };
+    for (uint32_t i = 0u; i < vocab_size; ++i) {
+        const float x = logits[i];
+        if (!std::isfinite(x)) continue;
+        const std::pair<float, int32_t> cand{x, (int32_t)i};
+        if (best.size() < k) {
+            best.push_back(cand);
+            if (best.size() == k) {
+                worst_idx = 0u;
+                for (size_t j = 1u; j < best.size(); ++j) {
+                    if (is_better(best[worst_idx], best[j])) worst_idx = j;
+                }
+            }
+        } else if (is_better(cand, best[worst_idx])) {
+            best[worst_idx] = cand;
+            worst_idx = 0u;
+            for (size_t j = 1u; j < best.size(); ++j) {
+                if (is_better(best[worst_idx], best[j])) worst_idx = j;
+            }
+        }
+    }
+    std::sort(best.begin(), best.end(), is_better);
+    rec.top_k.reserve(best.size());
+    for (const auto& kv : best) {
+        rec.top_k.emplace_back(kv.second, safe_lp((double)kv.first - lse));
+    }
+    return rec;
+}
+
+static bool ink2_write_logprobs_json(
+    const char* path,
+    const char* arch,
+    uint32_t top_k,
+    const std::vector<int32_t>& prompt_tokens,
+    const std::vector<int32_t>& generated_tokens,
+    const std::string& generated_text,
+    const std::vector<Ink2LogprobStepRecord>& steps)
+{
+    FILE* fp = std::fopen(path, "w");
+    if (!fp) return false;
+    std::fprintf(fp, "{\n");
+    std::fprintf(fp, "  \"schema_version\": 1,\n");
+    std::fprintf(fp, "  \"arch\": \"%s\",\n", arch);
+    std::fprintf(fp, "  \"top_k\": %u,\n", top_k);
+    std::fprintf(fp, "  \"prompt_token_ids\": [");
+    for (size_t i = 0u; i < prompt_tokens.size(); ++i) {
+        std::fprintf(fp, "%s%d", i ? ", " : "", prompt_tokens[i]);
+    }
+    std::fprintf(fp, "],\n");
+    std::fprintf(fp, "  \"generated_token_ids\": [");
+    for (size_t i = 0u; i < generated_tokens.size(); ++i) {
+        std::fprintf(fp, "%s%d", i ? ", " : "", generated_tokens[i]);
+    }
+    std::fprintf(fp, "],\n");
+    std::fprintf(fp, "  \"generated_text\": \"%s\",\n", ink2_json_escape_str(generated_text).c_str());
+    std::fprintf(fp, "  \"steps\": [\n");
+    for (size_t s = 0u; s < steps.size(); ++s) {
+        const auto& st = steps[s];
+        std::fprintf(fp, "    {\"step\": %u, \"chosen_id\": %d, \"chosen_logprob\": %.6f, \"top_k\": [",
+                     st.step, st.chosen_id, st.chosen_logprob);
+        for (size_t j = 0u; j < st.top_k.size(); ++j) {
+            std::fprintf(fp, "%s[%d, %.6f]", j ? ", " : "", st.top_k[j].first, st.top_k[j].second);
+        }
+        std::fprintf(fp, "]}%s\n", (s + 1u < steps.size()) ? "," : "");
+    }
+    std::fprintf(fp, "  ]\n");
+    std::fprintf(fp, "}\n");
+    const bool ok = (std::ferror(fp) == 0);
+    std::fclose(fp);
+    return ok;
+}
+
+static bool parse_ids_str(const std::string& s, std::vector<int32_t>& out) {
+    out.clear();
+    const char* p = s.c_str();
+    while (*p) {
+        while (*p && (std::isspace((unsigned char)*p) || *p == ',' || *p == '[' || *p == ']' || *p == ';')) {
+            ++p;
+        }
+        if (!*p) break;
+        char* end = nullptr;
+        long v = std::strtol(p, &end, 10);
+        if (end == p) return false;
+        out.push_back((int32_t)v);
+        p = end;
+    }
+    return !out.empty();
+}
 
 static std::vector<int32_t> read_ids_file(const std::string& path) {
     std::vector<int32_t> ids;
     std::ifstream ifs(path);
-    int32_t v = 0;
-    while (ifs >> v) ids.push_back(v);
+    if (!ifs) return ids;
+    std::stringstream ss;
+    ss << ifs.rdbuf();
+    parse_ids_str(ss.str(), ids);
     return ids;
 }
 
@@ -35,13 +208,17 @@ static std::vector<uint32_t> parse_csv_u32(const std::string& s) {
 
 int main(int argc, char** argv) {
     std::string model_dir = "models/Inkling-2-Mini";
+    std::string ids_str;
     std::string ids_file;
     std::string eval_pos_csv;
     std::string dump_logits_path;
+    std::string dump_logprobs_path;
+    std::string dump_tokens_path;
     std::string bench_json_path;
     uint32_t max_tokens = 32u;
     uint32_t max_ctx = 16384u;
     uint32_t prefill_chunk = 1024u;
+    uint32_t logprobs_top_k = 20u;
     bool greedy = true;
     float temperature = 0.0f;
     float presence_penalty = 0.0f;
@@ -72,15 +249,24 @@ int main(int argc, char** argv) {
         };
         std::string val;
         if (a == "--model" && need_arg(model_dir)) {}
+        else if (a == "--token-ids" && need_arg(ids_str)) {}
         else if (a == "--token-ids-file" && need_arg(ids_file)) {}
         else if (a == "--eval-positions" && need_arg(eval_pos_csv)) {}
         else if (a == "--dump-logits" && need_arg(dump_logits_path)) {}
+        else if (a == "--dump-logprobs" && need_arg(dump_logprobs_path)) {}
+        else if (a == "--logprobs-top-k" && need_arg(val)) {
+            unsigned long v = std::strtoul(val.c_str(), nullptr, 10);
+            if (v < 1ul) v = 1ul;
+            if (v > 64ul) v = 64ul;
+            logprobs_top_k = (uint32_t)v;
+        }
+        else if (a == "--dump-tokens" && need_arg(dump_tokens_path)) {}
         else if (a == "--bench-json" && need_arg(bench_json_path)) {}
         else if (a == "--max-tokens" && need_arg(val)) max_tokens = (uint32_t)std::strtoul(val.c_str(), nullptr, 10);
         else if (a == "--max-ctx" && need_arg(val)) max_ctx = (uint32_t)std::strtoul(val.c_str(), nullptr, 10);
         else if (a == "--prefill-chunk" && need_arg(val)) prefill_chunk = (uint32_t)std::strtoul(val.c_str(), nullptr, 10);
         else if (a == "--greedy") { greedy = true; temperature = 0.0f; }
-        else if (a == "--temperature" && need_arg(val)) {
+        else if ((a == "--temperature" || a == "--temp") && need_arg(val)) {
             temperature = std::strtof(val.c_str(), nullptr);
             greedy = (temperature <= 0.0f);
         }
@@ -133,21 +319,45 @@ int main(int argc, char** argv) {
         else if (a == "--vision-bf16") { enable_vision = true; vision_fp8 = false; }
         else if (a == "--suffix-spec") { use_suffix = true; force_suffix_loop = true; }
         else if (a == "--no-suffix" || a == "--no-suffix-spec") { use_suffix = false; }
+        else if (a == "-h" || a == "--help") {
+            std::fprintf(stderr,
+                "Usage: %s --model <dir> (--token-ids <csv> | --token-ids-file <file>) [options]\n"
+                "  --max-tokens <N>         Maximum new tokens to generate (default: 32)\n"
+                "  --max-ctx <N>            Maximum context length (default: 16384)\n"
+                "  --prefill-chunk <N>      Prefill chunk size (default: 1024)\n"
+                "  --greedy                 Greedy argmax decoding (default)\n"
+                "  --temp / --temperature   Sampling temperature (0 = greedy)\n"
+                "  --dump-logits <path>     Dump FP32 logits at --eval-positions\n"
+                "  --dump-logprobs <path>   Write per-step exact FP64 top-K logprobs JSON\n"
+                "  --logprobs-top-k <K>     Top-K entries per step for --dump-logprobs (1..64, default: 20)\n"
+                "  --dump-tokens <path>     Write generated token IDs to file\n"
+                "  --bench-json <path>      Write benchmark metrics and generated_token_ids JSON\n",
+                argv[0]);
+            return 0;
+        }
         else {
             std::fprintf(stderr, "Unknown arg: %s\n", a.c_str());
             return 2;
         }
     }
 
-    if (ids_file.empty()) {
-        std::fprintf(stderr, "Usage: inkling2_engine --model <dir> --token-ids-file <file> [--max-tokens N]\n");
+    if (ids_file.empty() && ids_str.empty()) {
+        std::fprintf(stderr, "Usage: inkling2_engine --model <dir> (--token-ids <csv> | --token-ids-file <file>) [--max-tokens N]\n");
         return 2;
     }
 
-    std::vector<int32_t> prompt = read_ids_file(ids_file);
-    if (prompt.empty()) {
-        std::fprintf(stderr, "Empty token-ids-file: %s\n", ids_file.c_str());
-        return 2;
+    std::vector<int32_t> prompt;
+    if (!ids_file.empty()) {
+        prompt = read_ids_file(ids_file);
+        if (prompt.empty()) {
+            std::fprintf(stderr, "Empty token-ids-file: %s\n", ids_file.c_str());
+            return 2;
+        }
+    } else {
+        if (!parse_ids_str(ids_str, prompt) || prompt.empty()) {
+            std::fprintf(stderr, "Failed to parse --token-ids: %s\n", ids_str.c_str());
+            return 2;
+        }
     }
 
     if (prompt.size() + max_tokens + 64u > max_ctx) {
@@ -303,6 +513,74 @@ int main(int argc, char** argv) {
     std::printf("generated_token_ids:");
     for (int32_t id : generated) std::printf(" %d", id);
     std::printf("\n");
+
+    if (!dump_tokens_path.empty()) {
+        FILE* tf = std::fopen(dump_tokens_path.c_str(), "w");
+        if (!tf) {
+            std::fprintf(stderr, "Failed to open --dump-tokens file %s\n", dump_tokens_path.c_str());
+            inkling2_engine_free(eng);
+            return 1;
+        }
+        for (size_t i = 0u; i < generated.size(); ++i) {
+            std::fprintf(tf, "%s%d", i ? " " : "", generated[i]);
+        }
+        if (!generated.empty()) std::fprintf(tf, "\n");
+        std::fclose(tf);
+    }
+
+    if (!dump_logprobs_path.empty()) {
+        std::vector<Ink2LogprobStepRecord> lp_steps;
+        if (!generated.empty()) {
+            std::vector<int32_t> full_seq;
+            full_seq.reserve(prompt.size() + generated.size() - 1u);
+            full_seq.insert(full_seq.end(), prompt.begin(), prompt.end());
+            for (size_t i = 0u; i + 1u < generated.size(); ++i) {
+                full_seq.push_back(generated[i]);
+            }
+            std::vector<uint32_t> lp_eval_pos(generated.size());
+            const uint32_t base_pos = (uint32_t)(prompt.size() - 1u);
+            for (size_t i = 0u; i < generated.size(); ++i) {
+                lp_eval_pos[i] = base_pos + (uint32_t)i;
+            }
+            std::vector<float> lp_logits((size_t)generated.size() * INK2_VOCAB_UNPADDED);
+            if (!inkling2_engine_eval_logits(
+                    eng,
+                    full_seq.data(),
+                    (uint32_t)full_seq.size(),
+                    lp_eval_pos.data(),
+                    (uint32_t)lp_eval_pos.size(),
+                    lp_logits.data(),
+                    nullptr,
+                    false)) {
+                std::fprintf(stderr, "Failed to evaluate per-step logits for --dump-logprobs\n");
+                inkling2_engine_free(eng);
+                return 1;
+            }
+            lp_steps.reserve(generated.size());
+            for (size_t s = 0u; s < generated.size(); ++s) {
+                const float* row = lp_logits.data() + s * INK2_VOCAB_UNPADDED;
+                lp_steps.push_back(ink2_compute_step_logprobs(
+                    (uint32_t)s, row, INK2_VOCAB_UNPADDED, generated[s], logprobs_top_k));
+            }
+        }
+        std::string gen_text;
+        sparkles::Inkling2Tokenizer tok;
+        if (tok.load(model_dir)) {
+            gen_text = tok.decode(generated, /*skip_special=*/false);
+        }
+        if (!ink2_write_logprobs_json(
+                dump_logprobs_path.c_str(),
+                "inkling2",
+                logprobs_top_k,
+                prompt,
+                generated,
+                gen_text,
+                lp_steps)) {
+            std::fprintf(stderr, "Failed to write --dump-logprobs JSON to %s\n", dump_logprobs_path.c_str());
+            inkling2_engine_free(eng);
+            return 1;
+        }
+    }
 
     if (!bench_json_path.empty()) {
         std::ofstream jf(bench_json_path);

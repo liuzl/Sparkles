@@ -119,6 +119,8 @@ Decouples `sparkles_server.cpp` from every tokenizer format (Tiktoken, HF `token
 
 ## 4. Checklist: Bringing Up a New Bespoke Model Backend (Blueprint: `inkling2`)
 
+> **Reusable bootstrap skill:** Follow [`.agents/skills/sparkles-model-bootstrap/SKILL.md`](../.agents/skills/sparkles-model-bootstrap/SKILL.md) for the full five-phase integration, N-way parallel sprint orchestration, and certification workflow. Run `python3 .agents/skills/sparkles-model-bootstrap/scripts/bootstrap_model.py --slug <slug> --display-name "<Name>" --hf-id "<org/model>" --create-branch` to generate the autoresearch branch and starter files.
+
 Use this concrete checklist when starting a separate track for a new model such as **ThinkingMachines Inkling-2-Mini** (`--arch inkling2`). Zero edits are required in `src/sparkles_scheduler.{h,cpp}` or `src/sparkles_server.cpp`.
 
 ### Phase 1: Directory & Build Plumbing
