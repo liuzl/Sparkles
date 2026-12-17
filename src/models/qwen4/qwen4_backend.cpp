@@ -68,11 +68,32 @@ bool     qwen4_engine_deserialize_checkpoint(Qwen4Engine* eng,
 #include <vector>
 
 namespace sparkles {
+bool prepare_qwen4_image(const uint8_t* raw_bytes, size_t len, ImageSpanPayload& out,
+                         std::string& err, uint64_t pixel_limit) {
+    uint32_t w = 0u, h = 0u;
+    std::vector<uint8_t> rgb;
+    if (!decode_image_rgb(raw_bytes, len, w, h, rgb, err, 16384u, pixel_limit)) {
+        return false;
+    }
+    auto holder = std::make_shared<Qwen4VisionPreprocessedImage>();
+    if (!qwen4_vision_preprocess_rgb(rgb.data(), w, h, holder.get(), nullptr, &err)) {
+        return false;
+    }
+    out.meta.tok_offset   = 0u;
+    out.meta.tok_len      = holder->num_tokens;
+    out.meta.grid_t       = holder->grid_t;
+    out.meta.grid_h       = holder->grid_h;
+    out.meta.grid_w       = holder->grid_w;
+    out.meta.content_hash = holder->content_hash;
+    out.backend_data      = std::move(holder);
+    return true;
+}
+
 namespace {
 
 class Qwen4Backend final : public SparklesBackend {
 public:
-    const Qwen4Engine* ple_source() const { return eng_; }
+    Qwen4Engine* clef_source() { return eng_; }
     Qwen4Backend(Qwen4Engine* eng, bool owns_engine, bool vision_fp8 = false)
         : eng_(eng), owns_engine_(owns_engine), vision_fp8_(vision_fp8)
     {
@@ -206,23 +227,7 @@ public:
             err = "vision encoder is not loaded";
             return false;
         }
-        uint32_t w = 0u, h = 0u;
-        std::vector<uint8_t> rgb;
-        if (!decode_image_rgb(raw_bytes, len, w, h, rgb, err, 16384u, 20000000ull)) {
-            return false;
-        }
-        auto holder = std::make_shared<Qwen4VisionPreprocessedImage>();
-        if (!qwen4_vision_preprocess_rgb(rgb.data(), w, h, holder.get(), nullptr, &err)) {
-            return false;
-        }
-        out.meta.tok_offset   = 0u;
-        out.meta.tok_len      = holder->num_tokens;
-        out.meta.grid_t       = holder->grid_t;
-        out.meta.grid_h       = holder->grid_h;
-        out.meta.grid_w       = holder->grid_w;
-        out.meta.content_hash = holder->content_hash;
-        out.backend_data      = std::move(holder);
-        return true;
+        return prepare_qwen4_image(raw_bytes, len, out, err, 20000000ull);
     }
 
     bool prefill_chunk(uint32_t sess,
@@ -854,9 +859,9 @@ std::unique_ptr<BackendFactory> make_qwen4_backend_factory() {
     return std::make_unique<Qwen4BackendFactory>();
 }
 
-const Qwen4Engine* clef_ple_source(const SparklesBackend* backend) {
-    auto q = dynamic_cast<const Qwen4Backend*>(backend);
-    return q ? q->ple_source() : nullptr;
+Qwen4Engine* clef_source(SparklesBackend* backend) {
+    auto q = dynamic_cast<Qwen4Backend*>(backend);
+    return q ? q->clef_source() : nullptr;
 }
 
 } /* namespace sparkles */

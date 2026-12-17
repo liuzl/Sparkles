@@ -1,5 +1,7 @@
 #pragma once
 #include "sparkles_json.h"
+#include "clef_head.h"
+#include "core/sparkles_image.h"
 #include <algorithm>
 #include <cmath>
 #include <sstream>
@@ -11,6 +13,9 @@ using sparkles::json_escape;
 using sparkles::JsonValue;
 using std::string;
 constexpr int context = 16384;
+constexpr size_t text_limit = 65536;
+constexpr size_t body_limit = 2u << 20;
+struct TooLarge {};
 constexpr char model[] = "clef-2-q4gb10";
 
 inline void check(bool ok) {
@@ -45,18 +50,24 @@ struct Input {
     std::vector<float> scores;
     std::vector<Field> fields;
 
-    template <class Encode> void prepare(const string& body, Encode encode) {
+    sparkles::ImageSpanPayload image;
+
+    void prepare(const string& body, Head& head) {
         JsonValue req;
-        check(body.size() <= 65536 && sparkles::JsonParser::parse(body, req, nullptr, true));
+        bool valid = body.size() <= body_limit && sparkles::JsonParser::parse(body, req, nullptr, true);
+        auto images = valid ? req.get("images") : nullptr;
+        if (body.size() > body_limit || (!images && body.size() > text_limit))
+            throw TooLarge{};
+        check(valid);
         auto state = req.get("state"), qs = req.get("questions");
-        check(req.obj.size() == 3 && req.str_or("model", "") == model && state &&
+        check(req.obj.size() == (images ? 4u : 3u) && req.str_or("model", "") == model && state &&
               (state->is_string() || state->is_object() || state->is_array()) && qs && qs->is_object() &&
               !qs->obj.empty() && qs->obj.size() <= 64);
         auto render = [](const JsonValue& v) { return v.is_string() ? v.sval : canonical(v); };
         ids.resize(context);
         int n = 0;
         auto push = [&](const string& s, bool span = false) {
-            int count = encode(s, ids.data() + n, context - n);
+            int count = head.encode(s.data(), s.size(), ids.data() + n, context - n);
             check(count >= 0 && count <= context - n);
             if (span) {
                 check(count > 0);
@@ -69,6 +80,24 @@ struct Input {
         push("<|im_start|>system\nRead the complete state and schema. Decide every field jointly. "
              "Each answer must be exactly one of that field's allowed "
              "options.<|im_end|>\n<|im_start|>user\nSTATE:\n");
+        if (images) {
+            check(head.vision() && images->is_array() && images->arr.size() == 1 && images->arr[0].is_string());
+            const auto& uri = images->arr[0].sval;
+            if (body.size() - uri.size() > text_limit)
+                throw TooLarge{};
+            std::vector<uint8_t> bytes;
+            string mime, err;
+            check(sparkles::parse_image_data_uri(uri, bytes, mime, body_limit, err) &&
+                  head.prepare_image(bytes, image));
+            // Official encode_record inserts the expanded media prefix before state.
+            push("<|vision_start|>");
+            check(ids[n - 1] == 248053 && image.meta.tok_len && image.meta.tok_len <= 2048 &&
+                  image.meta.tok_len <= size_t(context - n));
+            image.meta.tok_offset = n;
+            std::fill_n(ids.data() + n, image.meta.tok_len, 248056);
+            n += image.meta.tok_len;
+            push("<|vision_end|>\n");
+        }
         push(render(*state));
         push("\n\nSCHEMA FIELDS:\n");
         for (auto& name : qs->obj_keys) {

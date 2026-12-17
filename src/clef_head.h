@@ -1,4 +1,5 @@
 #pragma once
+#include "core/sparkles_types.h"
 #include <memory>
 #include <string>
 
@@ -12,7 +13,10 @@ struct Head {
     virtual ~Head() = default;
     virtual int encode(const char*, int, int*, int) = 0;
     virtual int run(const int*, int, const int*, int, float*, int) = 0;
-    virtual int slice(const int*, int, const int*, int, float*, int, int, int) = 0;
+    virtual bool vision() const { return false; }
+    virtual bool prepare_image(const std::vector<uint8_t>&, sparkles::ImageSpanPayload&) { return false; }
+    virtual int slice(const int*, int, const int*, int, float*, int, int, int,
+                      const sparkles::ImageSpanPayload*) = 0;
 };
-std::unique_ptr<Head> load_head(const std::string& dir, const sparkles::SparklesBackend* owner);
+std::unique_ptr<Head> load_head(const std::string& dir, sparkles::SparklesBackend* owner);
 } // namespace joint

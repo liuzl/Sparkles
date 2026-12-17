@@ -41,7 +41,7 @@ QWEN4_ADAPTER_HEADERS := \
 	$(QWEN4_DIR)/qwen4_backend.h
 
 CLEF_OBJ := $(QWEN4_BUILD)/clef.o
-$(CLEF_OBJ): $(QWEN4_DIR)/clef.cu src/clef_head.h $(QWEN4_HOST_HEADERS) $(QWEN4_TOKENIZER_HEADERS) Makefile $(QWEN4_MK) | $(QWEN4_BUILD)
+$(CLEF_OBJ): $(QWEN4_DIR)/clef.cu src/clef_head.h $(QWEN4_DIR)/qwen4_backend.h $(QWEN4_HOST_HEADERS) $(QWEN4_TOKENIZER_HEADERS) Makefile $(QWEN4_MK) | $(QWEN4_BUILD)
 	$(NVCC) $(NVCCFLAGS) $(QWEN4_INC) -c $< -o $@
 
 QWEN4_KERNEL_SRCS := \

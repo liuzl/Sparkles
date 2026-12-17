@@ -11,9 +11,8 @@
 #include <stdexcept>
 #include <vector>
 
-namespace sparkles {
-const Qwen4Engine* clef_ple_source(const SparklesBackend*);
-}
+#include "qwen4_backend.h"
+#include "qwen4_vision.h"
 namespace clef {
 using B = __nv_bfloat16;
 using sparkles::JsonValue;
@@ -219,7 +218,14 @@ struct Record {
 struct Head final : joint::Head {
     int encode(const char*, int, int*, int) override;
     int run(const int*, int, const int*, int, float*, int) override;
-    int slice(const int*, int, const int*, int, float*, int, int, int) override;
+    bool has_vision = false;
+    bool vision() const override { return has_vision; }
+    bool prepare_image(const std::vector<uint8_t>& bytes, sparkles::ImageSpanPayload& image) override {
+        string err;
+        return has_vision && sparkles::prepare_qwen4_image(bytes.data(), bytes.size(), image, err, 2097152);
+    }
+    int slice(const int*, int, const int*, int, float*, int, int, int,
+              const sparkles::ImageSpanPayload*) override;
     const string dir;
     explicit Head(const string& root) : dir(root), weights(dir + "/hf/joint_head.safetensors") {}
 
@@ -245,7 +251,7 @@ struct Head final : joint::Head {
         cudaFree(hidden);
     }
 
-    void init(int batch, const Qwen4Engine* owner = nullptr) {
+    void init(int batch, Qwen4Engine* owner = nullptr) {
         REQUIRE(batch >= 0 && batch <= 8);
         lanes = batch;
         REQUIRE(tokenizer.load(dir + "/hf"));
@@ -256,6 +262,8 @@ struct Head final : joint::Head {
             o.ple_disk = !owner;
             o.ple_fp8 = true;
             o.ple_owner = owner;
+            has_vision = qwen4_engine_has_vision(owner);
+            if (has_vision) o.vision_owner = owner;
             o.max_ctx = Context;
             o.prefill_chunk = 2048;
             o.max_batch = batch;
@@ -456,8 +464,8 @@ std::vector<Record> parse(const int* data, int len, int rows, int scores, int la
 }
 } // namespace clef
 std::unique_ptr<joint::Head> joint::load_head(const std::string& dir,
-                                              const sparkles::SparklesBackend* primary) try {
-    const auto* owner = primary ? sparkles::clef_ple_source(primary) : nullptr;
+                                              sparkles::SparklesBackend* primary) try {
+    auto* owner = primary ? sparkles::clef_source(primary) : nullptr;
     REQUIRE(!primary || owner);
     auto head = std::make_unique<clef::Head>(dir);
     head->init(6, owner);
@@ -471,8 +479,8 @@ namespace clef {
 // Resume exactly one stable long-prefill slice. Only one long request owns
 // slot zero. A new request always resets it, including after cancellation.
 int Head::slice(const int* ids, int n, const int* meta, int len, float* out, int scores, int start,
-                int end) try {
-    REQUIRE(engine && ids && meta && out && n > 1024 && n <= Context);
+                int end, const sparkles::ImageSpanPayload* image) try {
+    REQUIRE(engine && ids && meta && out && n > 0 && (image || n > 1024) && n <= Context);
     REQUIRE(start >= 0 && start < end && start % 256 == 0 && end % 256 == 0 && end <= ((n + 255) & ~255) &&
             end - start <= 2048);
     auto records = parse(meta, len, n, scores, 1);
@@ -483,7 +491,14 @@ int Head::slice(const int* ids, int n, const int* meta, int len, float* out, int
     }
     std::vector<int> padded(ids, ids + n);
     padded.resize((n + 255) & ~255, 0);
-    REQUIRE(qwen4_engine_clef_long(engine, padded.data(), end, end - start, start));
+    Qwen4VisionSpan span{};
+    if (image) {
+        auto* prep = static_cast<const Qwen4VisionPreprocessedImage*>(image->backend_data.get());
+        REQUIRE(has_vision && prep && prep->num_tokens == image->meta.tok_len);
+        span = {image->meta.tok_offset, prep->num_tokens, prep->grid_t, prep->grid_h, prep->grid_w,
+                prep->content_hash, prep->patches_f32.data(), prep->num_patches};
+    }
+    REQUIRE(qwen4_engine_clef_long(engine, padded.data(), end, end - start, start, image ? &span : nullptr));
     if (end >= n)
         infer(records[0], ids, hidden, out);
     return 0;

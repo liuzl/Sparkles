@@ -28,6 +28,7 @@ class Lane {
     std::deque<Task> waiting;
     Task current;
     std::atomic<int> count{0};
+    int preparing = 0; // guarded by mu, not visible as runnable GPU work
     std::atomic<bool> failed{false};
 
     void finish(Task& job, int status) {
@@ -69,14 +70,14 @@ class Lane {
                 return true;
             }
             size_t n = current->ids.size();
-            if (n <= 1024) {
+            if (n <= 1024 && !current->image.meta.tok_len) {
                 pack.reserve(6);
                 pack.push_back(std::move(current));
                 // Never wait to fill a batch or combine different precision regimes.
                 while (!chat && !waiting.empty() && pack.size() < 6) {
                     size_t m = waiting.front()->ids.size();
                     size_t first = pack.front()->ids.size();
-                    if (waiting.front()->expired() || first < 128 || m < 128 || m > 1024 ||
+                    if (waiting.front()->image.meta.tok_len || waiting.front()->expired() || first < 128 || m < 128 || m > 1024 ||
                         (first < 384) != (m < 384) || n + m > 2032)
                         break;
                     n += m;
@@ -92,7 +93,7 @@ class Lane {
             std::vector<int> meta{1};
             meta.insert(meta.end(), j.meta.begin(), j.meta.end());
             if (head->slice(j.ids.data(), n, meta.data(), meta.size(), j.scores.data(), j.scores.size(),
-                            j.offset, end))
+                            j.offset, end, j.image.meta.tok_len ? &j.image : nullptr))
                 failed = true;
             j.offset = end;
             if (failed || end >= n || j.expired())
@@ -130,15 +131,40 @@ class Lane {
     Task prepare(const string& body, Clock::time_point deadline) {
         auto job = std::make_shared<Job>();
         job->deadline = deadline;
-        job->prepare(body, [&](const string& s, int* dst, int cap) {
-            return head->encode(s.data(), s.size(), dst, cap);
-        });
+        job->prepare(body, *head);
         return job;
     }
+    // Reserve capacity before parsing. A single decoded image can retain
+    // 48 MiB of patches, and the server may have 64 concurrent HTTP workers.
+    Task submit(const string& body, Clock::time_point deadline) {
+        {
+            std::lock_guard<std::mutex> lock(mu);
+            prune_locked();
+            if (failed || count + preparing >= 8 || Clock::now() >= deadline)
+                return {};
+            ++preparing;
+        }
+        Task job;
+        try {
+            job = prepare(body, deadline);
+        } catch (...) {
+            std::lock_guard<std::mutex> lock(mu);
+            --preparing;
+            throw;
+        }
+        std::lock_guard<std::mutex> lock(mu);
+        --preparing;
+        if (failed || job->expired())
+            return {};
+        waiting.push_back(job);
+        ++count;
+        return job;
+    }
+
     bool enqueue(const Task& job) {
         std::lock_guard<std::mutex> lock(mu);
-        if (count >= 8) prune_locked();
-        if (failed || count >= 8 || job->expired())
+        if (count + preparing >= 8) prune_locked();
+        if (failed || count + preparing >= 8 || job->expired())
             return false;
         waiting.push_back(job);
         count++;
@@ -165,6 +191,7 @@ class Lane {
     } catch (const std::exception&) {
         return false;
     }
+    bool vision() const { return head->vision(); }
     bool healthy() const { return !failed; }
     int pending() const { return count.load(); }
     bool tick(bool chat, bool idle_only = false) {

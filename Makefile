@@ -46,7 +46,7 @@ SERVING_HEADERS := \
 	src/sparkles_jinja.h \
 	src/sparkles_protocol_adapters.h
 
-CLEF_HEADERS := src/clef_lane.h src/clef_schema.h src/clef_head.h
+CLEF_HEADERS := src/core/sparkles_image.h src/clef_lane.h src/clef_schema.h src/clef_head.h
 CORE_OBJS    := $(CORE_BUILD)/sparkles_registry.o
 SERVING_OBJS := $(BUILD_DIR)/sparkles_scheduler.o $(CORE_OBJS)
 
@@ -129,7 +129,11 @@ test-serving: $(SERVING_TEST_BIN)
 	./$(SERVING_TEST_BIN)
 
 ifeq ($(ENABLE_QWEN4),1)
-.PHONY: test-clef
+.PHONY: test-clef clef-vision-encode
+clef-vision-encode: $(QWEN4_ENGINE_OBJS) $(QWEN4_TOKENIZER_OBJS) $(QWEN4_ADAPTER_OBJS) $(BUILD_DIR)/sparkles_scheduler.o
+	$(CXX) $(CXXFLAGS) -O1 -DCLEF_TEST_VISION -ffunction-sections -fdata-sections -c tests/test_clef.cpp -o $(BUILD_DIR)/clef-vision-encode.o
+	$(NVCC) $(ARCH_FLAG) $(BUILD_DIR)/clef-vision-encode.o $^ -Xlinker --gc-sections -o $(BUILD_DIR)/clef-vision-encode $(LDFLAGS)
+
 test-clef: $(BUILD_DIR)/sparkles_scheduler.o $(QWEN4_TOKENIZER_OBJS)
 	@test -f "$(CLEF_HF)/tiktoken.model" || { echo "Set CLEF_HF to the Clef-2 tokenizer directory"; exit 1; }
 	$(CXX) $(CXXFLAGS) tests/test_clef_reuse.cpp -o $(BUILD_DIR)/test_clef_reuse

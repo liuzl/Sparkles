@@ -14915,7 +14915,7 @@ bool qwen4_engine_prefill_chunk(Qwen4Engine* eng,
 // One scheduler tick. Fixed projection tiles preserve the arithmetic path
 // when generation pressure changes the number of tiles in a tick.
 bool qwen4_engine_clef_long(Qwen4Engine* eng, const int32_t* tokens, uint32_t n,
-                            uint32_t step, uint32_t start) {
+                            uint32_t step, uint32_t start, const Qwen4VisionSpan* image) {
     if (!eng || !eng->opts.hidden_out || !tokens || !step || start >= n || n - start != step ||
         eng->session_pos[0] != start || start % 256u || n > eng->opts.max_ctx || step > eng->T_cap ||
         step > 256u * MAX_BATCH_SESSIONS || step % 256u) return false;
@@ -14927,8 +14927,14 @@ bool qwen4_engine_clef_long(Qwen4Engine* eng, const int32_t* tokens, uint32_t n,
         tile.tok_len = 256u;
     }
     eng->clef_plan = &projections;
-    const bool ok = qwen4_engine_prefill_chunk(eng, 0, tokens + start, step, false, nullptr, nullptr);
-    eng->clef_plan = nullptr;
+    struct ClearPlan {
+        Qwen4Engine* engine;
+        ~ClearPlan() { engine->clef_plan = nullptr; }
+    } clear{eng};
+    const bool ok = image
+        ? qwen4_engine_prefill_multimodal(eng, 0, tokens + start, step, image, 1, start,
+                                           nullptr, nullptr, false, nullptr, false)
+        : qwen4_engine_prefill_chunk(eng, 0, tokens + start, step, false, nullptr, nullptr);
     return ok && eng->session_pos[0] == n;
 }
 
@@ -15180,7 +15186,19 @@ static bool pack_mm_chunk_vision(
         const uint32_t span_end   = sp.tok_offset + sp.tok_len;
         if (span_end <= chunk_begin || span_begin >= chunk_end) continue;
         VisionCachedEmbed view{};
-        if (!encode_or_lookup_vision_span(eng, sp, &view)) return false;
+        // Both engines run on the same scheduler thread. Use the owner's
+        // stream for its encoder and cache, then copy into private staging.
+        auto* owner = eng->opts.vision_owner ? eng->opts.vision_owner : eng;
+        if (!encode_or_lookup_vision_span(owner, sp, &view)) return false;
+        if (owner != eng) {
+            const cudaError_t status = cudaStreamSynchronize(owner->stream);
+            if (status != cudaSuccess) {
+                // A cache slot is published before the asynchronous encoder finishes.
+                owner->vision_enc.cache.erase(view.content_hash);
+                fprintf(stderr, "Clef-2 vision stream failed: %s\n", cudaGetErrorString(status));
+                return false;
+            }
+        }
         const uint32_t ov_lo = std::max(span_begin, chunk_begin);
         const uint32_t ov_hi = std::min(span_end, chunk_end);
         const uint32_t ov_len = ov_hi - ov_lo;

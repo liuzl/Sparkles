@@ -6,12 +6,26 @@
 #include "models/qwen4/qwen4_bpe.h"
 #include <cassert>
 #include <iostream>
+#ifdef CLEF_TEST_VISION
+#include "models/qwen4/qwen4_backend.h"
+#endif
 
 static Qwen4Tokenizer bpe;
 static std::string trace;
 static int last_batch, position;
 static bool inject_error, throw_error;
 struct MockHead final : joint::Head {
+    bool vision() const override { return true; }
+    bool prepare_image(const std::vector<uint8_t>& bytes, ImageSpanPayload& out) override {
+#ifdef CLEF_TEST_VISION
+        std::string err;
+        return prepare_qwen4_image(bytes.data(), bytes.size(), out, err, 2097152);
+#else
+        if (bytes.empty()) return false;
+        out.meta.tok_len = 64;
+        return true;
+#endif
+    }
     int encode(const char* text, int size, int* out, int cap) {
         std::vector<int32_t> tokens;
         if (!bpe.encode_bounded(std::string_view(text, size), true, cap, tokens))
@@ -30,8 +44,9 @@ struct MockHead final : joint::Head {
             out[i] = float(i % 3);
         return inject_error ? -1 : 0;
     }
-    int slice(const int*, int n, const int* meta, int len, float* out, int count, int start, int end) {
+    int slice(const int*, int n, const int* meta, int len, float* out, int count, int start, int end, const ImageSpanPayload* image) {
         if (throw_error) throw std::runtime_error("mock slice");
+        if (image) assert(image->meta.tok_offset == 37 && image->meta.tok_len == 64);
         assert(len > 3 && meta[0] == 1 && meta[1] == n && meta[2] == 3);
         if (!start)
             position = 0;
@@ -112,6 +127,10 @@ int main(int argc, char** argv) {
             std::cout << "|";
             for (auto x : j->meta)
                 std::cout << x << " ";
+#ifdef CLEF_TEST_VISION
+            const auto& m = j->image.meta;
+            std::cout << "| " << m.grid_t << " " << m.grid_h << " " << m.grid_w;
+#endif
             std::cout << "\n";
         }
         return 0;
@@ -137,6 +156,18 @@ int main(int argc, char** argv) {
         text += "山";
     long_body.replace(body.find("确认"), 6, text);
     auto long_job = make(long_body);
+#ifndef CLEF_TEST_VISION
+    const auto visual = std::string(R"({"images":["data:image/png;base64,AQID"],)") + body.substr(1);
+    auto photo = make(visual);
+    auto text_job = make(body);
+    assert(photo->ids.size() == text_job->ids.size() + 67);
+    assert(photo->ids[36] == 248053 && photo->ids[37] == 248056 && photo->ids[101] == 248054);
+    assert(lane.enqueue(text_job) && lane.enqueue(photo) && lane.enqueue(make(body)));
+    assert(lane.tick(false) && last_batch == 1 && lane.pending() == 2);
+    assert(lane.tick(false) && photo->done.get_future().get() == 200);
+    assert(lane.tick(false) && trace == "SLS");
+    trace.clear();
+#endif
     {
         auto deferred = make(body);
         auto response = deferred->done.get_future();
@@ -198,12 +229,27 @@ int main(int argc, char** argv) {
     ctx.scheduler = &scheduler;
     post(ctx, body, 404);
     ctx.decisions = &lane;
+    // A full queue must reject before doing schema and image work.
+    std::vector<joint::Task> full;
+    for (int i = 0; i < 8; ++i) {
+        auto j = lane.submit(body, joint::Clock::now() + std::chrono::seconds(10));
+        assert(j);
+        full.push_back(j);
+    }
+    post(ctx, "{}", 429);
+    for (auto& j : full) j->cancelled = true;
+    scheduler.step_once();
+    assert(!lane.pending());
+    for (int i = 0; i < 9; ++i) post(ctx, "{}", 400);
     post(ctx, body, 504, 1); // no worker yet
     scheduler.step_once();
     assert(trace.empty());
     scheduler.start();
     assert(post(ctx, body, 400, 5000, "/v1/chat/completions").find("only supports") != std::string::npos);
     post(ctx, "{}", 400);
+    for (auto media : {R"("images":[])", R"("images":["https://invalid.example/a.png"])",
+                       R"("images":["a","b"])", R"("videos":["test"])"})
+        post(ctx, std::string("{") + media + "," + body.substr(1), 400);
     post(ctx, body, 400, 15001);
     post(ctx, body, 400, 5000, "/v1/completions");
     post(ctx, body, 400, 5000, "/v1/responses");

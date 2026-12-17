@@ -224,6 +224,7 @@ struct Qwen4MTPWeights {
 
 struct Qwen4Engine;
 struct Qwen4RuntimeOptions {
+    Qwen4Engine* vision_owner = nullptr; // Shared GPU worker only. Owned and freed by generation.
     const Qwen4Engine* ple_owner = nullptr; // Owned by the primary, which must outlive this engine.
     uint32_t max_ctx          = 4096;
     uint32_t max_batch        = 1;     /* Concurrent sessions pool capacity (1..32) */
@@ -476,7 +477,9 @@ bool qwen4_engine_prefill_ragged_chunks(Qwen4Engine* eng,
                                         uint32_t n_items,
                                         const Qwen4RaggedChunkItem* items,
                                         int32_t* next_tokens_out);
-bool qwen4_engine_clef_long(Qwen4Engine* eng, const int32_t* tokens, uint32_t n, uint32_t step, uint32_t start);
+struct Qwen4VisionSpan;
+bool qwen4_engine_clef_long(Qwen4Engine* eng, const int32_t* tokens, uint32_t n, uint32_t step,
+                             uint32_t start, const Qwen4VisionSpan* image = nullptr);
 uint32_t qwen4_engine_prefill_chunk_cap(const Qwen4Engine* eng);
 
 /* Dynamic-slot batched decode across arbitrary active slot_ids[0..B-1] (B in [1, max_batch]).

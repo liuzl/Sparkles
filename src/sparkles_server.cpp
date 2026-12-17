@@ -924,7 +924,7 @@ static HttpReadStatus read_http_request(int fd, HttpRequest& req) {
         if (q != std::string::npos) req.path.resize(q);
     }
 
-    const size_t body_limit = req.path == "/v1/systemone" ? 65536u : MAX_BODY_BYTES;
+    const size_t body_limit = req.path == "/v1/systemone" ? joint::body_limit : MAX_BODY_BYTES;
     bool   has_cl = false;
     size_t content_length = 0u;
     bool   has_te = false;
@@ -1402,6 +1402,7 @@ static void handle_health(int fd, const ServerContext& ctx) {
         << "\"has_vision\":" << (caps.has_vision ? "true" : "false") << ","
         << "\"kv_page_tokens\":" << caps.kv_page_tokens << ","
         << "\"clef_ready\":" << (ctx.decisions && ctx.decisions->healthy() ? "true":"false") << ","
+        << "\"clef_vision\":" << (ctx.decisions && ctx.decisions->vision() ? "true":"false") << ","
         << "\"clef_pending\":" << (ctx.decisions ? ctx.decisions->pending():0) << ","
         << "\"active_slots\":" << st.active_slots << ","
         << "\"decoding_slots\":" << st.decoding_slots << ","
@@ -3285,17 +3286,18 @@ static void handle_decision(int fd, const HttpRequest& req, const ServerContext&
     auto end=req.started+std::chrono::milliseconds(req.timeout_ms);
     joint::Task job;
     try {
-        job=ctx.decisions->prepare(req.body,end);
+        job=ctx.decisions->submit(req.body,end);
+    } catch(const joint::TooLarge&) {
+        return send_error(fd,413,"Payload Too Large","Decision text exceeds 64 KiB");
     } catch(const std::invalid_argument&) {
         return send_error(fd,400,"Bad Request","Invalid Clef request or token limit");
     }
-    auto result=job->done.get_future();
-    if (job->expired()) return send_error(fd,504,"Gateway Timeout","Decision expired");
-    if (!ctx.decisions->enqueue(job)) {
-        if (job->expired()) return send_error(fd,504,"Gateway Timeout","Decision expired");
+    if (!job) {
+        if (joint::Clock::now() >= end) return send_error(fd,504,"Gateway Timeout","Decision expired");
         if (!ctx.decisions->healthy()) return send_error(fd,503,"Service Unavailable","Clef unavailable");
         return send_error(fd,429,"Too Many Requests","Decision queue full");
     }
+    auto result=job->done.get_future();
     ctx.scheduler->wake_auxiliary();
     while (result.wait_until(std::min(end,joint::Clock::now()+std::chrono::milliseconds(10)))!=std::future_status::ready) {
         if (g_shutdown.load() || is_client_disconnected(fd)) { job->cancelled=true; return; }
@@ -3329,7 +3331,7 @@ static bool handle_client(int client_fd, const ServerContext* ctx, const Release
         return false;
     }
     if (st == HttpReadStatus::PAYLOAD_TOO_LARGE) {
-        send_error(client_fd, 413, "Payload Too Large", req.path == "/v1/systemone" ? "Request body exceeds 64 KiB limit" : "Request body exceeds 32 MB limit");
+        send_error(client_fd, 413, "Payload Too Large", req.path == "/v1/systemone" ? "Request body exceeds 2 MiB limit" : "Request body exceeds 32 MB limit");
         return false;
     }
     if (st != HttpReadStatus::OK) {

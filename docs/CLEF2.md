@@ -77,7 +77,7 @@ tokens. Choice returns the winning key and probabilities. Noul returns the proba
 of true. Score returns an expected zero-based index, probabilities and a legend.
 State may be a string, object or array. Each question can include instructions.
 
-Limits are 64 KiB per JSON body, 16,384 encoded tokens including the schema,
+Limits are 64 KiB excluding the image URI, 16,384 tokens including the schema and image,
 1–64 questions and 2–255 options per choice or score. Eight requests may be
 pending including work in progress. An idle worker can batch up to six compatible
 short requests totaling at most 2,032 tokens. Long inputs use causal padding
@@ -87,6 +87,37 @@ and fixed 256-token projection tiles. Padding is excluded from the head and usag
 parsing and queueing. Socket reads retain the server read deadline. A full queue
 returns 429, an expired request 504, and an unavailable decision engine 503.
 An expired or disconnected request may finish its current GPU step.
+
+## Single-image decisions
+
+Run in `shared` mode with the generation model's matching BF16
+`--vision-weights /path/to/qwen4_vision.bin`. Check both `clef_ready` and
+`clef_vision` on `/health`. Confirm the vision weights and preprocessing match
+your Clef-2 release before serving. The server reuses the configured generation
+encoder and its embedding cache without comparing a second checkpoint at runtime.
+The shared GPU worker synchronizes the encoder stream before copying embeddings
+to the decision engine's own staging buffer. Images run individually, outside
+text microbatches. They use the same generation priority and timeout policy.
+
+Pass one base64 image data URI in the top-level `images` array. The server
+rejects remote URLs, multiple images and video. The request body may be at
+most 2 MiB, the decoded image at most 2,097,152 pixels, and the resized grid
+at most 2,048 visual tokens. Overlong inputs are rejected without truncation.
+
+```python
+import base64, json, pathlib, urllib.request
+
+data = base64.b64encode(pathlib.Path("receipt.png").read_bytes()).decode()
+body = {
+    "model": "clef-2-q4gb10",
+    "state": "Read this receipt.",
+    "images": ["data:image/png;base64," + data],
+    "questions": {"large": {"type": "noul", "instructions": "Is the total over $50?"}},
+}
+req = urllib.request.Request("http://127.0.0.1:8000/v1/systemone",
+                             json.dumps(body).encode(), {"Content-Type": "application/json"})
+print(json.load(urllib.request.urlopen(req, timeout=10))["answers"])
+```
 
 ## Verify
 
@@ -101,3 +132,26 @@ a running server. For GPU validation, send the example to a running shared serve
 check the startup matrix counters, and compare answers and token counts against
 a fixed native reference. Measure generation alone and with concurrent decisions,
 including the waiting time of decisions that complete after the stream ends.
+
+### Vision checks
+
+Use Pillow and DejaVu Sans for fixtures. The reference command runs trusted
+local Clef-2 processor code and requires its Python dependencies. The native
+encoder check links the CUDA build and runs CPU preprocessing without loading
+model weights. Compare grid dimensions, token IDs and all question/option spans.
+
+```bash
+make clef-vision-encode
+hf="$SPARKLES_CLEF_DIR/hf"
+tmp=$(mktemp -d)
+python3 tests/test_clef_vision.py fixtures > "$tmp/cases"
+python3 tests/test_clef_vision.py reference "$hf" < "$tmp/cases" > "$tmp/ref"
+build/clef-vision-encode "$hf" encode < "$tmp/cases" > "$tmp/native"
+diff -w "$tmp/ref" "$tmp/native"
+python3 tests/test_clef_vision.py live http://127.0.0.1:8000
+```
+
+The live check varies the payment status, receipt total or tallest bar at two
+resolutions. It thresholds noul at 0.5 and rounds score to the nearest level.
+These are correlated questions about the same visual fact. The check measures
+basic image conditioning, not general OCR accuracy or BF16 probability parity.
