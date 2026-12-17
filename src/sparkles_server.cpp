@@ -1462,7 +1462,10 @@ static void handle_models(int fd, const ServerContext& ctx) {
     oss << "{\"object\":\"list\",\"data\":[{\"id\":" << json_escape(ctx.model_name)
         << ",\"object\":\"model\",\"created\":" << ctx.created_ts
         << ",\"owned_by\":\"sparkles\"}";
-    if (ctx.decisions) oss << ",{\"id\":\"clef-2-q4gb10\",\"object\":\"model\",\"owned_by\":\"sparkles\"}";
+    if (ctx.decisions) {
+        for (const char* id : {joint::model, joint::workers_model})
+            oss << ",{\"id\":" << json_escape(id) << ",\"object\":\"model\",\"owned_by\":\"sparkles\"}";
+    }
     for (const auto& sa : ctx.steering_aliases) {
         if (sa.alias.empty() || sa.alias == ctx.model_name) continue;
         oss << ",{\"id\":" << json_escape(sa.alias)
@@ -2005,7 +2008,7 @@ static void handle_chat_completions(int fd, const HttpRequest& req, const Server
         send_error(fd, 400, "Bad Request", "Invalid JSON body: " + jerr);
         return;
     }
-    if (ctx.decisions && body.str_or("model","")==joint::model)
+    if (ctx.decisions && joint::is_model(body.str_or("model","")))
         return send_error(fd,400,"Bad Request","Clef only supports /v1/systemone");
 
     ParsedTools ptools{};
@@ -2503,7 +2506,7 @@ static void handle_completions(int fd, const HttpRequest& req, const ServerConte
         send_error(fd, 400, "Bad Request", "Invalid JSON body: " + jerr);
         return;
     }
-    if (ctx.decisions && body.str_or("model","")==joint::model)
+    if (ctx.decisions && joint::is_model(body.str_or("model","")))
         return send_error(fd,400,"Bad Request","Clef only supports /v1/systemone");
 
     const JsonValue* pv = body.get("prompt");
@@ -2738,7 +2741,7 @@ static void handle_anthropic_count_tokens(int fd, const HttpRequest& req, const 
         send_anthropic_error(fd, 400, "Bad Request", "Invalid JSON body: " + jerr);
         return;
     }
-    if (ctx.decisions && body.str_or("model","")==joint::model)
+    if (ctx.decisions && joint::is_model(body.str_or("model","")))
         return send_anthropic_error(fd,400,"Bad Request","Clef only supports /v1/systemone");
     if (!body.get("max_tokens")) {
         JsonValue one;
@@ -2785,7 +2788,7 @@ static void handle_anthropic_messages(int fd, const HttpRequest& req, const Serv
         send_anthropic_error(fd, 400, "Bad Request", "Invalid JSON body: " + jerr);
         return;
     }
-    if (ctx.decisions && body.str_or("model","")==joint::model)
+    if (ctx.decisions && joint::is_model(body.str_or("model","")))
         return send_anthropic_error(fd,400,"Bad Request","Clef only supports /v1/systemone");
 
     const uint32_t max_ctx = ctx.backend->caps().max_ctx;
@@ -3029,7 +3032,7 @@ static void handle_openai_responses(int fd, const HttpRequest& req, const Server
         send_error(fd, 400, "Bad Request", "Invalid JSON body: " + jerr);
         return;
     }
-    if (ctx.decisions && body.str_or("model","")==joint::model)
+    if (ctx.decisions && joint::is_model(body.str_or("model","")))
         return send_error(fd,400,"Bad Request","Clef only supports /v1/systemone");
 
     const uint32_t max_ctx = ctx.backend->caps().max_ctx;
@@ -3786,12 +3789,12 @@ int main(int argc, char** argv) {
         const char* opt=getenv("SPARKLES_CLEF_IDLE");
         if ((opt && strcmp(opt,"0") && strcmp(opt,"1")) ||
             std::any_of(steering_aliases.begin(),steering_aliases.end(),
-                        [](const auto& a){ return a.alias==joint::model; })) {
+                        [](const auto& a){ return joint::is_model(a.alias); })) {
             fprintf(stderr,"Invalid SPARKLES_CLEF_IDLE or conflicting Clef alias\n");
             return 1;
         }
         if (host!="127.0.0.1" || backend->caps().model_arch!="qwen4" ||
-            model_name==joint::model || (strcmp(mode,"disk") && strcmp(mode,"shared"))) {
+            joint::is_model(model_name) || (strcmp(mode,"disk") && strcmp(mode,"shared"))) {
             fprintf(stderr,"Clef requires loopback Qwen4 and SPARKLES_CLEF=disk or shared\n");
             return 1;
         }

@@ -44,9 +44,10 @@ struct MockHead final : joint::Head {
             out[i] = float(i % 3);
         return inject_error ? -1 : 0;
     }
-    int slice(const int*, int n, const int* meta, int len, float* out, int count, int start, int end, const ImageSpanPayload* image) {
+    int slice(const int*, int n, const int* meta, int len, float* out, int count, int start, int end, const std::vector<ImageSpanPayload>& images) {
         if (throw_error) throw std::runtime_error("mock slice");
-        if (image) assert(image->meta.tok_offset == 37 && image->meta.tok_len == 64);
+        for (size_t i = 0; i < images.size(); ++i)
+            assert(images[i].meta.tok_offset == 37 + i * 66 && images[i].meta.tok_len == 64);
         assert(len > 3 && meta[0] == 1 && meta[1] == n && meta[2] == 3);
         if (!start)
             position = 0;
@@ -128,8 +129,9 @@ int main(int argc, char** argv) {
             for (auto x : j->meta)
                 std::cout << x << " ";
 #ifdef CLEF_TEST_VISION
-            const auto& m = j->image.meta;
-            std::cout << "| " << m.grid_t << " " << m.grid_h << " " << m.grid_w;
+            std::cout << "|";
+            for (const auto& img : j->media)
+                std::cout << " " << img.meta.grid_t << " " << img.meta.grid_h << " " << img.meta.grid_w;
 #endif
             std::cout << "\n";
         }
@@ -166,6 +168,20 @@ int main(int argc, char** argv) {
     assert(lane.tick(false) && last_batch == 1 && lane.pending() == 2);
     assert(lane.tick(false) && photo->done.get_future().get() == 200);
     assert(lane.tick(false) && trace == "SLS");
+    auto pair = make(std::string(R"({"images":["data:image/png;base64,AQID","data:image/png;base64,BAUG"],)") + body.substr(1));
+    assert(pair->ids.size() == photo->ids.size() + 66 && pair->ids[102] == 248053);
+    assert(lane.enqueue(pair) && lane.tick(false) && pair->done.get_future().get() == 200);
+    auto alias = body;
+    alias.replace(alias.find(joint::model), std::strlen(joint::model), joint::workers_model);
+    auto w = make(alias);
+    assert(w->ids == text_job->ids && w->meta == text_job->meta);
+    std::fill(w->scores.begin(), w->scores.end(), 0.f);
+    assert(w->response().find(R"("confidence":0,)") != std::string::npos);
+    w->scores[0] = std::log(3.f);
+    assert(w->response().find(R"("confidence":0.25,)") != std::string::npos);
+    w->scores[0] = 0;
+    w->model_name = joint::model;
+    assert(w->response().find(R"("confidence":0.5,)") != std::string::npos);
     trace.clear();
 #endif
     {
@@ -247,7 +263,17 @@ int main(int argc, char** argv) {
     scheduler.start();
     assert(post(ctx, body, 400, 5000, "/v1/chat/completions").find("only supports") != std::string::npos);
     post(ctx, "{}", 400);
-    for (auto media : {R"("images":[])", R"("images":["https://invalid.example/a.png"])",
+    auto hosted = body;
+    hosted.replace(hosted.find(joint::model), std::strlen(joint::model), joint::workers_model);
+    post(ctx, hosted, 400, 5000, "/v1/chat/completions");
+    assert(post(ctx, hosted, 200).find(R"("model":"clef-2")") != std::string::npos);
+    std::string many = R"({"images":[)";
+    for (int i = 0; i < 33; ++i) {
+        if (i) many += ",";
+        many += R"("data:image/png;base64,AQID")";
+    }
+    post(ctx, many + "]," + body.substr(1), 400);
+    for (auto media : {R"("images":null)", R"("images":["https://invalid.example/a.png"])",
                        R"("images":["a","b"])", R"("videos":["test"])"})
         post(ctx, std::string("{") + media + "," + body.substr(1), 400);
     post(ctx, body, 400, 15001);

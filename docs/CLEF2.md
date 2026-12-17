@@ -88,7 +88,17 @@ parsing and queueing. Socket reads retain the server read deadline. A full queue
 returns 429, an expired request 504, and an unavailable decision engine 503.
 An expired or disconnected request may finish its current GPU step.
 
-## Single-image decisions
+### Confidence modes
+
+`clef-2-q4gb10` retains the open release convention for choice and score:
+the largest option probability. The optional `clef-2` alias estimates the
+Workers AI confidence statistic as `(K * sum(p_i^2) - 1) / (K - 1)` before
+rounding, using K options. This formula was inferred from observed responses.
+It is not a published calibration guarantee. Both IDs run the same local
+weights and use the same input limits and rejection behavior. The alias
+changes only the returned model name and confidence statistic.
+
+## Image decisions
 
 Run in `shared` mode with the generation model's matching BF16
 `--vision-weights /path/to/qwen4_vision.bin`. Check both `clef_ready` and
@@ -96,13 +106,18 @@ Run in `shared` mode with the generation model's matching BF16
 your Clef-2 release before serving. The server reuses the configured generation
 encoder and its embedding cache without comparing a second checkpoint at runtime.
 The shared GPU worker synchronizes the encoder stream before copying embeddings
-to the decision engine's own staging buffer. Images run individually, outside
+to the decision engine's own staging buffer. Visual requests run individually, outside
 text microbatches. They use the same generation priority and timeout policy.
 
-Pass one base64 image data URI in the top-level `images` array. The server
-rejects remote URLs, multiple images and video. The request body may be at
-most 2 MiB, the decoded image at most 2,097,152 pixels, and the resized grid
-at most 2,048 visual tokens. Overlong inputs are rejected without truncation.
+Pass up to 32 ordered base64 data URIs in the top-level `images` array.
+For a before/after comparison, put the earlier image first and specify which
+state matters in the question. All images in one request are scored jointly.
+The server rejects remote URLs and video. The request body may be at most
+2 MiB. Each image is limited to 2,097,152 decoded pixels and 2,048 visual
+tokens, with 4,096 visual tokens total. These local memory limits can bind
+well before the image count. Overlong inputs are rejected without truncation.
+The processor inserts a single newline after all image markers, matching
+the open release. Observed hosted usage for two images was one token higher.
 
 ```python
 import base64, json, pathlib, urllib.request

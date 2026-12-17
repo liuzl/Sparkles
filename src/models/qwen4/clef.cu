@@ -225,7 +225,7 @@ struct Head final : joint::Head {
         return has_vision && sparkles::prepare_qwen4_image(bytes.data(), bytes.size(), image, err, 2097152);
     }
     int slice(const int*, int, const int*, int, float*, int, int, int,
-              const sparkles::ImageSpanPayload*) override;
+              const std::vector<sparkles::ImageSpanPayload>&) override;
     const string dir;
     explicit Head(const string& root) : dir(root), weights(dir + "/hf/joint_head.safetensors") {}
 
@@ -479,8 +479,8 @@ namespace clef {
 // Resume exactly one stable long-prefill slice. Only one long request owns
 // slot zero. A new request always resets it, including after cancellation.
 int Head::slice(const int* ids, int n, const int* meta, int len, float* out, int scores, int start,
-                int end, const sparkles::ImageSpanPayload* image) try {
-    REQUIRE(engine && ids && meta && out && n > 0 && (image || n > 1024) && n <= Context);
+                int end, const std::vector<sparkles::ImageSpanPayload>& media) try {
+    REQUIRE(engine && ids && meta && out && n > 0 && (!media.empty() || n > 1024) && n <= Context);
     REQUIRE(start >= 0 && start < end && start % 256 == 0 && end % 256 == 0 && end <= ((n + 255) & ~255) &&
             end - start <= 2048);
     auto records = parse(meta, len, n, scores, 1);
@@ -491,14 +491,15 @@ int Head::slice(const int* ids, int n, const int* meta, int len, float* out, int
     }
     std::vector<int> padded(ids, ids + n);
     padded.resize((n + 255) & ~255, 0);
-    Qwen4VisionSpan span{};
-    if (image) {
-        auto* prep = static_cast<const Qwen4VisionPreprocessedImage*>(image->backend_data.get());
-        REQUIRE(has_vision && prep && prep->num_tokens == image->meta.tok_len);
-        span = {image->meta.tok_offset, prep->num_tokens, prep->grid_t, prep->grid_h, prep->grid_w,
-                prep->content_hash, prep->patches_f32.data(), prep->num_patches};
+    std::vector<Qwen4VisionSpan> spans;
+    spans.reserve(media.size());
+    for (const auto& image : media) {
+        auto* prep = static_cast<const Qwen4VisionPreprocessedImage*>(image.backend_data.get());
+        REQUIRE(has_vision && prep && prep->num_tokens == image.meta.tok_len);
+        spans.push_back({image.meta.tok_offset, prep->num_tokens, prep->grid_t, prep->grid_h, prep->grid_w,
+                prep->content_hash, prep->patches_f32.data(), prep->num_patches});
     }
-    REQUIRE(qwen4_engine_clef_long(engine, padded.data(), end, end - start, start, image ? &span : nullptr));
+    REQUIRE(qwen4_engine_clef_long(engine, padded.data(), end, end - start, start, spans.data(), spans.size()));
     if (end >= n)
         infer(records[0], ids, hidden, out);
     return 0;

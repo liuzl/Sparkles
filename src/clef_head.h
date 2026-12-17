@@ -16,7 +16,7 @@ struct Head {
     virtual bool vision() const { return false; }
     virtual bool prepare_image(const std::vector<uint8_t>&, sparkles::ImageSpanPayload&) { return false; }
     virtual int slice(const int*, int, const int*, int, float*, int, int, int,
-                      const sparkles::ImageSpanPayload*) = 0;
+                      const std::vector<sparkles::ImageSpanPayload>&) = 0;
 };
 std::unique_ptr<Head> load_head(const std::string& dir, sparkles::SparklesBackend* owner);
 } // namespace joint

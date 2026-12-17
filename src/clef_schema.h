@@ -17,6 +17,8 @@ constexpr size_t text_limit = 65536;
 constexpr size_t body_limit = 2u << 20;
 struct TooLarge {};
 constexpr char model[] = "clef-2-q4gb10";
+constexpr char workers_model[] = "clef-2";
+inline bool is_model(const string& name) { return name == model || name == workers_model; }
 
 inline void check(bool ok) {
     if (!ok)
@@ -50,7 +52,8 @@ struct Input {
     std::vector<float> scores;
     std::vector<Field> fields;
 
-    sparkles::ImageSpanPayload image;
+    std::vector<sparkles::ImageSpanPayload> media;
+    string model_name = model;
 
     void prepare(const string& body, Head& head) {
         JsonValue req;
@@ -60,7 +63,8 @@ struct Input {
             throw TooLarge{};
         check(valid);
         auto state = req.get("state"), qs = req.get("questions");
-        check(req.obj.size() == (images ? 4u : 3u) && req.str_or("model", "") == model && state &&
+        model_name = req.str_or("model", "");
+        check(req.obj.size() == (images ? 4u : 3u) && is_model(model_name) && state &&
               (state->is_string() || state->is_object() || state->is_array()) && qs && qs->is_object() &&
               !qs->obj.empty() && qs->obj.size() <= 64);
         auto render = [](const JsonValue& v) { return v.is_string() ? v.sval : canonical(v); };
@@ -81,22 +85,35 @@ struct Input {
              "Each answer must be exactly one of that field's allowed "
              "options.<|im_end|>\n<|im_start|>user\nSTATE:\n");
         if (images) {
-            check(head.vision() && images->is_array() && images->arr.size() == 1 && images->arr[0].is_string());
-            const auto& uri = images->arr[0].sval;
-            if (body.size() - uri.size() > text_limit)
+            check(images->is_array() && images->arr.size() <= 32);
+            size_t text_bytes = body.size();
+            for (const auto& item : images->arr) {
+                check(item.is_string() && item.sval.size() <= text_bytes);
+                text_bytes -= item.sval.size();
+            }
+            if (text_bytes > text_limit)
                 throw TooLarge{};
-            std::vector<uint8_t> bytes;
-            string mime, err;
-            check(sparkles::parse_image_data_uri(uri, bytes, mime, body_limit, err) &&
-                  head.prepare_image(bytes, image));
-            // Official encode_record inserts the expanded media prefix before state.
-            push("<|vision_start|>");
-            check(ids[n - 1] == 248053 && image.meta.tok_len && image.meta.tok_len <= 2048 &&
-                  image.meta.tok_len <= size_t(context - n));
-            image.meta.tok_offset = n;
-            std::fill_n(ids.data() + n, image.meta.tok_len, 248056);
-            n += image.meta.tok_len;
-            push("<|vision_end|>\n");
+            size_t remaining = 4096;
+            for (const auto& item : images->arr) {
+                check(head.vision() && remaining);
+                std::vector<uint8_t> bytes;
+                string mime, err;
+                auto& image = media.emplace_back();
+                check(sparkles::parse_image_data_uri(item.sval, bytes, mime, body_limit, err) &&
+                      head.prepare_image(bytes, image));
+                push("<|vision_start|>");
+                const size_t count = image.meta.tok_len;
+                check(n > 0 && ids[n - 1] == 248053 && count && count <= 2048 &&
+                      count <= remaining && count <= size_t(context - n));
+                remaining -= count;
+                image.meta.tok_offset = n;
+                std::fill_n(ids.data() + n, count, 248056);
+                n += count;
+                push("<|vision_end|>");
+            }
+            // The release processor emits one newline after the whole media prefix.
+            if (!media.empty())
+                push("\n");
         }
         push(render(*state));
         push("\n\nSCHEMA FIELDS:\n");
@@ -167,7 +184,7 @@ struct Input {
 
     string response() const {
         std::ostringstream out;
-        out << "{\"model\":" << json_escape(model) << ",\"answers\":{";
+        out << "{\"model\":" << json_escape(model_name) << ",\"answers\":{";
         size_t offset = 0;
         auto rounded = [](double v) { return std::nearbyint(v * 10000.) / 10000.; };
         out.precision(12);
@@ -177,18 +194,25 @@ struct Input {
             auto first = scores.begin() + offset;
             auto best = *std::max_element(first, first + f.keys.size());
             std::map<string, double> p;
-            double sum = 0, expected = 0;
+            double sum = 0, expected = 0, squares = 0;
             for (auto& k : f.keys) {
                 double v = scores.at(offset++);
                 if (!std::isfinite(v))
                     throw std::runtime_error("invalid logits");
                 sum += (p[k] = std::exp(v - best));
+                squares += p[k] * p[k];
             }
             out << json_escape(f.name) << ":{\"type\":" << json_escape(f.kind);
             if (f.kind == "noul")
                 out << ",\"noul\":" << rounded(p.at("true") / sum);
             else {
-                out << ",\"confidence\":" << rounded(1. / sum) << ",\"probabilities\":{";
+                // The release uses max probability. The opt-in Workers alias
+                // estimates its observed normalized concentration before rounding.
+                const double k = f.keys.size();
+                const double confidence = model_name == workers_model
+                    ? std::clamp((k * squares / (sum * sum) - 1.) / (k - 1.), 0., 1.)
+                    : 1. / sum;
+                out << ",\"confidence\":" << rounded(confidence) << ",\"probabilities\":{";
                 for (size_t i = 0; i < f.keys.size(); i++) {
                     auto& k = f.keys[i];
                     if (i)

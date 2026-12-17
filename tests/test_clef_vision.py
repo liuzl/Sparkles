@@ -63,15 +63,15 @@ def reference(path):
     p = AutoProcessor.from_pretrained(path, trust_remote_code=True, local_files_only=True)
     for line in sys.stdin:
         req = json.loads(line)
-        raw = base64.b64decode(req["images"][0].split(",")[1])
-        req["images"] = [Image.open(io.BytesIO(raw))]
+        req["images"] = [Image.open(io.BytesIO(base64.b64decode(s.split(",")[1]))).convert("RGB")
+                         for s in req.get("images", [])]
         r = encode_record(p.tokenizer, req, processor=p)
         meta = [len(r.input_ids), len(r.questions)]
         for q in r.questions:
             meta.extend([q.question_type, *q.question_span, len(q.option_ids)])
             for span in q.option_spans:
                 meta.extend(span)
-        print(*r.input_ids, "|", *meta, "|", *r.media["image_grid_thw"][0].tolist())
+        print(*r.input_ids, "|", *meta, "|", *(r.media["image_grid_thw"].flatten().tolist() if r.media else []))
 
 
 def live(url):

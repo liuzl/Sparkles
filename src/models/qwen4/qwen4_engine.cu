@@ -14915,7 +14915,7 @@ bool qwen4_engine_prefill_chunk(Qwen4Engine* eng,
 // One scheduler tick. Fixed projection tiles preserve the arithmetic path
 // when generation pressure changes the number of tiles in a tick.
 bool qwen4_engine_clef_long(Qwen4Engine* eng, const int32_t* tokens, uint32_t n,
-                            uint32_t step, uint32_t start, const Qwen4VisionSpan* image) {
+                            uint32_t step, uint32_t start, const Qwen4VisionSpan* images, uint32_t num_images) {
     if (!eng || !eng->opts.hidden_out || !tokens || !step || start >= n || n - start != step ||
         eng->session_pos[0] != start || start % 256u || n > eng->opts.max_ctx || step > eng->T_cap ||
         step > 256u * MAX_BATCH_SESSIONS || step % 256u) return false;
@@ -14931,8 +14931,8 @@ bool qwen4_engine_clef_long(Qwen4Engine* eng, const int32_t* tokens, uint32_t n,
         Qwen4Engine* engine;
         ~ClearPlan() { engine->clef_plan = nullptr; }
     } clear{eng};
-    const bool ok = image
-        ? qwen4_engine_prefill_multimodal(eng, 0, tokens + start, step, image, 1, start,
+    const bool ok = num_images
+        ? qwen4_engine_prefill_multimodal(eng, 0, tokens + start, step, images, num_images, start,
                                            nullptr, nullptr, false, nullptr, false)
         : qwen4_engine_prefill_chunk(eng, 0, tokens + start, step, false, nullptr, nullptr);
     return ok && eng->session_pos[0] == n;

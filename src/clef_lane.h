@@ -70,14 +70,14 @@ class Lane {
                 return true;
             }
             size_t n = current->ids.size();
-            if (n <= 1024 && !current->image.meta.tok_len) {
+            if (n <= 1024 && current->media.empty()) {
                 pack.reserve(6);
                 pack.push_back(std::move(current));
                 // Never wait to fill a batch or combine different precision regimes.
                 while (!chat && !waiting.empty() && pack.size() < 6) {
                     size_t m = waiting.front()->ids.size();
                     size_t first = pack.front()->ids.size();
-                    if (waiting.front()->image.meta.tok_len || waiting.front()->expired() || first < 128 || m < 128 || m > 1024 ||
+                    if (!waiting.front()->media.empty() || waiting.front()->expired() || first < 128 || m < 128 || m > 1024 ||
                         (first < 384) != (m < 384) || n + m > 2032)
                         break;
                     n += m;
@@ -93,7 +93,7 @@ class Lane {
             std::vector<int> meta{1};
             meta.insert(meta.end(), j.meta.begin(), j.meta.end());
             if (head->slice(j.ids.data(), n, meta.data(), meta.size(), j.scores.data(), j.scores.size(),
-                            j.offset, end, j.image.meta.tok_len ? &j.image : nullptr))
+                            j.offset, end, j.media))
                 failed = true;
             j.offset = end;
             if (failed || end >= n || j.expired())
@@ -134,8 +134,8 @@ class Lane {
         job->prepare(body, *head);
         return job;
     }
-    // Reserve capacity before parsing. A single decoded image can retain
-    // 48 MiB of patches, and the server may have 64 concurrent HTTP workers.
+    // Reserve capacity before parsing. A visual request can retain
+    // 96 MiB of patches, and the server may have 64 concurrent HTTP workers.
     Task submit(const string& body, Clock::time_point deadline) {
         {
             std::lock_guard<std::mutex> lock(mu);
