@@ -188,6 +188,11 @@ bool m5_parse_hybrid_pattern(const std::string& pattern,
 }
 
 bool m5_is_model_dir(const std::string& model_path) {
+    // Auto-detection also probes standalone Qwen4 weights. Never load these as JSON.
+    constexpr char suffix[] = ".q4gb10";
+    constexpr size_t len = sizeof(suffix) - 1;
+    if (model_path.size() >= len && model_path.compare(model_path.size() - len, len, suffix) == 0 &&
+        !dir_exists(model_path)) return false;
     const std::string cfg_path = resolve_config_path(model_path);
     if (!file_exists(cfg_path)) return false;
     std::string raw;
