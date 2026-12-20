@@ -2,8 +2,9 @@
 """Compact offline logprob & greedy continuation vector verifier for Sparkles.
 
 Modeled on antirez/ds4's `ds4_test --logprob-vectors` / `--local-golden-vectors`.
-Supports both Qwen4-35B-A3B (`build/qwen4_engine`) and Inkling-2-Mini
-(`build/inkling2_engine`).
+Supports Qwen4-35B-A3B (`build/qwen4_engine`), Inkling-2-Mini
+(`build/inkling2_engine`), Mistral 5 (`build/m5_engine`), and Muse-Glimmer
+(`build/glimmer_engine`).
 
 Modes:
   1. Pure-CPU self-test (no model or GPU required):
@@ -36,7 +37,7 @@ import tempfile
 from typing import Any
 
 SCHEMA_VERSION = 1
-SUPPORTED_ARCHES = ("qwen4", "inkling2")
+SUPPORTED_ARCHES = ("qwen4", "inkling2", "m5", "glimmer")
 
 # Curated deterministic 4-prompt probe covering factual/prose, code, math, and JSON.
 CURATED_PROMPTS: list[dict[str, str]] = [
@@ -105,7 +106,7 @@ def default_engine_path(arch: str) -> Path:
 
 
 def render_prompt_for_arch(prompt: str, arch: str, raw_prompt: bool = False) -> str:
-    """Render a deterministic non-thinking chat prompt for Qwen4 or Inkling-2-Mini."""
+    """Render a deterministic non-thinking chat prompt for Qwen4, Inkling-2-Mini, Mistral 5, or Muse-Glimmer."""
     if raw_prompt:
         return prompt
     if arch == "qwen4":
@@ -119,6 +120,25 @@ def render_prompt_for_arch(prompt: str, arch: str, raw_prompt: bool = False) -> 
         return (
             "<|message_system|><|content_text|>Thinking effort level: 0.0<|end_message|>"
             f"<|message_user|><|content_text|>{prompt}<|end_message|>"
+        )
+    if arch == "m5":
+        # Matches M5Tokenizer::apply_chat_template(..., enable_thinking=0 / reasoning_effort="off") (Mistral v15 Tekken)
+        return f"<s>[INST]{prompt}[/INST]"
+    if arch == "glimmer":
+        # Matches GlimmerTokenizer::apply_chat_template(..., enable_thinking=0 / reasoning_effort="off")
+        esc = prompt.replace("<|", "< |").replace("<image>", "< image>").replace("<video>", "< video>")
+        return (
+            "<|begin_of_text|><|start|>system<|message|>"
+            "You are an open source large language model trained by Meta Superintelligence Labs\n\n"
+            "Knowledge cutoff: 2026-02-28.\n\n"
+            "Reasoning strength: 8.\n\n"
+            "Use the appropriate recipient for each message:\n\n"
+            '- "self": private reasoning and tool planning.\n'
+            '- "commentary": user-visible intermediate updates while the assistant will continue working, including messages sent to the user before or between tool calls.\n'
+            '- "user": messages that end the assistant turn, such as a completed response or clarification question that waits for the user\'s reply; do not use for pre-tool updates or partial responses.\n\n'
+            '# Valid recipients: "self", "commentary", "user".<|eot|>'
+            f"<|start|>user<|message|>{esc}<|eot|>"
+            "<|start|>assistant to=user<|message|>"
         )
     raise ValueError(f"Unsupported arch: {arch}")
 
@@ -332,6 +352,110 @@ def format_summary_table(results: list[PromptCompareResult], arch: str) -> str:
     return "\n".join(lines)
 
 
+def build_batch_engine_command(
+    engine_path: str | Path,
+    arch: str,
+    model_path: str | Path,
+    manifest_path: str | Path,
+    extra_args: list[str] | None = None,
+) -> list[str]:
+    """Construct load-once --batch-cases CLI invocation for qwen4_engine, inkling2_engine, or m5_engine."""
+    if arch not in SUPPORTED_ARCHES:
+        raise ValueError(f"Unsupported arch: {arch}")
+    cmd = [
+        str(engine_path),
+        "--model",
+        str(model_path),
+        "--batch-cases",
+        str(manifest_path),
+    ]
+    if extra_args:
+        cmd.extend(extra_args)
+    return cmd
+
+
+def build_batch_cases_manifest(
+    case_specs: list[dict[str, Any]],
+    summary_out: str | Path | None = None,
+) -> dict[str, Any]:
+    """Build a uniform --batch-cases JSON manifest for Sparkles standalone engine binaries."""
+    if not case_specs:
+        raise ValueError("case_specs must not be empty")
+    cases: list[dict[str, Any]] = []
+    for idx, spec in enumerate(case_specs):
+        name = str(spec.get("name") or f"case_{idx}")
+        entry: dict[str, Any] = {"name": name}
+        if "token_ids" in spec and spec["token_ids"] is not None:
+            tids = [int(x) for x in spec["token_ids"]]
+            if not tids:
+                raise ValueError(f"case {name!r} has empty token_ids")
+            entry["token_ids"] = tids
+        elif "prompt" in spec and spec["prompt"] is not None:
+            entry["prompt"] = str(spec["prompt"])
+        else:
+            raise ValueError(f"case {name!r} must specify token_ids or prompt")
+
+        if "raw_prompt" in spec and spec["raw_prompt"] is not None:
+            entry["raw_prompt"] = bool(spec["raw_prompt"])
+        if "max_tokens" in spec and spec["max_tokens"] is not None:
+            entry["max_tokens"] = max(0, int(spec["max_tokens"]))
+        if "greedy" in spec and spec["greedy"] is not None:
+            entry["greedy"] = bool(spec["greedy"])
+        if "temp" in spec and spec["temp"] is not None:
+            entry["temp"] = float(spec["temp"])
+        elif "temperature" in spec and spec["temperature"] is not None:
+            entry["temp"] = float(spec["temperature"])
+        if "top_p" in spec and spec["top_p"] is not None:
+            entry["top_p"] = float(spec["top_p"])
+        if "top_k" in spec and spec["top_k"] is not None:
+            entry["top_k"] = max(0, int(spec["top_k"]))
+        if "min_p" in spec and spec["min_p"] is not None:
+            entry["min_p"] = float(spec["min_p"])
+        if "presence_penalty" in spec and spec["presence_penalty"] is not None:
+            entry["presence_penalty"] = float(spec["presence_penalty"])
+        if "seed" in spec and spec["seed"] is not None:
+            entry["seed"] = int(spec["seed"])
+        if "logprobs_top_k" in spec and spec["logprobs_top_k"] is not None:
+            entry["logprobs_top_k"] = max(1, min(64, int(spec["logprobs_top_k"])))
+        if spec.get("dump_logprobs"):
+            entry["dump_logprobs"] = str(spec["dump_logprobs"])
+        if spec.get("dump_tokens"):
+            entry["dump_tokens"] = str(spec["dump_tokens"])
+        if "prefill_only" in spec and spec["prefill_only"] is not None:
+            entry["prefill_only"] = bool(spec["prefill_only"])
+        if "no_mtp" in spec and spec["no_mtp"] is not None:
+            entry["no_mtp"] = bool(spec["no_mtp"])
+        if "mtp_depth" in spec and spec["mtp_depth"] is not None:
+            entry["mtp_depth"] = int(spec["mtp_depth"])
+        if "no_dflash" in spec and spec["no_dflash"] is not None:
+            entry["no_dflash"] = bool(spec["no_dflash"])
+        if "no_dspark" in spec and spec["no_dspark"] is not None:
+            entry["no_dspark"] = bool(spec["no_dspark"])
+        if "no_suffix" in spec and spec["no_suffix"] is not None:
+            entry["no_suffix"] = bool(spec["no_suffix"])
+        cases.append(entry)
+
+    manifest: dict[str, Any] = {"cases": cases}
+    if summary_out is not None and str(summary_out):
+        manifest["summary_out"] = str(summary_out)
+    return manifest
+
+
+def engine_supports_batch_cases(engine_path: str | Path, timeout_s: float = 10.0) -> bool:
+    """Probe `<engine> --help` to detect whether the binary supports `--batch-cases`."""
+    try:
+        proc = subprocess.run(
+            [str(engine_path), "--help"],
+            capture_output=True,
+            text=True,
+            timeout=timeout_s,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    combined = (proc.stdout or "") + "\n" + (proc.stderr or "")
+    return "--batch-cases" in combined
+
+
 def build_engine_command(
     engine_path: str | Path,
     arch: str,
@@ -342,7 +466,7 @@ def build_engine_command(
     top_k: int,
     extra_args: list[str] | None = None,
 ) -> list[str]:
-    """Construct exact CLI invocation for qwen4_engine or inkling2_engine."""
+    """Construct exact CLI invocation for qwen4_engine, inkling2_engine, m5_engine, or glimmer_engine."""
     if arch not in SUPPORTED_ARCHES:
         raise ValueError(f"Unsupported arch: {arch}")
     cmd = [
@@ -417,6 +541,65 @@ def _tokenize_inkling2_tiktoken(model_dir: Path, rendered_prompt: str) -> list[i
     return [int(x) for x in enc.encode(rendered_prompt, allowed_special="all")]
 
 
+def _tokenize_m5_tekken(model_dir: Path, rendered_prompt: str) -> list[int]:
+    """Tokenize a rendered Mistral 5 prompt directly from tekken.json via tiktoken."""
+    import base64
+    import re
+    import tiktoken  # type: ignore
+
+    tekken_path = model_dir / "tekken.json"
+    if not tekken_path.exists():
+        raise FileNotFoundError(f"Missing {tekken_path}")
+    data = json.loads(tekken_path.read_text(encoding="utf-8"))
+    cfg = data.get("config") or {}
+    num_special = int(cfg.get("default_num_special_tokens", 1000))
+    default_vocab = int(cfg.get("default_vocab_size", 0))
+    n4_v6_pat = (
+        r"""[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+"""
+        r"""|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*"""
+        r"""|\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))|\p{N}{1,2}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+"""
+    )
+    pat_str = str(cfg.get("pattern") or n4_v6_pat)
+
+    special_map: dict[str, int] = {}
+    for st in data.get("special_tokens") or []:
+        tstr = st.get("token_str")
+        if tstr:
+            special_map[str(tstr)] = int(st["rank"])
+
+    mergeable_ranks: dict[bytes, int] = {}
+    for entry in data.get("vocab") or []:
+        rank = int(entry["rank"])
+        if default_vocab > 0 and num_special + rank >= default_vocab:
+            continue
+        raw_b = base64.b64decode(entry["token_bytes"])
+        if raw_b not in mergeable_ranks:
+            mergeable_ranks[raw_b] = rank
+
+    enc = tiktoken.Encoding(
+        name="m5_tekken",
+        pat_str=pat_str,
+        mergeable_ranks=mergeable_ranks,
+        special_tokens={},
+    )
+    if not special_map:
+        return [num_special + int(t) for t in enc.encode(rendered_prompt, disallowed_special=())]
+
+    sp_re = re.compile("|".join(re.escape(k) for k in sorted(special_map.keys(), key=len, reverse=True)))
+    out: list[int] = []
+    pos = 0
+    for m in sp_re.finditer(rendered_prompt):
+        if m.start() > pos:
+            seg = rendered_prompt[pos : m.start()]
+            out.extend(num_special + int(t) for t in enc.encode(seg, disallowed_special=()))
+        out.append(special_map[m.group(0)])
+        pos = m.end()
+    if pos < len(rendered_prompt):
+        seg = rendered_prompt[pos:]
+        out.extend(num_special + int(t) for t in enc.encode(seg, disallowed_special=()))
+    return out
+
+
 def tokenize_prompt(
     prompt: str,
     arch: str,
@@ -439,6 +622,11 @@ def tokenize_prompt(
         if arch == "inkling2" and (d / "tiktoken" / "tokenizer.model").exists():
             try:
                 return rendered, _tokenize_inkling2_tiktoken(d, rendered)
+            except Exception as e:
+                last_err = e
+        if arch == "m5" and (d / "tekken.json").exists():
+            try:
+                return rendered, _tokenize_m5_tekken(d, rendered)
             except Exception as e:
                 last_err = e
         if (d / "tokenizer.json").exists() or (d / "tokenizer_config.json").exists():
@@ -488,6 +676,130 @@ def run_engine_for_prompt(
         if not lp_json.exists():
             raise RuntimeError(f"Engine succeeded but did not write {lp_json}")
         return json.loads(lp_json.read_text(encoding="utf-8"))
+
+
+def run_engine_for_prompts_batch(
+    engine_path: Path,
+    arch: str,
+    model_path: Path,
+    prompt_items: list[tuple[str, list[int]]],
+    max_tokens: int,
+    top_k: int,
+    extra_args: list[str],
+    timeout_s: float = 600.0,
+    case_overrides: dict[str, dict[str, Any]] | None = None,
+) -> tuple[dict[str, dict[str, Any]], dict[str, Any] | None]:
+    """Invoke the compiled engine binary ONCE with `--batch-cases` for all prompts."""
+    if not prompt_items:
+        return {}, None
+    clamped_top_k = max(1, min(64, int(top_k)))
+    with tempfile.TemporaryDirectory(prefix="sparkles_lpvec_batch_") as td:
+        td_path = Path(td)
+        manifest_path = td_path / "batch_cases.json"
+        summary_path = td_path / "summary.json"
+        lp_paths: dict[str, Path] = {}
+        case_specs: list[dict[str, Any]] = []
+        for idx, (pid, tok_ids) in enumerate(prompt_items):
+            safe_id = "".join(ch if (ch.isalnum() or ch in ("_", "-")) else "_" for ch in pid)
+            lp_path = td_path / f"case_{idx:02d}_{safe_id}.logprobs.json"
+            lp_paths[pid] = lp_path
+            spec: dict[str, Any] = {
+                "name": pid,
+                "token_ids": [int(x) for x in tok_ids],
+                "max_tokens": int(max_tokens),
+                "greedy": True,
+                "temp": 0.0,
+                "top_p": 1.0,
+                "top_k": 0,
+                "min_p": 0.0,
+                "seed": 42,
+                "logprobs_top_k": clamped_top_k,
+                "dump_logprobs": str(lp_path),
+                "prefill_only": False,
+            }
+            if case_overrides and pid in case_overrides:
+                spec.update(case_overrides[pid])
+                spec["name"] = pid
+                spec["dump_logprobs"] = str(lp_path)
+            case_specs.append(spec)
+
+        manifest = build_batch_cases_manifest(case_specs, summary_out=summary_path)
+        manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+
+        cmd = build_batch_engine_command(
+            engine_path=engine_path,
+            arch=arch,
+            model_path=model_path,
+            manifest_path=manifest_path,
+            extra_args=extra_args,
+        )
+        batch_timeout = float(timeout_s) * max(1, len(prompt_items))
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=batch_timeout)
+        if proc.returncode != 0:
+            raise RuntimeError(
+                f"Engine batch-cases run failed (rc={proc.returncode}): {' '.join(cmd)}\n"
+                f"stderr:\n{proc.stderr[-1500:]}"
+            )
+
+        dumps: dict[str, dict[str, Any]] = {}
+        for pid, _ in prompt_items:
+            lp_path = lp_paths[pid]
+            if not lp_path.exists():
+                raise RuntimeError(f"Engine succeeded but did not write {lp_path} for case {pid!r}")
+            dumps[pid] = json.loads(lp_path.read_text(encoding="utf-8"))
+
+        summary_doc: dict[str, Any] | None = None
+        if summary_path.exists():
+            summary_doc = json.loads(summary_path.read_text(encoding="utf-8"))
+        return dumps, summary_doc
+
+
+def run_engine_for_prompts(
+    engine_path: Path,
+    arch: str,
+    model_path: Path,
+    prompt_items: list[tuple[str, list[int]]],
+    max_tokens: int,
+    top_k: int,
+    extra_args: list[str],
+    timeout_s: float = 600.0,
+    no_batch: bool = False,
+) -> dict[str, dict[str, Any]]:
+    """Run all prompts in 1 single engine boot via `--batch-cases`, falling back if unavailable."""
+    use_batch = (not no_batch) and len(prompt_items) > 0 and engine_supports_batch_cases(engine_path)
+    if use_batch:
+        dumps, _ = run_engine_for_prompts_batch(
+            engine_path=engine_path,
+            arch=arch,
+            model_path=model_path,
+            prompt_items=prompt_items,
+            max_tokens=max_tokens,
+            top_k=top_k,
+            extra_args=extra_args,
+            timeout_s=timeout_s,
+        )
+        return dumps
+
+    if not no_batch and len(prompt_items) > 1:
+        print(
+            f"[vectors:{arch}] notice: {engine_path} --help lacks --batch-cases; "
+            f"falling back to {len(prompt_items)} single-prompt invocations.",
+            file=sys.stderr,
+            flush=True,
+        )
+    dumps = {}
+    for pid, tok_ids in prompt_items:
+        dumps[pid] = run_engine_for_prompt(
+            engine_path=engine_path,
+            arch=arch,
+            model_path=model_path,
+            prompt_token_ids=tok_ids,
+            max_tokens=max_tokens,
+            top_k=top_k,
+            extra_args=extra_args,
+            timeout_s=timeout_s,
+        )
+    return dumps
 
 
 def save_vector_fixture(path: Path, doc: dict[str, Any]) -> None:
@@ -553,7 +865,7 @@ def cmd_capture(args: argparse.Namespace) -> int:
         for k, v in raw_pt.items():
             pretokenized[str(k)] = [int(x) for x in v]
 
-    entries: list[dict[str, Any]] = []
+    prepared: list[tuple[dict[str, str], str, list[int]]] = []
     for pm in CURATED_PROMPTS:
         pid = pm["id"]
         if pid in pretokenized:
@@ -563,18 +875,29 @@ def cmd_capture(args: argparse.Namespace) -> int:
             rendered, tok_ids = tokenize_prompt(
                 pm["prompt"], arch, model_path, tokenizer_dir, raw_prompt=args.raw_prompt
             )
-        print(f"[capture:{arch}] running {pid} ({len(tok_ids)} prompt tokens, max_tokens={args.max_tokens})...", flush=True)
-        raw_dump = run_engine_for_prompt(
-            engine_path=engine_path,
-            arch=arch,
-            model_path=model_path,
-            prompt_token_ids=tok_ids,
-            max_tokens=args.max_tokens,
-            top_k=top_k,
-            extra_args=extra_args,
-            timeout_s=args.timeout,
-        )
-        entries.append(compact_dump_payload(raw_dump, pm, rendered, top_k=top_k))
+        prepared.append((pm, rendered, tok_ids))
+
+    mode_label = "single-prompt (--no-batch)" if args.no_batch else "single-boot (--batch-cases)"
+    print(
+        f"[capture:{arch}] running {len(prepared)} curated prompts via {mode_label} "
+        f"(max_tokens={args.max_tokens}, top_k={top_k})...",
+        flush=True,
+    )
+    raw_dumps = run_engine_for_prompts(
+        engine_path=engine_path,
+        arch=arch,
+        model_path=model_path,
+        prompt_items=[(pm["id"], tok_ids) for pm, _, tok_ids in prepared],
+        max_tokens=args.max_tokens,
+        top_k=top_k,
+        extra_args=extra_args,
+        timeout_s=args.timeout,
+        no_batch=bool(args.no_batch),
+    )
+
+    entries: list[dict[str, Any]] = []
+    for pm, rendered, _ in prepared:
+        entries.append(compact_dump_payload(raw_dumps[pm["id"]], pm, rendered, top_k=top_k))
 
     fixture = {
         "schema_version": SCHEMA_VERSION,
@@ -616,20 +939,26 @@ def cmd_verify(args: argparse.Namespace) -> int:
         require_exact_tokens=not args.allow_token_diff,
     )
 
+    prompt_items = [
+        (str(ref_entry["id"]), [int(x) for x in ref_entry["prompt_token_ids"]])
+        for ref_entry in fixture["prompts"]
+    ]
+    raw_dumps = run_engine_for_prompts(
+        engine_path=engine_path,
+        arch=arch,
+        model_path=model_path,
+        prompt_items=prompt_items,
+        max_tokens=max_tokens,
+        top_k=top_k,
+        extra_args=extra_args,
+        timeout_s=args.timeout,
+        no_batch=bool(args.no_batch),
+    )
+
     results: list[PromptCompareResult] = []
     for ref_entry in fixture["prompts"]:
         pid = str(ref_entry["id"])
-        tok_ids = [int(x) for x in ref_entry["prompt_token_ids"]]
-        raw_dump = run_engine_for_prompt(
-            engine_path=engine_path,
-            arch=arch,
-            model_path=model_path,
-            prompt_token_ids=tok_ids,
-            max_tokens=max_tokens,
-            top_k=top_k,
-            extra_args=extra_args,
-            timeout_s=args.timeout,
-        )
+        raw_dump = raw_dumps[pid]
         cand_entry = {
             "id": pid,
             "generated_token_ids": [int(x) for x in (raw_dump.get("generated_token_ids") or [])],
@@ -697,18 +1026,36 @@ def run_self_test() -> int:
         {p["category"] for p in CURATED_PROMPTS} == {"factual", "code", "math", "json"},
     )
 
-    # 2. Chat template rendering (both architectures + raw prompt)
+    # 2. Chat template rendering (all architectures + raw prompt)
     q_ren = render_prompt_for_arch("Hello", "qwen4", raw_prompt=False)
     check("qwen4_template", "<|im_start|>user\nHello<|im_end|>" in q_ren and "<think></think>" in q_ren, q_ren)
     i_ren = render_prompt_for_arch("Hello", "inkling2", raw_prompt=False)
     check("inkling2_template", "Thinking effort level: 0.0" in i_ren and "<|message_user|><|content_text|>Hello<|end_message|>" in i_ren, i_ren)
+    m5_ren = render_prompt_for_arch("Hello", "m5", raw_prompt=False)
+    check("m5_template", m5_ren == "<s>[INST]Hello[/INST]", m5_ren)
+    g_ren = render_prompt_for_arch("Hello", "glimmer", raw_prompt=False)
+    check(
+        "glimmer_template",
+        g_ren.startswith("<|begin_of_text|><|start|>system<|message|>")
+        and "Reasoning strength: 8." in g_ren
+        and "<|start|>user<|message|>Hello<|eot|><|start|>assistant to=user<|message|>" in g_ren,
+        g_ren,
+    )
     check("raw_template", render_prompt_for_arch("Hello", "qwen4", raw_prompt=True) == "Hello")
+    check("m5_raw_template", render_prompt_for_arch("Hello", "m5", raw_prompt=True) == "Hello")
+    check("glimmer_raw_template", render_prompt_for_arch("Hello", "glimmer", raw_prompt=True) == "Hello")
 
-    # 3. CLI command builder for both architectures
+    # 3. CLI command builder & engine path for all architectures
+    check("m5_default_engine", default_engine_path("m5") == Path("build") / "m5_engine")
+    check("glimmer_default_engine", default_engine_path("glimmer") == Path("build") / "glimmer_engine")
     q_cmd = build_engine_command("build/qwen4_engine", "qwen4", "m.q4gb10", "p.ids", "lp.json", 32, 20, ["--kv-nvfp4"])
     check("qwen4_cmd", "--dump-logprobs" in q_cmd and "--logprobs-top-k" in q_cmd and "--kv-nvfp4" in q_cmd, str(q_cmd))
     i_cmd = build_engine_command("build/inkling2_engine", "inkling2", "models/Inkling-2-Mini", "p.ids", "lp.json", 32, 99, ["--dspark-fp8"])
     check("inkling2_cmd_clamp", i_cmd[i_cmd.index("--logprobs-top-k") + 1] == "64", str(i_cmd))
+    m5_cmd = build_engine_command("build/m5_engine", "m5", "models/Mistral-5-Nano", "p.ids", "lp.json", 32, 20, ["--kv-fp8", "--no-mtp"])
+    check("m5_cmd", m5_cmd[0] == "build/m5_engine" and "--dump-logprobs" in m5_cmd and "--kv-fp8" in m5_cmd and "--no-mtp" in m5_cmd, str(m5_cmd))
+    g_cmd = build_engine_command("build/glimmer_engine", "glimmer", "models/Muse-Glimmer-1.5-30B", "p.ids", "lp.json", 32, 20, ["--no-vision"])
+    check("glimmer_cmd", g_cmd[0] == "build/glimmer_engine" and "--dump-logprobs" in g_cmd and "--no-vision" in g_cmd, str(g_cmd))
 
     # 4. Fixture round-trip save & load (6-decimal rounding)
     ref_steps = [_make_synthetic_step(s, 1000 + s * 100) for s in range(6)]
@@ -741,6 +1088,18 @@ def run_self_test() -> int:
         check("fixture_roundtrip_arch", loaded["arch"] == "qwen4")
         check("fixture_roundtrip_steps", len(loaded["prompts"][0]["steps"]) == 6)
         check("fixture_roundtrip_topk", len(loaded["prompts"][0]["steps"][0]["top_k"]) == 20)
+
+        m5_fixture = dict(fixture, arch="m5", model_name="Mistral-5-Nano", engine_name="m5_engine")
+        m5_vec_p = Path(td) / "m5-local-golden.vec.json"
+        save_vector_fixture(m5_vec_p, m5_fixture)
+        m5_loaded = load_vector_fixture(m5_vec_p)
+        check("fixture_roundtrip_m5_arch", m5_loaded["arch"] == "m5")
+
+        g_fixture = dict(fixture, arch="glimmer", model_name="Muse-Glimmer-1.5-30B", engine_name="glimmer_engine")
+        g_vec_p = Path(td) / "glimmer-local-golden.vec.json"
+        save_vector_fixture(g_vec_p, g_fixture)
+        g_loaded = load_vector_fixture(g_vec_p)
+        check("fixture_roundtrip_glimmer_arch", g_loaded["arch"] == "glimmer")
 
     thresholds = VerifyThresholds()
 
@@ -844,6 +1203,185 @@ def run_self_test() -> int:
     tbl = format_summary_table([res_exact, res_drift_ru], "qwen4")
     check("table_format", "PASS" in tbl and "FAIL" in tbl and "OVERALL: FAIL (1/2" in tbl, tbl)
 
+    # 10. Batch-cases manifest construction, per-case overrides, and CLI builder
+    batch_manifest = build_batch_cases_manifest(
+        [
+            {
+                "name": "factual_prose",
+                "token_ids": [1, 2, 3],
+                "max_tokens": 32,
+                "greedy": True,
+                "temp": 0.0,
+                "top_p": 1.0,
+                "top_k": 0,
+                "min_p": 0.0,
+                "seed": 42,
+                "logprobs_top_k": 99,
+                "dump_logprobs": "/tmp/c0.json",
+                "dump_tokens": "/tmp/c0.txt",
+                "prefill_only": False,
+                "no_mtp": False,
+                "mtp_depth": -1,
+            },
+            {
+                "name": "code_python",
+                "token_ids": [4, 5, 6, 7],
+                "max_tokens": 16,
+                "greedy": False,
+                "temperature": 0.7,
+                "top_p": 0.9,
+                "top_k": 40,
+                "min_p": 0.05,
+                "seed": 123,
+                "logprobs_top_k": 10,
+                "dump_logprobs": "/tmp/c1.json",
+                "no_mtp": True,
+                "mtp_depth": 0,
+                "no_dflash": True,
+                "no_dspark": True,
+                "no_suffix": True,
+            },
+        ],
+        summary_out="/tmp/batch_summary.json",
+    )
+    check("batch_manifest_summary_out", batch_manifest.get("summary_out") == "/tmp/batch_summary.json")
+    check("batch_manifest_count", len(batch_manifest["cases"]) == 2)
+    check("batch_manifest_topk_clamp", batch_manifest["cases"][0]["logprobs_top_k"] == 64)
+    check(
+        "batch_manifest_overrides",
+        batch_manifest["cases"][1]["greedy"] is False
+        and abs(batch_manifest["cases"][1]["temp"] - 0.7) < 1e-6
+        and batch_manifest["cases"][1]["no_mtp"] is True
+        and batch_manifest["cases"][1]["mtp_depth"] == 0
+        and batch_manifest["cases"][1]["no_dflash"] is True
+        and batch_manifest["cases"][1]["no_dspark"] is True
+        and batch_manifest["cases"][1]["no_suffix"] is True,
+        str(batch_manifest["cases"][1]),
+    )
+    for b_arch in SUPPORTED_ARCHES:
+        b_cmd = build_batch_engine_command(
+            default_engine_path(b_arch), b_arch, "m.bin", "cases.json", ["--kv-fp8"]
+        )
+        check(
+            f"batch_cmd_{b_arch}",
+            b_cmd == [str(default_engine_path(b_arch)), "--model", "m.bin", "--batch-cases", "cases.json", "--kv-fp8"],
+            str(b_cmd),
+        )
+
+    # 11. End-to-end single-boot --batch-cases execution + multi-case logprob parsing + fallback
+    with tempfile.TemporaryDirectory(prefix="sparkles_lpvec_mock_") as td:
+        td_path = Path(td)
+        count_file = td_path / "boot_count.txt"
+        mock_batch_bin = td_path / "mock_engine_batch.py"
+        mock_batch_bin.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, pathlib, sys\n"
+            "if '--help' in sys.argv or '-h' in sys.argv:\n"
+            "    print('Usage: mock --model <m> --batch-cases <json>')\n"
+            "    sys.exit(0)\n"
+            f"cf = pathlib.Path({str(count_file)!r})\n"
+            "cf.write_text(str(int(cf.read_text()) + 1 if cf.exists() else 1))\n"
+            "if '--batch-cases' in sys.argv:\n"
+            "    mpath = pathlib.Path(sys.argv[sys.argv.index('--batch-cases') + 1])\n"
+            "    m = json.loads(mpath.read_text())\n"
+            "    summary_cases = []\n"
+            "    for idx, c in enumerate(m['cases']):\n"
+            "        tids = c['token_ids']\n"
+            "        k = int(c.get('logprobs_top_k', 20))\n"
+            "        gen = [1000 + idx * 100 + s for s in range(4)]\n"
+            "        steps = []\n"
+            "        for s, tok in enumerate(gen):\n"
+            "            tk = [[tok, -0.1]] + [[tok + j, round(-2.0 - 0.2 * j, 6)] for j in range(1, k)]\n"
+            "            steps.append({'step': s, 'chosen_id': tok, 'chosen_logprob': -0.1, 'top_k': tk})\n"
+            "        out_doc = {\n"
+            "            'schema_version': 1, 'arch': 'qwen4', 'top_k': k,\n"
+            "            'prompt_token_ids': tids, 'generated_token_ids': gen,\n"
+            "            'generated_text': c['name'], 'steps': steps,\n"
+            "        }\n"
+            "        pathlib.Path(c['dump_logprobs']).write_text(json.dumps(out_doc))\n"
+            "        summary_cases.append({'name': c['name'], 'prompt_tokens': len(tids), 'gen_tokens': len(gen), 'tokens': gen})\n"
+            "    if m.get('summary_out'):\n"
+            "        pathlib.Path(m['summary_out']).write_text(json.dumps({'load_s': 1.25, 'cases': summary_cases}))\n"
+            "    sys.exit(0)\n"
+            "if '--dump-logprobs' in sys.argv:\n"
+            "    ids_p = pathlib.Path(sys.argv[sys.argv.index('--token-ids-file') + 1])\n"
+            "    lp_p = pathlib.Path(sys.argv[sys.argv.index('--dump-logprobs') + 1])\n"
+            "    tids = [int(x) for x in ids_p.read_text().split()]\n"
+            "    gen = [2000 + tids[0], 2001 + tids[0]]\n"
+            "    steps = [{'step': s, 'chosen_id': tok, 'chosen_logprob': -0.1, 'top_k': [[tok, -0.1], [tok + 1, -2.5]]} for s, tok in enumerate(gen)]\n"
+            "    lp_p.write_text(json.dumps({'schema_version': 1, 'arch': 'qwen4', 'top_k': 2, 'prompt_token_ids': tids, 'generated_token_ids': gen, 'generated_text': '', 'steps': steps}))\n"
+            "    sys.exit(0)\n"
+            "sys.exit(2)\n",
+            encoding="utf-8",
+        )
+        mock_batch_bin.chmod(0o755)
+        check("engine_supports_batch_true", engine_supports_batch_cases(mock_batch_bin))
+
+        four_prompts = [(pm["id"], [10 + i, 20 + i, 30 + i]) for i, pm in enumerate(CURATED_PROMPTS)]
+        batch_dumps, batch_summary = run_engine_for_prompts_batch(
+            engine_path=mock_batch_bin,
+            arch="qwen4",
+            model_path=td_path / "dummy.q4gb10",
+            prompt_items=four_prompts,
+            max_tokens=4,
+            top_k=10,
+            extra_args=[],
+            timeout_s=30.0,
+            case_overrides={"code_python": {"no_mtp": True, "mtp_depth": 0}},
+        )
+        check("batch_single_boot_count", count_file.read_text().strip() == "1", count_file.read_text())
+        check("batch_all_four_parsed", set(batch_dumps.keys()) == {p["id"] for p in CURATED_PROMPTS})
+        check("batch_summary_parsed", batch_summary is not None and len(batch_summary["cases"]) == 4)
+        for idx, pm in enumerate(CURATED_PROMPTS):
+            pid = pm["id"]
+            c_entry = compact_dump_payload(batch_dumps[pid], pm, pm["prompt"], top_k=10)
+            r_self = compare_prompt_vectors(c_entry, c_entry, thresholds)
+            check(f"batch_case_verify_{idx}", r_self.passed and len(c_entry["steps"]) == 4, str(r_self))
+
+        # Test explicit --no-batch fallback invokes engine once per prompt (2 prompts -> +2 boots = 3)
+        fb_dumps = run_engine_for_prompts(
+            engine_path=mock_batch_bin,
+            arch="qwen4",
+            model_path=td_path / "dummy.q4gb10",
+            prompt_items=four_prompts[:2],
+            max_tokens=2,
+            top_k=2,
+            extra_args=[],
+            timeout_s=30.0,
+            no_batch=True,
+        )
+        check("no_batch_fallback_boots", count_file.read_text().strip() == "3", count_file.read_text())
+        check("no_batch_fallback_keys", set(fb_dumps.keys()) == {four_prompts[0][0], four_prompts[1][0]})
+
+        # Test automatic fallback when binary --help lacks --batch-cases
+        mock_legacy_bin = td_path / "mock_engine_legacy.py"
+        mock_legacy_bin.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, pathlib, sys\n"
+            "if '--help' in sys.argv:\n"
+            "    print('Usage: legacy --model <m> --token-ids-file <f>')\n"
+            "    sys.exit(0)\n"
+            "ids_p = pathlib.Path(sys.argv[sys.argv.index('--token-ids-file') + 1])\n"
+            "lp_p = pathlib.Path(sys.argv[sys.argv.index('--dump-logprobs') + 1])\n"
+            "tids = [int(x) for x in ids_p.read_text().split()]\n"
+            "lp_p.write_text(json.dumps({'schema_version': 1, 'arch': 'qwen4', 'top_k': 2, 'prompt_token_ids': tids, 'generated_token_ids': [7], 'generated_text': '', 'steps': [{'step': 0, 'chosen_id': 7, 'chosen_logprob': -0.2, 'top_k': [[7, -0.2], [8, -2.0]]}]}))\n",
+            encoding="utf-8",
+        )
+        mock_legacy_bin.chmod(0o755)
+        check("engine_supports_batch_false", not engine_supports_batch_cases(mock_legacy_bin))
+        auto_fb_dumps = run_engine_for_prompts(
+            engine_path=mock_legacy_bin,
+            arch="qwen4",
+            model_path=td_path / "dummy.q4gb10",
+            prompt_items=four_prompts[:2],
+            max_tokens=1,
+            top_k=2,
+            extra_args=[],
+            timeout_s=30.0,
+            no_batch=False,
+        )
+        check("auto_fallback_keys", set(auto_fb_dumps.keys()) == {four_prompts[0][0], four_prompts[1][0]})
+
     print(f"SELF-TEST PASS: {passed}/{total} checks passed (0 failures).")
     return 0
 
@@ -855,8 +1393,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     mode.add_argument("--capture", action="store_true", help="Capture golden logprob vectors from engine")
     mode.add_argument("--verify", action="store_true", help="Verify engine output against golden logprob vectors")
 
-    ap.add_argument("--arch", choices=SUPPORTED_ARCHES, default="qwen4", help="Model architecture (qwen4|inkling2)")
-    ap.add_argument("--model", type=str, default="", help="Model file (.q4gb10) or directory (Inkling-2-Mini)")
+    ap.add_argument("--arch", choices=SUPPORTED_ARCHES, default="qwen4", help="Model architecture (qwen4|inkling2|m5|glimmer)")
+    ap.add_argument("--model", type=str, default="", help="Model file (.q4gb10) or directory (Inkling-2-Mini / Mistral-5)")
     ap.add_argument("--engine", type=str, default="", help="Path to engine binary (default: build/<arch>_engine)")
     ap.add_argument("--tokenizer-dir", type=str, default="", help="Tokenizer directory for --capture")
     ap.add_argument("--prompt-tokens-json", type=str, default="", help="Optional JSON mapping prompt_id -> token_ids for --capture")
@@ -867,6 +1405,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--top-k", type=int, default=20, help="Top-K logprobs per step (1..64, default: 20)")
     ap.add_argument("--raw-prompt", action="store_true", help="Send raw prompts without chat template wrapper")
     ap.add_argument("--extra-args", type=str, default="", help="Extra engine CLI flags (quoted string)")
+    ap.add_argument("--no-batch", action="store_true", help="Disable --batch-cases single-boot mode and invoke engine per prompt")
     ap.add_argument("--timeout", type=float, default=600.0, help="Per-prompt engine timeout in seconds")
 
     # Verification thresholds

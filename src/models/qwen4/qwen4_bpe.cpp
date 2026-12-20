@@ -1174,6 +1174,14 @@ std::string StreamTextDecoder::lookup_param_type(const std::string& fn, const st
 
 std::string StreamTextDecoder::decode_typed_param_json(const std::string& raw, const std::string& schema_type) {
     if (schema_type == "string") return json_escape(raw);
+    if (schema_type == "boolean") {
+        /* The model often writes Python literals here; these are not valid JSON, so map them before parsing. */
+        const size_t b = raw.find_first_not_of(" \t\r\n");
+        const size_t e = raw.find_last_not_of(" \t\r\n");
+        const std::string lit = (b == std::string::npos) ? "" : raw.substr(b, e - b + 1u);
+        if (lit == "True")  return "true";
+        if (lit == "False") return "false";
+    }
     JsonValue jv;
     if (!JsonParser::parse(raw, jv)) return json_escape(raw);
     if (schema_type == "integer") {

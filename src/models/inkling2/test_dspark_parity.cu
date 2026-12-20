@@ -1793,6 +1793,640 @@ static bool run_longctx_fp8kv_parity_and_bench(
     return all_ok;
 }
 
+static bool validate_draft_dist_host(
+    const DSparkDraftDist& dist,
+    int32_t expected_tok,
+    uint32_t V,
+    const DSparkState* st_shortlist,
+    uint32_t active_vlim,
+    const char* tag)
+{
+    if (dist.k_eff == 0u || dist.k_eff > DSPARK_LEVIATHAN_MAX_K) {
+        fprintf(stderr, "[test_dspark] %s invalid k_eff=%u\n", tag, dist.k_eff);
+        return false;
+    }
+    if (dist.chosen_tok != expected_tok || dist.chosen_tok < 0 || (uint32_t)dist.chosen_tok >= V) {
+        fprintf(stderr, "[test_dspark] %s chosen_tok mismatch: dist=%d expected=%d\n",
+                tag, dist.chosen_tok, expected_tok);
+        return false;
+    }
+    double sum_p = 0.0;
+    bool found_chosen = false;
+    float matched_p = 0.0f;
+    for (uint32_t m = 0u; m < dist.k_eff; ++m) {
+        const int32_t cid = dist.cand_id[m];
+        const float   cp  = dist.cand_prob[m];
+        if (cid < 0 || (uint32_t)cid >= V || !(cp > 0.0f && cp <= 1.0001f)) {
+            fprintf(stderr, "[test_dspark] %s bad cand[%u]: id=%d p=%f\n", tag, m, cid, cp);
+            return false;
+        }
+        if (st_shortlist && active_vlim < V) {
+            const uint32_t rk = dspark_tok_to_rank(st_shortlist, cid);
+            if (rk >= active_vlim) {
+                fprintf(stderr, "[test_dspark] %s cand[%u] tok=%d rank=%u >= v_limit=%u\n",
+                        tag, m, cid, rk, active_vlim);
+                return false;
+            }
+        }
+        for (uint32_t j = 0u; j < m; ++j) {
+            if (dist.cand_id[j] == cid) {
+                fprintf(stderr, "[test_dspark] %s duplicate cand_id=%d\n", tag, cid);
+                return false;
+            }
+        }
+        sum_p += (double)cp;
+        if (cid == dist.chosen_tok) {
+            found_chosen = true;
+            matched_p = cp;
+        }
+    }
+    if (fabs(sum_p - 1.0) > 1e-5) {
+        fprintf(stderr, "[test_dspark] %s sum(cand_prob)=%.8f != 1.0 (k_eff=%u)\n", tag, sum_p, dist.k_eff);
+        return false;
+    }
+    if (!found_chosen || fabs((double)matched_p - (double)dist.chosen_prob) > 1e-6) {
+        fprintf(stderr, "[test_dspark] %s chosen_prob mismatch: chosen=%f matched=%f found=%d\n",
+                tag, dist.chosen_prob, matched_p, found_chosen ? 1 : 0);
+        return false;
+    }
+    return true;
+}
+
+static bool run_vmm_and_leviathan_tests(
+    const std::string& model_dir,
+    DSparkQuantMode qm,
+    bool kv_fp8,
+    int32_t anchor,
+    bool quick_mode,
+    const __nv_bfloat16* d_embed,
+    const __nv_bfloat16* d_embed_norm,
+    const __nv_bfloat16* d_unembed,
+    cublasHandle_t cublas,
+    cudaStream_t stream)
+{
+    const uint32_t H = 2304u;
+    const uint32_t V = 200058u;
+    const uint32_t V_words = (V + 31u) / 32u;
+    bool all_ok = true;
+
+    printf("\n=== Sprint 11C: VMM Demand-Paged Layer-1 KV + Lossless Leviathan Sampled DSpark (%s, kv_fp8=%s, quick=%s) ===\n",
+           quant_name(qm), kv_fp8 ? "true" : "false", quick_mode ? "true" : "false");
+
+    /* ------------------------------------------------------------------
+     * Part 1: Zero-lcuda VMM Demand-Paged Layer-1 KV Verification
+     * ------------------------------------------------------------------ */
+    {
+        const uint32_t vmm_slots = quick_mode ? 4u : 32u;
+        const uint32_t vmm_ctx   = quick_mode ? 8192u : 16384u;
+        unsetenv("SPARKLES_DISABLE_VMM");
+
+        uint64_t vram_vmm = 0;
+        DSparkState* st_vmm = dspark_load_batched_ex(
+            model_dir.c_str(), qm, true, vmm_ctx, vmm_slots,
+            d_embed, d_embed_norm, d_unembed, cublas, stream, &vram_vmm, kv_fp8);
+        if (!st_vmm) {
+            fprintf(stderr, "[test_dspark] VMM load failed\n");
+            return false;
+        }
+
+        bool active0 = false;
+        uint64_t res0 = 0, map0 = 0;
+        dspark_vmm_stats(st_vmm, &active0, &res0, &map0);
+        printf("[VMM c%ux%u] active=%d reserved=%.2f MiB idle_mapped=%.2f MiB (load_gpu=%.2f MiB)\n",
+               vmm_slots, vmm_ctx, active0 ? 1 : 0,
+               (double)res0 / (1024.0 * 1024.0), (double)map0 / (1024.0 * 1024.0),
+               (double)vram_vmm / (1024.0 * 1024.0));
+        if (!active0 || res0 == 0ull || map0 >= res0) {
+            fprintf(stderr, "[test_dspark] VMM idle invariant FAILED: active=%d res=%llu map=%llu\n",
+                    active0 ? 1 : 0, (unsigned long long)res0, (unsigned long long)map0);
+            dspark_free(st_vmm);
+            return false;
+        }
+
+        /* Prepare deterministic taps [2048, 4, H] BF16 (~37.7 MiB) */
+        const uint32_t C_test = 2048u;
+        std::vector<uint16_t> h_taps;
+        fill_deterministic_taps(h_taps, C_test, H, 0x11c0c0ffee123456ull);
+        __nv_bfloat16* d_taps = nullptr;
+        if (!check_cuda(cudaMalloc(&d_taps, h_taps.size() * 2u), "vmm d_taps")) {
+            dspark_free(st_vmm);
+            return false;
+        }
+        cudaMemcpyAsync(d_taps, h_taps.data(), h_taps.size() * 2u, cudaMemcpyHostToDevice, stream);
+
+        /* Step 1a: Commit slot 0 [0..64) -> demand maps first chunk */
+        if (!dspark_commit_context_tokens_packed_slot(st_vmm, 0u, d_taps, 64u, 0, stream)) {
+            fprintf(stderr, "[test_dspark] VMM commit slot 0 (64) failed\n");
+            all_ok = false;
+        }
+        uint64_t map_s0_64 = 0;
+        dspark_vmm_stats(st_vmm, nullptr, nullptr, &map_s0_64);
+        if (map_s0_64 == 0ull || map_s0_64 >= res0) {
+            fprintf(stderr, "[test_dspark] VMM slot 0 demand map unexpected: map=%llu res=%llu\n",
+                    (unsigned long long)map_s0_64, (unsigned long long)res0);
+            all_ok = false;
+        }
+        /* Draft slot 0 using captured CUDA Graph (fixed VA!) */
+        int32_t vmm_toks_64[DSPARK_NUM_DRAFT] = {};
+        if (!dspark_draft_block(st_vmm, anchor, 64, stream) ||
+            !dspark_copy_drafts_to_host(st_vmm, vmm_toks_64, stream)) {
+            all_ok = false;
+        }
+        cudaStreamSynchronize(stream);
+
+        /* Step 1b: Demand expand slot 0 to C=2048 (and slot vmm_slots-1 to C=128) */
+        if (!dspark_commit_context_tokens_packed_slot(st_vmm, 0u, d_taps + (size_t)64u * 4u * H, C_test - 64u, 64, stream)) {
+            all_ok = false;
+        }
+        int32_t vmm_toks_2k[DSPARK_NUM_DRAFT] = {};
+        if (!dspark_draft_block(st_vmm, anchor, (int32_t)C_test, stream) ||
+            !dspark_copy_drafts_to_host(st_vmm, vmm_toks_2k, stream)) {
+            all_ok = false;
+        }
+        const uint32_t hi_slot = vmm_slots - 1u;
+        if (!dspark_commit_context_tokens_packed_slot(st_vmm, hi_slot, d_taps, 128u, 0, stream)) {
+            all_ok = false;
+        }
+        uint64_t map_hi = 0;
+        dspark_vmm_stats(st_vmm, nullptr, nullptr, &map_hi);
+        int32_t* d_out_s8 = nullptr;
+        check_cuda(cudaMalloc(&d_out_s8, (size_t)vmm_slots * DSPARK_BLOCK_SIZE * sizeof(int32_t)), "vmm d_out_s8");
+        cudaMemsetAsync(d_out_s8, 0, (size_t)vmm_slots * DSPARK_BLOCK_SIZE * sizeof(int32_t), stream);
+        const uint32_t two_slots[2]   = {0u, hi_slot};
+        const int32_t  two_anchors[2] = {anchor, anchor + 17};
+        const int32_t  two_pos[2]     = {(int32_t)C_test, 128};
+        int32_t h_vmm_two[2 * DSPARK_BLOCK_SIZE] = {};
+        if (!dspark_draft_block_batch_k(st_vmm, 2u, 7u, two_slots, two_anchors, two_pos, d_out_s8, stream)) {
+            all_ok = false;
+        }
+        cudaMemcpyAsync(h_vmm_two, d_out_s8, sizeof(h_vmm_two), cudaMemcpyDeviceToHost, stream);
+        cudaStreamSynchronize(stream);
+
+        printf("[VMM expand] slot0@64 mapped=%.2f MiB -> slot%u@128 mapped=%.2f MiB / %.2f MiB reserved\n",
+               (double)map_s0_64 / (1024.0 * 1024.0), hi_slot,
+               (double)map_hi / (1024.0 * 1024.0), (double)res0 / (1024.0 * 1024.0));
+        if (map_hi <= map_s0_64) {
+            fprintf(stderr, "[test_dspark] VMM did not expand across slots (%llu -> %llu)\n",
+                    (unsigned long long)map_s0_64, (unsigned long long)map_hi);
+            all_ok = false;
+        }
+
+        /* Step 1c: Snapshot save/restore round-trip on slot 0 (ensures VMM maps full slot cleanly) */
+        const size_t snap_nb = dspark_snapshot_bytes(st_vmm);
+        std::vector<uint8_t> h_snap(snap_nb);
+        if (!dspark_save_slot_snapshot(st_vmm, 0u, h_snap.data(), stream)) all_ok = false;
+        cudaStreamSynchronize(stream);
+        dspark_reset_slot(st_vmm, 0u, stream);
+        if (!dspark_restore_slot_snapshot(st_vmm, 0u, h_snap.data(), (int32_t)C_test, stream)) all_ok = false;
+        int32_t vmm_snap_toks[DSPARK_NUM_DRAFT] = {};
+        if (!dspark_draft_block(st_vmm, anchor, (int32_t)C_test, stream) ||
+            !dspark_copy_drafts_to_host(st_vmm, vmm_snap_toks, stream)) {
+            all_ok = false;
+        }
+        cudaStreamSynchronize(stream);
+        for (uint32_t k = 0u; k < DSPARK_NUM_DRAFT; ++k) {
+            if (vmm_snap_toks[k] != vmm_toks_2k[k]) {
+                fprintf(stderr, "[test_dspark] VMM snapshot restore mismatch at k=%u (%d vs %d)\n",
+                        k, vmm_snap_toks[k], vmm_toks_2k[k]);
+                all_ok = false;
+            }
+        }
+        dspark_free(st_vmm);
+
+        /* Step 1d: Compare 7/7 exact parity against SPARKLES_DISABLE_VMM=1 fallback! */
+        setenv("SPARKLES_DISABLE_VMM", "1", 1);
+        uint64_t vram_novmm = 0;
+        DSparkState* st_novmm = dspark_load_batched_ex(
+            model_dir.c_str(), qm, true, vmm_ctx, quick_mode ? 4u : 4u,
+            d_embed, d_embed_norm, d_unembed, cublas, stream, &vram_novmm, kv_fp8);
+        unsetenv("SPARKLES_DISABLE_VMM");
+        if (!st_novmm) {
+            fprintf(stderr, "[test_dspark] SPARKLES_DISABLE_VMM=1 load failed\n");
+            cudaFree(d_out_s8);
+            cudaFree(d_taps);
+            return false;
+        }
+        bool novmm_active = true;
+        uint64_t novmm_res = 1, novmm_map = 1;
+        dspark_vmm_stats(st_novmm, &novmm_active, &novmm_res, &novmm_map);
+        if (novmm_active || novmm_res != 0ull || novmm_map != 0ull) {
+            fprintf(stderr, "[test_dspark] SPARKLES_DISABLE_VMM=1 did not disable VMM!\n");
+            all_ok = false;
+        }
+        dspark_commit_context_tokens_packed_slot(st_novmm, 0u, d_taps, 64u, 0, stream);
+        int32_t novmm_toks_64[DSPARK_NUM_DRAFT] = {};
+        dspark_draft_block(st_novmm, anchor, 64, stream);
+        dspark_copy_drafts_to_host(st_novmm, novmm_toks_64, stream);
+        dspark_commit_context_tokens_packed_slot(st_novmm, 0u, d_taps + (size_t)64u * 4u * H, C_test - 64u, 64, stream);
+        int32_t novmm_toks_2k[DSPARK_NUM_DRAFT] = {};
+        dspark_draft_block(st_novmm, anchor, (int32_t)C_test, stream);
+        dspark_copy_drafts_to_host(st_novmm, novmm_toks_2k, stream);
+        cudaStreamSynchronize(stream);
+
+        int m64 = 0, m2k = 0;
+        for (uint32_t k = 0u; k < DSPARK_NUM_DRAFT; ++k) {
+            if (vmm_toks_64[k] == novmm_toks_64[k]) ++m64;
+            if (vmm_toks_2k[k] == novmm_toks_2k[k]) ++m2k;
+        }
+        printf("[VMM parity vs DISABLE_VMM=1] C=64: %d/7 | C=2048: %d/7 | Snapshot: PASS\n", m64, m2k);
+        if (m64 != 7 || m2k != 7) all_ok = false;
+        dspark_free(st_novmm);
+
+        /* Full-mode 1M c1 VMM UMA savings probe (idle mapped vs 2.13 GiB reserved!) */
+        if (!quick_mode) {
+            uint64_t vram_1m = 0;
+            DSparkState* st_1m = dspark_load_ex(
+                model_dir.c_str(), qm, true, 1048576u,
+                d_embed, d_embed_norm, d_unembed, cublas, stream, &vram_1m, kv_fp8);
+            if (st_1m) {
+                bool a1m = false; uint64_t r1m = 0, m1m_idle = 0, m1m_2k = 0;
+                dspark_vmm_stats(st_1m, &a1m, &r1m, &m1m_idle);
+                dspark_commit_context_tokens_packed(st_1m, d_taps, C_test, 0, stream);
+                int32_t t1m[DSPARK_NUM_DRAFT] = {};
+                dspark_draft_block(st_1m, anchor, (int32_t)C_test, stream);
+                dspark_copy_drafts_to_host(st_1m, t1m, stream);
+                cudaStreamSynchronize(stream);
+                dspark_vmm_stats(st_1m, nullptr, nullptr, &m1m_2k);
+                int m1m = 0;
+                for (uint32_t k = 0u; k < DSPARK_NUM_DRAFT; ++k) if (t1m[k] == vmm_toks_2k[k]) ++m1m;
+                printf("[VMM 1M c1] active=%d reserved=%.3f GiB | idle_mapped=%.2f MiB | @C=2048 mapped=%.2f MiB (saved %.3f GiB) | parity=%d/7\n",
+                       a1m ? 1 : 0, (double)r1m / (1024.0 * 1024.0 * 1024.0),
+                       (double)m1m_idle / (1024.0 * 1024.0), (double)m1m_2k / (1024.0 * 1024.0),
+                       (double)(r1m - m1m_2k) / (1024.0 * 1024.0 * 1024.0), m1m);
+                if (!a1m || m1m_idle != 0ull || m1m != 7) all_ok = false;
+                dspark_free(st_1m);
+            } else {
+                all_ok = false;
+            }
+        }
+
+        cudaFree(d_out_s8);
+        cudaFree(d_taps);
+    }
+
+    /* ------------------------------------------------------------------
+     * Part 2: Lossless Leviathan Per-Slot Sampled DSpark (B=1 + Batched)
+     * ------------------------------------------------------------------ */
+    {
+        const uint32_t lev_B = quick_mode ? 4u : 32u;
+        const int warm = quick_mode ? 2 : 12;
+        const int iter = quick_mode ? 3 : 40;
+
+        uint64_t vram_lev = 0;
+        DSparkState* st = dspark_load_batched_ex(
+            model_dir.c_str(), qm, true, 4096u, lev_B,
+            d_embed, d_embed_norm, d_unembed, cublas, stream, &vram_lev, kv_fp8);
+        if (!st) {
+            fprintf(stderr, "[test_dspark] Leviathan DSpark load failed\n");
+            return false;
+        }
+        if (!dspark_leviathan_shape_enabled()) {
+            fprintf(stderr, "[test_dspark] expected dspark_leviathan_shape_enabled() == true by default\n");
+            all_ok = false;
+        }
+        /* Pre-warm & capture variable-K B=1 greedy & sampled graphs (leave K=7 sampled for eager-vs-graph check) */
+        const uint32_t warm_ks[4] = {1u, 2u, 3u, 5u};
+        if (!dspark_warmup_b1_graphs(st, warm_ks, 4u, /*include_sampled=*/true, stream)) {
+            fprintf(stderr, "[test_dspark] dspark_warmup_b1_graphs failed\n");
+            all_ok = false;
+        }
+
+        const uint32_t C_lev = 256u;
+        std::vector<uint16_t> h_taps;
+        fill_deterministic_taps(h_taps, C_lev, H, 0xabcdef0123456789ull);
+        __nv_bfloat16* d_taps = nullptr;
+        uint32_t* d_pres_bits = nullptr;
+        int32_t*  d_out_s8    = nullptr;
+        if (!check_cuda(cudaMalloc(&d_taps, h_taps.size() * 2u), "lev d_taps") ||
+            !check_cuda(cudaMalloc(&d_pres_bits, (size_t)lev_B * V_words * sizeof(uint32_t)), "lev d_pres_bits") ||
+            !check_cuda(cudaMalloc(&d_out_s8, (size_t)lev_B * DSPARK_BLOCK_SIZE * sizeof(int32_t)), "lev d_out_s8")) {
+            cudaFree(d_taps); cudaFree(d_pres_bits); cudaFree(d_out_s8);
+            dspark_free(st);
+            return false;
+        }
+        cudaMemcpyAsync(d_taps, h_taps.data(), h_taps.size() * 2u, cudaMemcpyHostToDevice, stream);
+        cudaMemsetAsync(d_pres_bits, 0, (size_t)lev_B * V_words * sizeof(uint32_t), stream);
+        cudaMemsetAsync(d_out_s8, 0, (size_t)lev_B * DSPARK_BLOCK_SIZE * sizeof(int32_t), stream);
+
+        for (uint32_t b = 0u; b < lev_B; ++b) {
+            if (!dspark_commit_context_tokens_packed_slot(st, b, d_taps, C_lev, 0, stream)) all_ok = false;
+        }
+        cudaStreamSynchronize(stream);
+
+        /* 2a. B=1 K=7 greedy baseline */
+        int32_t greedy_b1[DSPARK_NUM_DRAFT] = {};
+        if (!dspark_draft_block(st, anchor, (int32_t)C_lev, stream) ||
+            !dspark_copy_drafts_to_host(st, greedy_b1, stream)) all_ok = false;
+        cudaStreamSynchronize(stream);
+
+        /* Mark greedy_b1[0] in slot-0 presence bitset to exercise presence_penalty! */
+        std::vector<uint32_t> h_pres((size_t)lev_B * V_words, 0u);
+        for (uint32_t b = 0u; b < lev_B; ++b) {
+            const uint32_t ut = (uint32_t)greedy_b1[0];
+            if (ut < V) h_pres[(size_t)b * V_words + (ut >> 5)] |= (1u << (ut & 31u));
+        }
+        cudaMemcpyAsync(d_pres_bits, h_pres.data(), h_pres.size() * sizeof(uint32_t), cudaMemcpyHostToDevice, stream);
+        cudaStreamSynchronize(stream);
+
+        /* 2b. B=1 K=7 sampled (full vocab) — verify dist invariants + CUDA Graph replay parity! */
+        DSparkDraftSampleCfg cfg_b1{};
+        cfg_b1.active           = 1u;
+        cfg_b1.target_temp      = 0.8f;
+        cfg_b1.target_top_p     = 0.95f;
+        cfg_b1.target_min_p     = 0.02f;
+        cfg_b1.target_top_k     = 20u;
+        cfg_b1.seed             = 0x123456789abcdef0ull;
+        cfg_b1.counter          = 42ull;
+        cfg_b1.draft_tau        = 1.0f;
+        cfg_b1.slot_tau_slope   = 0.02f;
+        cfg_b1.draft_topk       = 16u;
+        cfg_b1.presence_penalty = 1.5f;
+        cfg_b1.presence_slot    = 0u;
+        cfg_b1.presence_words   = V_words;
+        cfg_b1.apply_presence   = 1u;
+        cfg_b1.d_presence_bits  = d_pres_bits;
+
+        /* Call 1 (eager warmup) */
+        int32_t samp_eager[DSPARK_NUM_DRAFT] = {};
+        DSparkDraftDist h_dists_eager[DSPARK_NUM_DRAFT] = {};
+        if (!dspark_draft_sampled(st, anchor, (int32_t)C_lev, &cfg_b1, stream) ||
+            !dspark_copy_drafts_to_host(st, samp_eager, stream)) all_ok = false;
+        cudaMemcpyAsync(h_dists_eager, dspark_draft_dists_dev(st), sizeof(h_dists_eager), cudaMemcpyDeviceToHost, stream);
+        cudaStreamSynchronize(stream);
+
+        /* Call 2 (CUDA Graph capture + launch) & Call 3 (CUDA Graph replay) */
+        int32_t samp_graph[DSPARK_NUM_DRAFT] = {};
+        DSparkDraftDist h_dists_graph[DSPARK_NUM_DRAFT] = {};
+        if (!dspark_draft_sampled(st, anchor, (int32_t)C_lev, &cfg_b1, stream) ||
+            !dspark_draft_sampled(st, anchor, (int32_t)C_lev, &cfg_b1, stream) ||
+            !dspark_copy_drafts_to_host(st, samp_graph, stream)) all_ok = false;
+        cudaMemcpyAsync(h_dists_graph, dspark_draft_dists_dev(st), sizeof(h_dists_graph), cudaMemcpyDeviceToHost, stream);
+        cudaStreamSynchronize(stream);
+
+        for (uint32_t k = 0u; k < DSPARK_NUM_DRAFT; ++k) {
+            if (!validate_draft_dist_host(h_dists_eager[k], samp_eager[k], V, nullptr, V, "B1-eager")) all_ok = false;
+            if (!validate_draft_dist_host(h_dists_graph[k], samp_graph[k], V, nullptr, V, "B1-graph")) all_ok = false;
+            if (samp_eager[k] != samp_graph[k] || h_dists_eager[k].k_eff != h_dists_graph[k].k_eff) {
+                fprintf(stderr, "[test_dspark] B1 sampled eager vs graph mismatch at k=%u (%d vs %d)\n",
+                        k, samp_eager[k], samp_graph[k]);
+                all_ok = false;
+            }
+        }
+
+        /* 2c. B=1 K=7 sampled with active ASCII shortlist (d_v_limit) -> all cand_id must map to rank < ascii_limit! */
+        const uint32_t ascii_lim = dspark_ascii_vocab_limit(st);
+        if (dspark_has_vocab_perm(st) && ascii_lim < V) {
+            if (!dspark_set_vocab_limit(st, ascii_lim, stream)) all_ok = false;
+            int32_t samp_asc[DSPARK_NUM_DRAFT] = {};
+            DSparkDraftDist h_dists_asc[DSPARK_NUM_DRAFT] = {};
+            if (!dspark_draft_sampled(st, anchor, (int32_t)C_lev, &cfg_b1, stream) ||
+                !dspark_copy_drafts_to_host(st, samp_asc, stream)) all_ok = false;
+            cudaMemcpyAsync(h_dists_asc, dspark_draft_dists_dev(st), sizeof(h_dists_asc), cudaMemcpyDeviceToHost, stream);
+            cudaStreamSynchronize(stream);
+            for (uint32_t k = 0u; k < DSPARK_NUM_DRAFT; ++k) {
+                if (!validate_draft_dist_host(h_dists_asc[k], samp_asc[k], V, st, ascii_lim, "B1-ascii")) all_ok = false;
+            }
+            if (!dspark_set_vocab_limit(st, V, stream)) all_ok = false;
+        }
+
+        /* 2d. Greedy via dspark_draft_sampled (active=0) -> exact 7/7 greedy match + k_eff==0! */
+        DSparkDraftSampleCfg cfg_greedy{};
+        cfg_greedy.active = 0u;
+        int32_t greedy_via_samp[DSPARK_NUM_DRAFT] = {};
+        DSparkDraftDist h_dists_greedy[DSPARK_NUM_DRAFT] = {};
+        if (!dspark_draft_sampled(st, anchor, (int32_t)C_lev, &cfg_greedy, stream) ||
+            !dspark_copy_drafts_to_host(st, greedy_via_samp, stream)) all_ok = false;
+        cudaMemcpyAsync(h_dists_greedy, dspark_draft_dists_dev(st), sizeof(h_dists_greedy), cudaMemcpyDeviceToHost, stream);
+        cudaStreamSynchronize(stream);
+        for (uint32_t k = 0u; k < DSPARK_NUM_DRAFT; ++k) {
+            if (greedy_via_samp[k] != greedy_b1[k] || h_dists_greedy[k].k_eff != 0u) {
+                fprintf(stderr, "[test_dspark] B1 greedy-via-sampled mismatch k=%u: tok=%d/%d k_eff=%u\n",
+                        k, greedy_via_samp[k], greedy_b1[k], h_dists_greedy[k].k_eff);
+                all_ok = false;
+            }
+        }
+
+        /* Benchmark B=1 K=7: greedy vs greedy-via-sampled vs Leviathan sampled */
+        auto bench_fn = [&](auto fn) -> double {
+            for (int i = 0; i < warm; ++i) fn();
+            cudaStreamSynchronize(stream);
+            cudaEvent_t e0, e1;
+            cudaEventCreate(&e0);
+            cudaEventCreate(&e1);
+            std::vector<float> ts;
+            ts.reserve((size_t)iter);
+            for (int i = 0; i < iter; ++i) {
+                cudaEventRecord(e0, stream);
+                fn();
+                cudaEventRecord(e1, stream);
+                cudaEventSynchronize(e1);
+                float ms = 0.0f;
+                cudaEventElapsedTime(&ms, e0, e1);
+                ts.push_back(ms);
+            }
+            cudaEventDestroy(e0);
+            cudaEventDestroy(e1);
+            std::sort(ts.begin(), ts.end());
+            return (double)ts[ts.size() / 2];
+        };
+
+        const double b1_greedy_ms = bench_fn([&]() { dspark_draft_block(st, anchor, (int32_t)C_lev, stream); });
+        const double b1_gsamp_ms  = bench_fn([&]() { dspark_draft_sampled(st, anchor, (int32_t)C_lev, &cfg_greedy, stream); });
+        const double b1_samp_ms   = bench_fn([&]() { dspark_draft_sampled(st, anchor, (int32_t)C_lev, &cfg_b1, stream); });
+
+        /* 2d-ii. Variable-K B=1 parity & latency for K_draft in {1, 2, 3, 5, 7} (greedy + Leviathan sampled) */
+        const uint32_t test_ks[5] = {1u, 2u, 3u, 5u, 7u};
+        double b1_gk_ms[5] = {}, b1_sk_ms[5] = {};
+        for (uint32_t ki = 0u; ki < 5u; ++ki) {
+            const uint32_t kd = test_ks[ki];
+            int32_t g_k[DSPARK_NUM_DRAFT] = {};
+            if (!dspark_draft_block_k(st, anchor, (int32_t)C_lev, kd, stream) ||
+                !dspark_copy_drafts_to_host(st, g_k, stream)) {
+                fprintf(stderr, "[test_dspark] dspark_draft_block_k(K=%u) failed\n", kd);
+                all_ok = false;
+            }
+            cudaStreamSynchronize(stream);
+            for (uint32_t j = 0u; j < kd; ++j) {
+                if (g_k[j] != greedy_b1[j]) {
+                    fprintf(stderr, "[test_dspark] B1 greedy K=%u prefix mismatch at j=%u (%d vs %d)\n",
+                            kd, j, g_k[j], greedy_b1[j]);
+                    all_ok = false;
+                }
+            }
+
+            int32_t s_k[DSPARK_NUM_DRAFT] = {};
+            DSparkDraftDist d_k[DSPARK_NUM_DRAFT] = {};
+            if (!dspark_draft_sampled_k(st, anchor, (int32_t)C_lev, kd, &cfg_b1, stream) ||
+                !dspark_copy_drafts_to_host(st, s_k, stream)) {
+                fprintf(stderr, "[test_dspark] dspark_draft_sampled_k(K=%u) failed\n", kd);
+                all_ok = false;
+            }
+            cudaMemcpyAsync(d_k, dspark_draft_dists_dev(st), sizeof(d_k), cudaMemcpyDeviceToHost, stream);
+            cudaStreamSynchronize(stream);
+            for (uint32_t j = 0u; j < kd; ++j) {
+                if (!validate_draft_dist_host(d_k[j], s_k[j], V, nullptr, V, "B1-varK")) all_ok = false;
+                if (s_k[j] != samp_graph[j] ||
+                    d_k[j].k_eff != h_dists_graph[j].k_eff ||
+                    d_k[j].chosen_tok != h_dists_graph[j].chosen_tok ||
+                    fabsf(d_k[j].chosen_prob - h_dists_graph[j].chosen_prob) > 1e-6f) {
+                    fprintf(stderr, "[test_dspark] B1 sampled K=%u prefix mismatch at j=%u (tok=%d/%d k_eff=%u/%u)\n",
+                            kd, j, s_k[j], samp_graph[j], d_k[j].k_eff, h_dists_graph[j].k_eff);
+                    all_ok = false;
+                }
+                for (uint32_t c = 0u; c < d_k[j].k_eff && c < h_dists_graph[j].k_eff; ++c) {
+                    if (d_k[j].cand_id[c] != h_dists_graph[j].cand_id[c] ||
+                        fabsf(d_k[j].cand_prob[c] - h_dists_graph[j].cand_prob[c]) > 1e-6f) {
+                        fprintf(stderr, "[test_dspark] B1 sampled K=%u dist mismatch at j=%u c=%u\n", kd, j, c);
+                        all_ok = false;
+                        break;
+                    }
+                }
+            }
+            for (uint32_t j = kd; j < DSPARK_NUM_DRAFT; ++j) {
+                if (d_k[j].k_eff != 0u) {
+                    fprintf(stderr, "[test_dspark] B1 sampled K=%u trailing dist j=%u not cleared (k_eff=%u)\n",
+                            kd, j, d_k[j].k_eff);
+                    all_ok = false;
+                }
+            }
+
+            /* Also verify greedy-via-sampled_k clears dists and matches greedy prefix */
+            if (!dspark_draft_sampled_k(st, anchor, (int32_t)C_lev, kd, &cfg_greedy, stream) ||
+                !dspark_copy_drafts_to_host(st, g_k, stream)) all_ok = false;
+            cudaMemcpyAsync(d_k, dspark_draft_dists_dev(st), sizeof(d_k), cudaMemcpyDeviceToHost, stream);
+            cudaStreamSynchronize(stream);
+            for (uint32_t j = 0u; j < kd; ++j) {
+                if (g_k[j] != greedy_b1[j] || d_k[j].k_eff != 0u) {
+                    fprintf(stderr, "[test_dspark] B1 greedy-via-sampled_k K=%u mismatch j=%u\n", kd, j);
+                    all_ok = false;
+                }
+            }
+
+            b1_gk_ms[ki] = bench_fn([&]() { dspark_draft_block_k(st, anchor, (int32_t)C_lev, kd, stream); });
+            b1_sk_ms[ki] = bench_fn([&]() { dspark_draft_sampled_k(st, anchor, (int32_t)C_lev, kd, &cfg_b1, stream); });
+        }
+        printf("[Variable-K B=1] greedy ms: K1=%.3f K2=%.3f K3=%.3f K5=%.3f K7=%.3f | "
+               "sampled ms: K1=%.3f K2=%.3f K3=%.3f K5=%.3f K7=%.3f\n",
+               b1_gk_ms[0], b1_gk_ms[1], b1_gk_ms[2], b1_gk_ms[3], b1_gk_ms[4],
+               b1_sk_ms[0], b1_sk_ms[1], b1_sk_ms[2], b1_sk_ms[3], b1_sk_ms[4]);
+
+        /* 2e. Batched B=lev_B K=3 heterogeneous (even slots greedy, odd slots stochastic!) */
+        std::vector<uint32_t> slot_ids(lev_B);
+        std::vector<int32_t>  anchors(lev_B);
+        std::vector<int32_t>  positions(lev_B, (int32_t)C_lev);
+        std::vector<DSparkDraftSampleCfg> cfgs_bat(lev_B);
+        for (uint32_t b = 0u; b < lev_B; ++b) {
+            slot_ids[b] = b;
+            anchors[b]  = anchor + (int32_t)(b * 13u);
+            DSparkDraftSampleCfg c{};
+            if ((b & 1u) != 0u) {
+                c.active           = 1u;
+                c.target_temp      = 0.7f + 0.05f * (float)(b % 5u);
+                c.target_top_p     = 0.95f;
+                c.target_min_p     = 0.02f;
+                c.target_top_k     = 20u;
+                c.seed             = 0x9e3779b97f4a7c15ull + (uint64_t)b;
+                c.counter          = 100ull + b;
+                c.draft_tau        = 1.0f;
+                c.slot_tau_slope   = 0.02f;
+                c.draft_topk       = 16u;
+                c.presence_penalty = 1.2f;
+                c.presence_slot    = b;
+                c.presence_words   = V_words;
+                c.apply_presence   = 1u;
+                c.d_presence_bits  = d_pres_bits;
+            } else {
+                c.active = 0u;
+            }
+            cfgs_bat[b] = c;
+        }
+
+        /* Reference greedy batched B=lev_B K=3 */
+        std::vector<int32_t> h_ref_bat((size_t)lev_B * DSPARK_BLOCK_SIZE, 0);
+        if (!dspark_draft_block_batch_k(st, lev_B, 3u, slot_ids.data(), anchors.data(), positions.data(), d_out_s8, stream))
+            all_ok = false;
+        cudaMemcpyAsync(h_ref_bat.data(), d_out_s8, h_ref_bat.size() * sizeof(int32_t), cudaMemcpyDeviceToHost, stream);
+        cudaStreamSynchronize(stream);
+
+        /* Heterogeneous sampled batched: Call 1 (eager) + Call 2 (capture) + Call 3 (graph replay) */
+        std::vector<int32_t> h_samp_bat_eager((size_t)lev_B * DSPARK_BLOCK_SIZE, 0);
+        std::vector<int32_t> h_samp_bat_graph((size_t)lev_B * DSPARK_BLOCK_SIZE, 0);
+        std::vector<DSparkDraftDist> h_bat_dists_eager((size_t)lev_B * DSPARK_MAX_DRAFT);
+        std::vector<DSparkDraftDist> h_bat_dists_graph((size_t)lev_B * DSPARK_MAX_DRAFT);
+
+        if (!dspark_draft_batch_k_sampled(st, lev_B, 3u, slot_ids.data(), anchors.data(), positions.data(),
+                                          cfgs_bat.data(), d_out_s8, stream)) all_ok = false;
+        cudaMemcpyAsync(h_samp_bat_eager.data(), d_out_s8, h_samp_bat_eager.size() * sizeof(int32_t), cudaMemcpyDeviceToHost, stream);
+        cudaMemcpyAsync(h_bat_dists_eager.data(), dspark_draft_dists_dev(st),
+                        h_bat_dists_eager.size() * sizeof(DSparkDraftDist), cudaMemcpyDeviceToHost, stream);
+        cudaStreamSynchronize(stream);
+
+        if (!dspark_draft_batch_k_sampled(st, lev_B, 3u, slot_ids.data(), anchors.data(), positions.data(),
+                                          cfgs_bat.data(), d_out_s8, stream) ||
+            !dspark_draft_batch_k_sampled(st, lev_B, 3u, slot_ids.data(), anchors.data(), positions.data(),
+                                          cfgs_bat.data(), d_out_s8, stream)) all_ok = false;
+        cudaMemcpyAsync(h_samp_bat_graph.data(), d_out_s8, h_samp_bat_graph.size() * sizeof(int32_t), cudaMemcpyDeviceToHost, stream);
+        cudaMemcpyAsync(h_bat_dists_graph.data(), dspark_draft_dists_dev(st),
+                        h_bat_dists_graph.size() * sizeof(DSparkDraftDist), cudaMemcpyDeviceToHost, stream);
+        cudaStreamSynchronize(stream);
+
+        for (uint32_t b = 0u; b < lev_B; ++b) {
+            if (h_samp_bat_graph[b * DSPARK_BLOCK_SIZE + 0u] != anchors[b]) {
+                fprintf(stderr, "[test_dspark] B=%u sampled anchor mismatch b=%u\n", lev_B, b);
+                all_ok = false;
+            }
+            for (uint32_t k = 0u; k < 3u; ++k) {
+                const int32_t tok_e = h_samp_bat_eager[b * DSPARK_BLOCK_SIZE + 1u + k];
+                const int32_t tok_g = h_samp_bat_graph[b * DSPARK_BLOCK_SIZE + 1u + k];
+                const DSparkDraftDist& de = h_bat_dists_eager[(size_t)b * DSPARK_MAX_DRAFT + k];
+                const DSparkDraftDist& dg = h_bat_dists_graph[(size_t)b * DSPARK_MAX_DRAFT + k];
+                if (tok_e != tok_g || de.k_eff != dg.k_eff) {
+                    fprintf(stderr, "[test_dspark] B=%u eager vs graph mismatch b=%u k=%u\n", lev_B, b, k);
+                    all_ok = false;
+                }
+                if ((b & 1u) == 0u) {
+                    /* Greedy slot: exact match to greedy reference + k_eff == 0 */
+                    const int32_t tok_ref = h_ref_bat[b * DSPARK_BLOCK_SIZE + 1u + k];
+                    if (tok_g != tok_ref || dg.k_eff != 0u) {
+                        fprintf(stderr, "[test_dspark] B=%u greedy slot mismatch b=%u k=%u: got=%d ref=%d k_eff=%u\n",
+                                lev_B, b, k, tok_g, tok_ref, dg.k_eff);
+                        all_ok = false;
+                    }
+                } else {
+                    if (!validate_draft_dist_host(dg, tok_g, V, nullptr, V, "Batch-stoch")) all_ok = false;
+                }
+            }
+            for (uint32_t k = 3u; k < DSPARK_MAX_DRAFT; ++k) {
+                if (h_bat_dists_graph[(size_t)b * DSPARK_MAX_DRAFT + k].k_eff != 0u) {
+                    fprintf(stderr, "[test_dspark] B=%u trailing slot b=%u k=%u not cleared\n", lev_B, b, k);
+                    all_ok = false;
+                }
+            }
+        }
+
+        const double bat_greedy_ms = bench_fn([&]() {
+            dspark_draft_block_batch_k(st, lev_B, 3u, slot_ids.data(), anchors.data(), positions.data(), d_out_s8, stream);
+        });
+        const double bat_samp_ms = bench_fn([&]() {
+            dspark_draft_batch_k_sampled(st, lev_B, 3u, slot_ids.data(), anchors.data(), positions.data(),
+                                         cfgs_bat.data(), d_out_s8, stream);
+        });
+
+        printf("[Leviathan B=1 K=7] greedy=%.3f ms | greedy_via_sampled=%.3f ms (%+.2f%%) | sampled_TopKd=%.3f ms (%+.3f ms)\n",
+               b1_greedy_ms, b1_gsamp_ms, 100.0 * (b1_gsamp_ms - b1_greedy_ms) / std::max(b1_greedy_ms, 1e-6),
+               b1_samp_ms, b1_samp_ms - b1_greedy_ms);
+        printf("[Leviathan B=%u K=3] greedy=%.3f ms | hetero_sampled_TopKd=%.3f ms (%+.3f ms) | all invariants=%s\n",
+               lev_B, bat_greedy_ms, bat_samp_ms, bat_samp_ms - bat_greedy_ms, all_ok ? "PASS" : "FAIL");
+
+        cudaFree(d_out_s8);
+        cudaFree(d_pres_bits);
+        cudaFree(d_taps);
+        dspark_free(st);
+    }
+
+    return all_ok;
+}
+
 } /* anonymous namespace */
 
 int main(int argc, char** argv) {
@@ -2035,6 +2669,21 @@ int main(int argc, char** argv) {
             cudaStreamDestroy(stream);
             return 2;
         }
+    } else if (mode == "sprint11c" || mode == "vmm" || mode == "leviathan") {
+        DSparkQuantMode qm = DSPARK_QUANT_NVFP4;
+        if (quant_str != "all" && !parse_quant(quant_str.c_str(), qm)) {
+            fprintf(stderr, "[test_dspark] invalid --quant %s\n", quant_str.c_str());
+            return 1;
+        }
+        if (!run_vmm_and_leviathan_tests(model_dir, qm, kv_fp8, anchor, quick_mode, d_embed, d_embed_norm, d_unembed, cublas, stream)) {
+            fprintf(stderr, "[test_dspark] SPRINT 11C VMM/LEVIATHAN TEST FAILED!\n");
+            cudaFree(d_embed);
+            cudaFree(d_embed_norm);
+            cudaFree(d_unembed);
+            cublasDestroy(cublas);
+            cudaStreamDestroy(stream);
+            return 2;
+        }
     } else {
         /* Benchmark mode: test BF16, FP8, NVFP4 (or single requested mode) */
         std::vector<DSparkQuantMode> modes;
@@ -2081,23 +2730,28 @@ int main(int argc, char** argv) {
             if (vocab_limit > 0u) dspark_set_vocab_limit(st, resolve_vocab_limit(st, vocab_limit), stream);
             const double load_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
 
+            const int b_warm = quick_mode ? 2 : 15;
+            const int b_iter = quick_mode ? 3 : 60;
+            const int c_warm = quick_mode ? 2 : 10;
+            const int c_iter = quick_mode ? 3 : 40;
+
             /* Commit C = 64 */
             dspark_commit_context_tokens(st, d_taps_long, 64u, 0, stream);
             cudaStreamSynchronize(stream);
-            const double ms_64 = bench_draft_ms(st, anchor, 64, 15, 60, stream);
+            const double ms_64 = bench_draft_ms(st, anchor, 64, b_warm, b_iter, stream);
             int32_t out_64[DSPARK_NUM_DRAFT] = {};
             dspark_copy_drafts_to_host(st, out_64, stream);
             cudaStreamSynchronize(stream);
 
             /* Benchmark commit_context_tokens(count=1, 8, 16) */
-            const double ms_c1  = bench_commit_ms(st, d_taps_long, 1u, 64, 10, 50, stream);
-            const double ms_c8  = bench_commit_ms(st, d_taps_long, 8u, 64, 10, 50, stream);
-            const double ms_c16 = bench_commit_ms(st, d_taps_long, 16u, 64, 10, 50, stream);
+            const double ms_c1  = bench_commit_ms(st, d_taps_long, 1u, 64, c_warm, c_iter, stream);
+            const double ms_c8  = bench_commit_ms(st, d_taps_long, 8u, 64, c_warm, c_iter, stream);
+            const double ms_c16 = bench_commit_ms(st, d_taps_long, 16u, 64, c_warm, c_iter, stream);
 
             /* Re-establish exact C=64 state and test Chained-16 parity (100% bit-exact B1 + 0 KV mutation) & latency */
             dspark_reset(st, stream);
             dspark_commit_context_tokens(st, d_taps_long, 64u, 0, stream);
-            const double ms_ch64 = bench_chained16_ms(st, anchor, 64, 10, 40, stream);
+            const double ms_ch64 = bench_chained16_ms(st, anchor, 64, c_warm, c_iter, stream);
             int32_t ch_out_64[DSPARK_CHAINED_BLOCK_SIZE] = {};
             dspark_copy_chained16_to_host(st, ch_out_64, stream);
             int32_t post_ch_64[DSPARK_NUM_DRAFT] = {};
@@ -2125,12 +2779,12 @@ int main(int argc, char** argv) {
             dspark_reset(st, stream);
             dspark_commit_context_tokens(st, d_taps_long, C_long, 0, stream);
             cudaStreamSynchronize(stream);
-            const double ms_2k = bench_draft_ms(st, anchor, (int32_t)C_long, 15, 60, stream);
+            const double ms_2k = bench_draft_ms(st, anchor, (int32_t)C_long, b_warm, b_iter, stream);
             int32_t out_2k[DSPARK_NUM_DRAFT] = {};
             dspark_copy_drafts_to_host(st, out_2k, stream);
             cudaStreamSynchronize(stream);
 
-            const double ms_ch2k = bench_chained16_ms(st, anchor, (int32_t)C_long, 10, 40, stream);
+            const double ms_ch2k = bench_chained16_ms(st, anchor, (int32_t)C_long, c_warm, c_iter, stream);
             int32_t ch_out_2k[DSPARK_CHAINED_BLOCK_SIZE] = {};
             dspark_copy_chained16_to_host(st, ch_out_2k, stream);
             int32_t post_ch_2k[DSPARK_NUM_DRAFT] = {};
@@ -2187,6 +2841,20 @@ int main(int argc, char** argv) {
             dspark_free(st);
         }
         cudaFree(d_taps_buf);
+
+        /* Run VMM demand-paged Layer-1 KV + Lossless Leviathan sampled tests on the last tested mode */
+        if (!modes.empty()) {
+            if (!run_vmm_and_leviathan_tests(model_dir, modes.back(), kv_fp8, anchor, quick_mode,
+                                             d_embed, d_embed_norm, d_unembed, cublas, stream)) {
+                fprintf(stderr, "[test_dspark] VMM / LEVIATHAN TEST FAILED!\n");
+                cudaFree(d_embed);
+                cudaFree(d_embed_norm);
+                cudaFree(d_unembed);
+                cublasDestroy(cublas);
+                cudaStreamDestroy(stream);
+                return 2;
+            }
+        }
         if (mode == "all") {
             if (!run_batch_parity_and_bench(model_dir, modes, max_ctx, vocab_limit, kv_fp8, d_embed, d_embed_norm, d_unembed, cublas, stream)) {
                 fprintf(stderr, "[test_dspark] BATCH PARITY FAILED!\n");

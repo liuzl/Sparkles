@@ -149,7 +149,7 @@ struct BatchMtpCycleInput {
     uint32_t prev_n_acc[MAX_BATCH_MTP];
     uint32_t has_pending_gdn_commit;
     uint32_t rec_parity;
-    uint32_t pad0;
+    uint32_t ignore_eos_mask;
     uint32_t pad1;
 };
 
@@ -159,7 +159,7 @@ struct ServingBatchMtpInput {
     uint32_t slot_ids[MAX_BATCH_MTP];
     int32_t  rope_delta[MAX_BATCH_MTP];
     uint32_t draft_vocab_limit;
-    uint32_t pad0;
+    uint32_t ignore_eos_mask;
     uint32_t pad1;
     uint32_t pad2;
 };
@@ -169,6 +169,7 @@ struct BatchMtpCycleState {
     int32_t  ver_argmax[(MAX_MTP_DEPTH + 1u) * MAX_BATCH_MTP]; /* [d*B..(d+1)*B-1] = target[vtoks[d]] */
     uint32_t pos0[MAX_BATCH_MTP];                              /* starting trunk pos per session */
     uint32_t n_acc[MAX_BATCH_MTP];                             /* accepted draft count per session (0..kd) */
+    uint32_t ignore_eos_mask;                                  /* bit s set => slot s ignores EOS during spec accept */
 };
 
 struct MtpCycleInput {
@@ -176,6 +177,7 @@ struct MtpCycleInput {
     uint32_t pos0;
     int32_t  rope_delta;
     uint32_t draft_vocab_limit;
+    uint32_t ignore_eos;
 };
 
 struct MtpCycleState {
@@ -184,7 +186,7 @@ struct MtpCycleState {
     uint32_t pos0;          /* starting trunk pos for this cycle */
     uint32_t n_acc;         /* accepted draft count [0..kd] */
     int32_t  rope_delta;
-    uint32_t pad1;
+    uint32_t ignore_eos;    /* 1 = do not truncate speculative acceptance on EOS */
 };
 
 struct RopeArgs {

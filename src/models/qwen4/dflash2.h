@@ -26,15 +26,102 @@ static constexpr uint32_t DFLASH2_MAX_DRAFT      = 7u; /* block_size - 1 */
 static constexpr uint32_t DFLASH2_MAX_TAPS       = 8u;
 static constexpr uint32_t DFLASH2_MAX_TOPK       = 32u;
 static constexpr uint32_t DFLASH2_MAX_BATCH      = 4u;
-static constexpr uint32_t DFLASH2_MAX_TREE       = 16u; /* Max total rows in forked tree verify (anchor + 15 nodes) */
-static constexpr uint32_t DFLASH2_MAX_BATCH_W    = 16u; /* Max verify width W=kd+1 for chained batched B=2..4 (kd<=14) */
-static constexpr uint32_t DFLASH2_MAX_BATCH_DRAFT = 14u; /* 7 Step-1 + 7 chained Step-2 drafts for batched B=2..4 */
-static constexpr uint32_t DFLASH2_MAX_TREE_CANDS = 37u; /* 23 Step-1 + 14 chained Step-2 nodes (2-ckpt inline-fork DFS order) */
+static constexpr uint32_t DFLASH2_MAX_TREE         = 24u; /* Max total rows in forked tree verify (anchor + 23 nodes, 3-step gamma=21) */
+static constexpr uint32_t DFLASH2_MAX_CHAIN_DRAFT  = 21u; /* 3 x 7 chained draft tokens (Step-1 + Step-2 + Step-3) */
+static constexpr uint32_t DFLASH2_MAX_BATCH_W      = 16u; /* Max verify width W=kd+1 for chained batched B=2..4 (kd<=14) & sampled c1 */
+static constexpr uint32_t DFLASH2_MAX_BATCH_DRAFT  = 14u; /* 7 Step-1 + 7 chained Step-2 drafts for batched B=2..4 & sampled c1 */
+static constexpr uint32_t DFLASH2_MAX_TREE_CANDS   = 51u; /* 16 Step-1 + 14 Step-2 + 14 Step-3 + 7 Branch B/B'/B'' (2-ckpt DFS order) */
+static constexpr uint32_t DFLASH2_MAX_DRAFT_DISTS  = DFLASH2_MAX_TREE; /* >=24 per-slot Leviathan draft dist capacity (zero OOB) */
 static constexpr uint32_t DFLASH2_DEFAULT_SHORTLIST = 65536u; /* L2-resident static BPE shortlist (16.8 MB 1-bit plane0 < 24 MiB L2) */
 static constexpr uint32_t DFLASH2_MAX_SUPP          = 512u;   /* Per-sequence dynamic rare/CJK/code/needle supplement */
 static constexpr uint32_t DFLASH2_SPECIAL_START     = 248044u;
 static constexpr uint32_t DFLASH2_SPECIAL_END       = 248077u;
 static constexpr uint32_t DFLASH2_LEVIATHAN_MAX_K   = 20u;    /* Compact Top-Kd support for lossless Leviathan residual verify */
+
+/* Sparse 14-branch CUDA Conditional SWITCH bucket table covering T in [1..24] (fewer branches than 16!). */
+static constexpr uint32_t DFLASH2_TREE_SWITCH_BRANCHES = 14u;
+static constexpr uint32_t DFLASH2_TREE_SWITCH_T[DFLASH2_TREE_SWITCH_BRANCHES] = {
+    1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u, 10u, 12u, 14u, 16u, 20u, 24u
+};
+
+#ifdef __CUDACC__
+#define DF2_INLINE_HD static inline __host__ __device__
+#else
+#define DF2_INLINE_HD static inline
+#endif
+
+DF2_INLINE_HD uint32_t dflash2_tree_T_to_switch_branch(uint32_t T) {
+    if (T <= 8u)  return (T > 0u) ? (T - 1u) : 0u; /* T=1..8   -> branches 0..7 */
+    if (T <= 10u) return 8u;                       /* T=9..10  -> branch 8  (T=10) */
+    if (T <= 12u) return 9u;                       /* T=11..12 -> branch 9  (T=12) */
+    if (T <= 14u) return 10u;                      /* T=13..14 -> branch 10 (T=14) */
+    if (T <= 16u) return 11u;                      /* T=15..16 -> branch 11 (T=16) */
+    if (T <= 20u) return 12u;                      /* T=17..20 -> branch 12 (T=20) */
+    return 13u;                                    /* T=21..24 -> branch 13 (T=24) */
+}
+
+DF2_INLINE_HD uint32_t dflash2_tree_switch_branch_to_T(uint32_t br) {
+    if (br < 8u)   return br + 1u;
+    if (br < 12u)  return 10u + ((br - 8u) << 1);
+    if (br == 12u) return 20u;
+    return DFLASH2_MAX_TREE;
+}
+
+/* Host-side calibrated GB10 batched B=2..4 round cost (ms) for kd in [0..14].
+ * post24b=true reflects Sprint 24B lm_head_q2 (~0.85 ms flat across T=1..32);
+ * post24b=false preserves legacy pre-24B pruned-FP8 cost curves for clean A/B. */
+static inline float dflash2_batch_cost_ms(uint32_t B, uint32_t kd, bool gdn_bf16, bool post24b = true) {
+    const uint32_t idx = (kd <= DFLASH2_MAX_BATCH_DRAFT) ? kd : DFLASH2_MAX_BATCH_DRAFT;
+    if (post24b) {
+        constexpr float kB2Bf16[DFLASH2_MAX_BATCH_DRAFT + 1u] = {
+            13.40f, 16.80f, 18.50f, 20.40f, 22.10f, 23.70f, 25.10f, 26.40f,
+            27.30f, 28.15f, 28.95f, 29.75f, 30.55f, 31.35f, 32.15f
+        };
+        constexpr float kB3Bf16[DFLASH2_MAX_BATCH_DRAFT + 1u] = {
+            14.80f, 18.40f, 20.40f, 22.60f, 24.70f, 26.70f, 28.40f, 30.00f,
+            31.30f, 32.55f, 33.80f, 35.05f, 36.30f, 37.55f, 38.80f
+        };
+        constexpr float kB4Bf16[DFLASH2_MAX_BATCH_DRAFT + 1u] = {
+            16.20f, 20.10f, 22.30f, 25.10f, 27.60f, 29.90f, 31.90f, 33.80f,
+            35.40f, 37.00f, 38.60f, 40.20f, 41.80f, 43.40f, 45.00f
+        };
+        constexpr float kB2Fp32[DFLASH2_MAX_BATCH_DRAFT + 1u] = {
+            13.95f, 17.45f, 19.25f, 21.25f, 23.05f, 24.75f, 26.25f, 27.65f,
+            28.60f, 29.50f, 30.35f, 31.20f, 32.05f, 32.90f, 33.75f
+        };
+        constexpr float kB3Fp32[DFLASH2_MAX_BATCH_DRAFT + 1u] = {
+            15.55f, 19.35f, 21.50f, 23.85f, 26.10f, 28.25f, 30.10f, 31.85f,
+            33.25f, 34.60f, 35.95f, 37.30f, 38.65f, 40.00f, 41.35f
+        };
+        constexpr float kB4Fp32[DFLASH2_MAX_BATCH_DRAFT + 1u] = {
+            17.20f, 21.40f, 23.80f, 26.85f, 29.60f, 32.15f, 34.35f, 36.45f,
+            38.20f, 39.95f, 41.70f, 43.45f, 45.20f, 46.95f, 48.70f
+        };
+        if (B <= 2u) return gdn_bf16 ? kB2Bf16[idx] : kB2Fp32[idx];
+        if (B == 3u) return gdn_bf16 ? kB3Bf16[idx] : kB3Fp32[idx];
+        return gdn_bf16 ? kB4Bf16[idx] : kB4Fp32[idx];
+    }
+    constexpr float kLegB2Bf16[DFLASH2_MAX_BATCH_DRAFT + 1u] = {
+        14.50f, 19.60f, 21.80f, 24.80f, 27.60f, 30.20f, 32.60f, 34.90f,
+        35.80f, 36.70f, 37.55f, 38.40f, 39.25f, 40.10f, 40.95f
+    };
+    constexpr float kLegB4Bf16[DFLASH2_MAX_BATCH_DRAFT + 1u] = {
+        18.00f, 23.15f, 24.81f, 29.19f, 31.90f, 34.73f, 36.55f, 38.89f,
+        40.20f, 41.50f, 42.80f, 44.10f, 45.40f, 46.70f, 48.00f
+    };
+    constexpr float kLegB2Fp32[DFLASH2_MAX_BATCH_DRAFT + 1u] = {
+        15.10f, 20.40f, 22.70f, 25.80f, 28.70f, 31.40f, 33.90f, 36.30f,
+        37.25f, 38.20f, 39.15f, 40.10f, 41.05f, 42.00f, 42.95f
+    };
+    constexpr float kLegB4Fp32[DFLASH2_MAX_BATCH_DRAFT + 1u] = {
+        19.20f, 25.20f, 27.10f, 31.80f, 34.80f, 37.90f, 40.00f, 42.60f,
+        44.00f, 45.40f, 46.80f, 48.20f, 49.60f, 51.00f, 52.40f
+    };
+    if (B <= 2u) return gdn_bf16 ? kLegB2Bf16[idx] : kLegB2Fp32[idx];
+    return gdn_bf16 ? kLegB4Bf16[idx] : kLegB4Fp32[idx];
+}
+
+#undef DF2_INLINE_HD
 
 /* Cached runtime env controls for lossless per-slot Leviathan sampled DFlash2 proposal shaping:
  *   SPARKLES_DF2_LEVIATHAN_SHAPE (1=shaped Top-Kd stochastic Leviathan [default ON], 0=opt-out greedy point-mass)
@@ -52,6 +139,8 @@ struct DFlash2LeviathanEnvConfig {
 
 bool                      dflash2_leviathan_shape_enabled();
 DFlash2LeviathanEnvConfig dflash2_get_leviathan_env_config();
+bool                      dflash2_cost_model_post24b();    /* SPARKLES_DF2_COST_MODEL (1=post-24B Q2 [default], 0=legacy) */
+bool                      dflash2_sampled_chain_enabled(); /* SPARKLES_DF2_SAMPLED_CHAIN (1=Step-2 sampled c1 [default], 0=off) */
 
 /* Exact compact Top-Kd (Kd <= 20) draft proposal distribution for one draft slot (176 B/slot).
  * When k_eff == 0, target verification falls back to exact greedy point-mass q(x) = 1[x == dtok]. */
@@ -82,7 +171,7 @@ struct DFlash2DraftSampleCfg {
     uint32_t        apply_presence;
     const uint32_t* d_presence_bits;
     uint32_t        extra_pres_cnt;
-    int32_t         extra_pres_tok[DFLASH2_MAX_BLOCK];
+    int32_t         extra_pres_tok[DFLASH2_MAX_BATCH_W];
 };
 
 /* Configure default draft shortlist vocab for newly loaded DFlash2 instances (0 = full 248K head). */
@@ -129,29 +218,38 @@ struct DFlash2Config {
 struct DFlash2DeviceParams {
     int32_t  block_ids[DFLASH2_MAX_BLOCK];     /* [anchor, mask, ..., mask] */
     int64_t  prefix_len;                       /* current KV length before anchor */
-    int32_t  draft_tokens[DFLASH2_MAX_BLOCK];  /* output draft tokens [0..num_draft-1] */
+    int32_t  draft_tokens[DFLASH2_MAX_TREE];   /* output draft tokens [0..6] Step-1, [7..13] Step-2, [14..20] Step-3 */
+    float    slot_prob[DFLASH2_MAX_TREE];      /* per-slot selector top-1 prob [0..20] */
     int32_t  draft_count;
-    uint32_t recommended_kd;                   /* confidence-optimal verify width in [0..num_draft] */
+    uint32_t recommended_kd;                   /* confidence-optimal linear verify width in [0..14] */
     float    slot0_prob;                       /* top-1 selector softmax probability on draft slot 0 */
     float    best_rate;                        /* expected tok/ms for recommended_kd */
-    /* Multi-branch forked candidate tree (37 nodes in canonical DFS order, sorted by joint prob in tree_order) */
+    /* Multi-branch forked candidate tree (51 nodes in canonical 2-ckpt DFS order, sorted by joint prob in tree_order) */
     int32_t  tree_cand_tok[DFLASH2_MAX_TREE_CANDS];
     float    tree_cand_prob[DFLASH2_MAX_TREE_CANDS];
-    int8_t   tree_cand_par[DFLASH2_MAX_TREE_CANDS]; /* parent cid in [-1..36] (-1 = root anchor) */
-    uint8_t  tree_cand_dep[DFLASH2_MAX_TREE_CANDS]; /* depth from root in [1..14] */
+    int8_t   tree_cand_par[DFLASH2_MAX_TREE_CANDS]; /* parent cid in [-1..50] (-1 = root anchor) */
+    uint8_t  tree_cand_dep[DFLASH2_MAX_TREE_CANDS]; /* depth from root in [1..21] */
     uint8_t  tree_order[DFLASH2_MAX_TREE_CANDS];    /* cid permutation sorted by descending joint prob */
-    uint32_t tree_num_cands;                        /* valid entries in tree_cand_* (<= 37) */
+    uint32_t tree_num_cands;                        /* valid entries in tree_cand_* (<= 51) */
     uint32_t tree_opt_T;                            /* unconstrained optimal tree verify T in [1..DFLASH2_MAX_TREE] */
     float    tree_opt_rate;
     uint32_t active_vocab;                          /* active Pass-1 vocab bound (shortlist or full 248K escalation) */
-    /* Chained 2-Step Adaptive DFlash2 (kd = 8..14 inside existing 16-row tree verify) */
-    int32_t  chain_block_ids[DFLASH2_MAX_TREE];     /* [anchor, a1..a7, MASK..MASK] (16 rows for Step-2) */
-    uint32_t chain_allowed;                         /* 1 = tree mode allows Step-2 chaining, 0 = disabled/linear */
+    /* Chained 2-Step & 3-Step Adaptive DFlash2 (kd = 8..21 inside 24-row sparse 14-branch SWITCH verify) */
+    int32_t  chain_block_ids[DFLASH2_MAX_TREE];     /* [anchor, a1..a7, MASK*8] (Step-2) or [anchor, a1..a14, MASK*7] (Step-3) */
+    uint32_t chain_allowed;                         /* 1 = allow Step-2 chaining (greedy tree or sampled linear), 0 = disabled */
     uint32_t chain_triggered;                       /* 1 = Step-2 ran this cycle, 0 = skipped */
-    float    step1_chain_prob;                      /* Step-1 joint prob P(a1..a7) */
+    float    step1_chain_prob;                      /* Step-1 damped joint prob prod(0.95*p_i) */
+    float    step1_raw_chain_prob;                  /* Step-1 undamped joint prob prod(p_i) */
     float    step1_min_slot_p;                      /* min_{i=0..6} Step-1 slot softmax prob */
+    uint32_t chain3_allowed;                        /* 1 = greedy tree mode allows Step-3 chaining (gamma=21), 0 = Step-2 cap */
+    uint32_t chain3_triggered;                      /* 1 = Step-3 ran this cycle, 0 = skipped */
+    float    step2_chain_prob;                      /* Step-2 damped 7-slot joint prob prod(damp*p2_i) */
+    float    step2_raw_chain_prob;                  /* Step-2 undamped 7-slot joint prob prod(p2_i) */
+    float    step2_min_slot_p;                      /* min_{i=0..6} Step-2 slot softmax prob */
     uint64_t chain_trigger_count;                   /* cumulative Step-2 triggers (device counter) */
     uint64_t chain_eval_count;                      /* cumulative Step-1 evals with chain_allowed==1 */
+    uint64_t chain3_trigger_count;                  /* cumulative Step-3 triggers (device counter) */
+    uint64_t chain3_eval_count;                     /* cumulative Step-2 evals with chain3_allowed==1 */
 };
 
 struct DFlash2PolicyResult {
@@ -161,13 +259,14 @@ struct DFlash2PolicyResult {
 };
 
 struct DFlash2VerifyState {
-    int32_t  vtoks[DFLASH2_MAX_BLOCK];         /* [0] = anchor, [1..kd] = drafts */
-    int32_t  ver_argmax[DFLASH2_MAX_BLOCK];    /* [0..kd] = target verify argmax */
+    int32_t  vtoks[DFLASH2_MAX_BATCH_W];       /* [0] = anchor, [1..kd] = drafts (kd <= 14 for sampled Step-2) */
+    int32_t  ver_argmax[DFLASH2_MAX_BATCH_W];  /* [0..kd] = target verify argmax */
     uint32_t pos0;
     uint32_t kd;
     uint32_t n_acc;                            /* accepted drafts in [0..kd] */
     int32_t  bonus_tok;                        /* ver_argmax[n_acc] */
     int32_t  rope_delta;                       /* signed M-RoPE offset for target verify */
+    uint32_t ignore_eos;                       /* 1 = do not truncate speculative acceptance on EOS */
 };
 
 /* Device-resident ping-pong state for 100% lossless lazy double-buffered GDN commit on c1 DFlash2
@@ -186,6 +285,7 @@ struct DFlash2SwitchInput {
     uint32_t kd_min;
     uint32_t kd_max;
     int32_t  rope_delta;
+    uint32_t ignore_eos;
 };
 
 struct DFlash2TreeVerifyState {
@@ -204,6 +304,7 @@ struct DFlash2TreeVerifyState {
     int32_t  bonus_tok;                                      /* ver_argmax[commit_rows[n_acc]] */
     float    pred_exp_acc;                                   /* expected accepted draft tokens for online EWMA calibration */
     int32_t  rope_delta;                                     /* signed M-RoPE offset for target tree verify */
+    uint32_t ignore_eos;                                     /* 1 = do not truncate speculative acceptance on EOS */
 };
 
 struct DFlash2TreeSwitchInput {
@@ -217,6 +318,7 @@ struct DFlash2TreeSwitchInput {
     float    prob_cal;                                       /* online EWMA calibration multiplier (<=0 -> 1.0) */
     int32_t  suffix_toks[DFLASH2_MAX_TREE - 1u];             /* suffix burst draft tokens [0..suffix_kd-1] */
     int32_t  rope_delta;                                     /* signed M-RoPE offset for target tree verify */
+    uint32_t ignore_eos;                                     /* 1 = do not truncate speculative acceptance on EOS */
 };
 
 struct DFlash2QsaTreeCommitArgs {
@@ -277,6 +379,7 @@ struct DFlash2BatchVerifyState {
     uint32_t B;
     float    pred_exp_acc;                                            /* total expected accepted draft tokens across active sessions */
     int32_t  rope_delta[DFLASH2_MAX_BATCH];                           /* per-session signed M-RoPE offset */
+    uint32_t ignore_eos_mask;                                         /* bit s set => slot s ignores EOS during spec accept */
 };
 
 struct DFlash2BatchSwitchInput {
@@ -293,6 +396,7 @@ struct DFlash2BatchSwitchInput {
     uint32_t suffix_cnt[DFLASH2_MAX_BATCH];
     int32_t  suffix_toks[DFLASH2_MAX_BATCH][DFLASH2_MAX_BATCH_DRAFT];
     int32_t  rope_delta[DFLASH2_MAX_BATCH];
+    uint32_t ignore_eos_mask;
 };
 
 struct DFlash2State;
@@ -398,6 +502,28 @@ bool dflash2_commit_taps_batch_from_vst(
 /* Launch captured B-session draft pass directly (when d_batch_params was already populated on GPU). */
 bool dflash2_launch_draft_batch_only(DFlash2State* st, uint32_t B, cudaStream_t stream);
 
+/* Query whether B-session batch draft CUDA Graph is ready for zero-sync 1-round-ahead overlap. */
+bool dflash2_batch_overlap_ready(const DFlash2State* st, uint32_t B);
+
+/* Zero-sync 1-round-ahead serving B=2..4 overlap helper: commits accepted taps from d_bvst,
+ * populates next-round d_batch_params on GPU from d_bvst->ver_argmax[n_acc[s]*B+s], and immediately
+ * launches captured batch_draft_graph_exec[B] asynchronously (ZERO host sync!). */
+bool dflash2_commit_taps_batch_and_draft_async_from_vst(
+    DFlash2State* st,
+    const DFlash2BatchVerifyState* d_bvst,
+    const __nv_bfloat16* d_taps_step_major,
+    uint32_t B,
+    uint32_t kd,
+    cudaStream_t stream,
+    bool allow_chain = false);
+
+/* Non-SWITCH eager companion to launch_dflash2_batch_switch_select_prep (zero host sync between draft & verify). */
+void launch_dflash2_batch_prep_eager(
+    DFlash2BatchVerifyState* d_bvst,
+    const DFlash2State* st,
+    const DFlash2BatchSwitchInput* d_sw_in,
+    cudaStream_t stream);
+
 #if CUDART_VERSION >= 12080
 /* Head kernel for batched B in [2,4] CUDA Conditional SWITCH verify graph (zero host sync between draft & verify!). */
 void launch_dflash2_batch_switch_select_prep(
@@ -431,12 +557,18 @@ bool dflash2_propose_sampled(
     cudaStream_t stream,
     bool allow_chain = false);
 
-/* Device pointer to c1 per-slot draft proposal distributions [DFLASH2_MAX_DRAFT]. */
+/* Device pointer to c1 per-slot draft proposal distributions [DFLASH2_MAX_DRAFT_DISTS] (24 slots). */
 const DFlash2DraftDist* dflash2_draft_dists_dev(const DFlash2State* st);
 
-/* Query chained 2-step DFlash2 enablement & cumulative GPU trigger counters. */
-bool dflash2_chain_enabled(const DFlash2State* st);
+/* Query chained 2-step / 3-step DFlash2 enablement & cumulative GPU trigger counters. */
+bool     dflash2_chain_enabled(const DFlash2State* st);
+uint32_t dflash2_max_chain_steps(const DFlash2State* st);
 void dflash2_get_chain_stats(
+    DFlash2State* st,
+    uint64_t* out_triggers,
+    uint64_t* out_evals,
+    cudaStream_t stream);
+void dflash2_get_chain3_stats(
     DFlash2State* st,
     uint64_t* out_triggers,
     uint64_t* out_evals,
@@ -542,20 +674,21 @@ void launch_dflash2_eval_accept(
     int32_t eos0 = -1,
     int32_t eos1 = -1);
 
-/* Single-launch GDN rank-one state recovery for T <= 8 (stride = DFLASH2_MAX_BLOCK = 8). */
+/* Single-launch GDN rank-one state recovery for linear verify (default stride = DFLASH2_MAX_BLOCK = 8; pass DFLASH2_MAX_TREE for chained linear). */
 bool launch_dflash2_gdn_commit_recovery(
     void* const* state_ptrs,
     const uint8_t* vhead_tiled,
-    const float* rec_delta, /* [num_gdn_layers, 8, Hv, D] */
-    const float* rec_k,     /* [num_gdn_layers, 8, Hk, D] */
-    const float* rec_decay, /* [num_gdn_layers, 8, Hv] */
+    const float* rec_delta, /* [num_gdn_layers, rec_stride, Hv, D] */
+    const float* rec_k,     /* [num_gdn_layers, rec_stride, Hk, D] */
+    const float* rec_decay, /* [num_gdn_layers, rec_stride, Hv] */
     const uint32_t* d_n_acc,
     uint32_t num_gdn_layers,
     uint32_t Hk,
     uint32_t Hv,
     uint32_t Dl,
     cudaStream_t stream,
-    bool state_bf16 = false);
+    bool state_bf16 = false,
+    uint32_t rec_stride = DFLASH2_MAX_BLOCK);
 
 /* Lossless lazy-commit-aware linear GDN scan for c1 DFlash2 verify (T<=8 or T=1 commit_inplace).
  * Commits any pending recovery from d_lazy_gdn->bank in FP32 registers before scanning into wr_bank = rd_bank ^ 1. */
@@ -610,19 +743,20 @@ bool launch_dflash2_gdn_flush_pending(
 /* Single-launch slide commit for GDN conv1d histories + PLE conv history + PLE prev tokens (n_commit = n_acc + 1). */
 void launch_dflash2_commit_conv_ple(
     float** gdn_hist_ptrs,
-    const float* gdn_saved_raw, /* [num_gdn_layers, 8, conv_dim] */
+    const float* gdn_saved_raw, /* [num_gdn_layers, gdn_saved_stride, conv_dim] */
     uint32_t num_gdn_layers,
     uint32_t conv_dim,
     uint32_t lin_conv_k,
     float* ple_hist,
-    const float* ple_saved_normed, /* [8, hc_dim] */
+    const float* ple_saved_normed, /* [gdn_saved_stride, hc_dim] */
     uint32_t hc_dim,
     uint32_t ple_hist_frames,
     int32_t* ple_prev,
     const int32_t* d_vtoks,
     uint32_t ple_ngram_size,
     const uint32_t* d_n_acc,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    uint32_t gdn_saved_stride = DFLASH2_MAX_BLOCK);
 
 /* Set DecodeControl pos = pos0 from DFlash2VerifyState inside a CUDA Graph. */
 void launch_dflash2_set_verify_ctrl(
@@ -638,7 +772,8 @@ void launch_dflash2_prep_verify_from_draft(
     uint32_t pos0,
     uint32_t kd,
     cudaStream_t stream,
-    int32_t rope_delta = 0);
+    int32_t rope_delta = 0,
+    uint32_t ignore_eos = 0u);
 
 /* ============================================================================
  * Batched B in [2, 4] DFlash2/SuffixIndex Target Verify & Commit Launchers

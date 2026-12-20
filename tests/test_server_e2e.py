@@ -1060,6 +1060,139 @@ def run_dflash2_tree_c1_sse_e2e() -> None:
         t2_cached = r_t2["usage"]["prompt_tokens_details"]["cached_tokens"]
         assert t2_cached > 0, f"Expected Turn-2 prefix cache hit after paged tree verify, got {r_t2['usage']}"
 
+        # 18c. 4-turn sequential tool-call + tool_result smoke under live DFlash2 tree + Q2 lm_head
+        #      (verifies 0 HTTP 502 tool_call_error, valid parsed tool_calls across 3 tool turns, and grounded turn 4)
+        agent_tools = [
+            {
+                "type": "function",
+                "function": {
+                    "name": "read_file",
+                    "description": "Read the contents of a source file in the repository.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "path": {"type": "string", "description": "Relative file path"},
+                        },
+                        "required": ["path"],
+                    },
+                },
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "run_tests",
+                    "description": "Run a unit test target and return pass/fail output.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "target": {"type": "string", "description": "Test target name"},
+                        },
+                        "required": ["target"],
+                    },
+                },
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "write_file",
+                    "description": "Write updated source code to a file.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "path": {"type": "string", "description": "Relative file path"},
+                            "content": {"type": "string", "description": "New file contents"},
+                        },
+                        "required": ["path", "content"],
+                    },
+                },
+            },
+        ]
+        agent_msgs = [
+            {
+                "role": "system",
+                "content": (
+                    "You are a concise Go coding assistant. Follow instructions step by step, "
+                    "calling exactly one requested tool per turn until told to summarize."
+                ),
+            },
+            {
+                "role": "user",
+                "content": "Step 1: Call read_file on 'ledger.go'. Do not answer yet.",
+            },
+        ]
+        tool_steps = [
+            (
+                "read_file",
+                '{"content": "package ledger\\nfunc Transfer(a, b int) int { return a - b }\\n"}',
+                "Step 2: Now call run_tests with target 'TestTransfer'.",
+            ),
+            (
+                "run_tests",
+                '{"status": "FAIL", "error": "expected 15, got 5"}',
+                "Step 3: Now call write_file on 'ledger.go' with content 'package ledger\\nfunc Transfer(a, b int) int { return a + b }\\n'.",
+            ),
+            (
+                "write_file",
+                '{"written": true, "bytes": 62}',
+                "Step 4: All done. Do not call any more tools; briefly confirm in one sentence that ledger.go was updated.",
+            ),
+        ]
+        tool_turns_ok = 0
+        for step_idx, (exp_tool, tool_res, next_user_msg) in enumerate(tool_steps, start=1):
+            resp_tc, _ = http_post_json(f"{base}/v1/chat/completions", {
+                "model": "Qwen4-35B-A3B",
+                "messages": agent_msgs,
+                "tools": agent_tools,
+                "tool_choice": "required",
+                "max_tokens": 192,
+                "temperature": 0.0,
+                "enable_thinking": False,
+                "stream": False,
+            })
+            ch = resp_tc["choices"][0]
+            assert ch["finish_reason"] == "tool_calls", (
+                f"18c turn {step_idx}: expected finish_reason='tool_calls', got {ch}"
+            )
+            tcs = ch["message"].get("tool_calls") or []
+            assert len(tcs) >= 1, f"18c turn {step_idx}: missing tool_calls in {ch}"
+            tc = tcs[0]
+            assert tc["function"]["name"] == exp_tool, (
+                f"18c turn {step_idx}: expected tool {exp_tool!r}, got {tc}"
+            )
+            parsed_args = json.loads(tc["function"]["arguments"])
+            assert isinstance(parsed_args, dict) and len(parsed_args) >= 1, (
+                f"18c turn {step_idx}: invalid parsed args {parsed_args}"
+            )
+            agent_msgs.append({
+                "role": "assistant",
+                "content": ch["message"].get("content") or None,
+                "tool_calls": [tc],
+            })
+            agent_msgs.append({
+                "role": "tool",
+                "tool_call_id": tc["id"],
+                "content": tool_res,
+            })
+            agent_msgs.append({"role": "user", "content": next_user_msg})
+            tool_turns_ok += 1
+
+        resp_final, _ = http_post_json(f"{base}/v1/chat/completions", {
+            "model": "Qwen4-35B-A3B",
+            "messages": agent_msgs,
+            "tools": agent_tools,
+            "tool_choice": "auto",
+            "max_tokens": 96,
+            "temperature": 0.0,
+            "enable_thinking": False,
+            "stream": False,
+        })
+        final_ch = resp_final["choices"][0]
+        assert final_ch["finish_reason"] == "stop" and len((final_ch["message"].get("content") or "").strip()) > 0, (
+            f"18c turn 4: expected non-empty stop response, got {final_ch}"
+        )
+        t4_cached = resp_final["usage"]["prompt_tokens_details"]["cached_tokens"]
+        assert t4_cached > 0, f"18c turn 4: expected multi-turn prefix cache hit, got {resp_final['usage']}"
+
         h1 = http_get_json(f"{base}/health")
         assert h1.get("lazy_graph_captures", -1) == 0, (
             f"Expected 0 lazy graph captures during live paged tree serving, got {h1}"
@@ -1067,9 +1200,10 @@ def run_dflash2_tree_c1_sse_e2e() -> None:
         assert h1["spec_dflash2_steps"] > 0 and h1["spec_accepted_tokens"] > 0, (
             f"Expected speculative tree steps > 0, got {h1}"
         )
-        print(f"  [18] Live Paged-KV 23-Node DFS Tree c1 SSE OK: "
+        print(f"  [18] Live Paged-KV 23-Node DFS Tree c1 SSE + 4-Turn Tool-Call Smoke OK: "
               f"code_256t={c1_tps:.1f} tok/s (toks={r_code['usage']['completion_tokens']}, "
               f"ttft={r_code['ttft_ms']:.1f}ms), turn2_cached={t2_cached}toks, "
+              f"tool_turns={tool_turns_ok}/3+final(cached={t4_cached}), "
               f"steps={h1['spec_dflash2_steps']}, acc={h1['spec_accepted_tokens']}, "
               f"lazy_caps={h1['lazy_graph_captures']}")
     finally:

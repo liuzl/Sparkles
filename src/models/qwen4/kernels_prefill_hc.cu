@@ -2202,7 +2202,8 @@ static __global__ void __launch_bounds__(128, 4) hc_post_mix_quant_shgate_kernel
     const __nv_bfloat16* __restrict__ sh_gate_w,
     float* __restrict__ dst_sh_gate_logit,
     uint32_t T, uint32_t Tp,
-    bool discard_src = false)
+    bool discard_src = false,
+    const uint8_t* __restrict__ discard_xn_fp8 = nullptr)
 {
     const uint32_t t = blockIdx.x;
     if (t >= Tp) return;
@@ -2265,13 +2266,17 @@ static __global__ void __launch_bounds__(128, 4) hc_post_mix_quant_shgate_kernel
     }
     __syncthreads();
 
-    /* Only discard src_mixed when caller proved it is strictly dead temporary scratch (tmp_bf16). */
+    /* Only discard src_mixed when caller proved it is strictly dead temporary scratch (tmp_bf16),
+     * and discard dead xn_fp8 (8 KiB = 64 CTA-private 128B lines) after hc_up_mix has completed. */
     if (discard_src) {
         if constexpr (SRC_IS_BF16) {
             if (tid < 32u) l2_discard_128b((const uint8_t*)src_mixed + (uint64_t)t * 4096ull + (uint64_t)tid * 128ull);
         } else {
             if (tid < 64u) l2_discard_128b((const uint8_t*)src_mixed + (uint64_t)t * 8192ull + (uint64_t)tid * 128ull);
         }
+    }
+    if (discard_xn_fp8 != nullptr && tid < 64u) {
+        l2_discard_128b(discard_xn_fp8 + (uint64_t)t * 8192ull + (uint64_t)tid * 128ull);
     }
 
     if constexpr (WANT_SH_GATE) {
@@ -2572,6 +2577,7 @@ static __global__ void mtp_init_cycle_kernel(
     st->pos0       = in->pos0;
     st->n_acc      = 0u;
     st->rope_delta = in->rope_delta;
+    st->ignore_eos = in->ignore_eos;
 }
 
 static __global__ void mtp_set_draft_ctrl_kernel(
@@ -2600,10 +2606,11 @@ static __global__ void mtp_eval_accept_kernel(
     int32_t eos0,
     int32_t eos1)
 {
+    const bool ignore_eos = (st->ignore_eos != 0u);
     uint32_t na = 0u;
     while (na < kd && st->ver_argmax[na] == st->vtoks[na + 1u]) {
         const int32_t t = st->ver_argmax[na];
-        if ((eos0 >= 0 && t == eos0) || (eos1 >= 0 && t == eos1)) break;
+        if (!ignore_eos && ((eos0 >= 0 && t == eos0) || (eos1 >= 0 && t == eos1))) break;
         ++na;
     }
     st->n_acc  = na;
@@ -3141,10 +3148,12 @@ bool launch_hc_up_mix_prefill_fp8_tc(
                                  (src_ptr != (const void*)dst_bf16) &&
                                  (src_ptr != (const void*)dst_mixed_f32) &&
                                  (((uintptr_t)src_ptr & 127u) == 0u);
+        const uint8_t* disc_xn = (xn_fp8 != nullptr && ((uintptr_t)xn_fp8 & 127u) == 0u &&
+                                  xn_fp8 != dst_fp8) ? xn_fp8 : nullptr;
 #define LAUNCH_HC_POST(BF, NV, SH) \
         hc_post_mix_quant_shgate_kernel<BF, NV, SH><<<Tp, 128, 0, stream>>>( \
             src_ptr, dst_fp8, dst_fp8_sc, post_bf16, dst_nvfp4_q, dst_nvfp4_sf, dst_nvfp4_gsc, \
-            sh_gate_w, dst_sh_gate_logit, T, Tp, discard_src)
+            sh_gate_w, dst_sh_gate_logit, T, Tp, discard_src, disc_xn)
         if (src_is_bf16) {
             if (want_nvfp4 && want_sh)       LAUNCH_HC_POST(true, true, true);
             else if (want_nvfp4 && !want_sh) LAUNCH_HC_POST(true, true, false);

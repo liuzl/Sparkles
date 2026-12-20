@@ -53,6 +53,21 @@ DGX Spark GB10 shares 119.6 GiB unified LPDDR5X across CPU and GPU. Overlapping 
    - Good candidates for remote offload: Hessian calibration, quantization recipe ablations (GPTQ, AWQ, coordinate descent), PyTorch BF16 oracle sweeps, dataset evaluation prototypes, and non-SM121 sanitizer logic checks.
    - Must run uncontested on local GB10: final `sm_121a` SASS and register checks, `c1`/`c4`/`c32` interleaved A/B speed benchmarks, UMA memory accounting, and solo certification gates.
 
+### GPU Lease Efficiency & Calibrated `--est-min`
+
+Cold-loading 20 to 60 GB checkpoints from SSD with page-cache eviction takes tens of seconds per process. Amortize every GPU lease across one boot instead of burning lease time on repeated cold starts:
+
+1. **Load once per build or weight configuration.** Loop prompts in-process via `build/<slug>_engine --batch-cases <manifest.json>` (with full per-case KV/SSM/drafter/RNG state resets) or drive a single live `sparkles_server` process with fresh sessions or cache-busting prefixes. Never spawn 20 to 70 cold engine subprocesses inside a throughput sweep or multi-prompt verification pass.
+2. **Keep `POSIX_FADV_DONTNEED` strictly ON by default.** Never disable page-cache eviction to mask slow loops. Measure cold-start `load_s` explicitly once per build, then run warm multi-prompt or A/B measurements inside that single loaded process.
+3. **Sweep runtime-toggleable flags inside one session.** Whenever weights do not change, vary runtime-toggleable knobs (`mtp_depth`, `K_ver`, `Q2`, `temp`, `no_mtp`, `no_dflash`, `no_dspark`, `no_suffix`) across cases in one `--batch-cases` manifest or one server instance instead of rebooting per point.
+4. **Budget calibrated `--est-min` on every lease.** Always pass a calibrated `--est-min` to `"${SPARKLES_GPU_CTL}" acquire`:
+
+   ```text
+   est_min = ceil((num_cold_boots * boot_s + compute_s) / 60)
+   ```
+
+   Apply a `5x` to `20x` multiplier to `compute_s` (and a `2x` to `4x` multiplier to `boot_s` if weight loading runs under instrumentation) whenever acquiring a lease for `compute-sanitizer` (`memcheck`, `initcheck`, `synccheck`, `racecheck`) or `nsys` profiling so leases never expire mid-run or starve waiting tracks.
+
 ## 6. Unification and solo certification pass
 
 After parallel wave tracks finish, run one dedicated unification pass on the integration branch:

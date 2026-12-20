@@ -26,14 +26,15 @@ namespace sparkles {
 using BackendSnapshot = void*;
 
 enum class BatchSpecMode : uint8_t {
-    BLOCK_SPEC = 0, /* Multi-token block/suffix drafter (e.g. DFlash2 + SuffixIndex, up to 8 tok/slot) */
-    MTP1       = 1  /* 1-step Multi-Token Prediction (1..2 tok/slot) */
+    BLOCK_SPEC = 0, /* Multi-token block/suffix drafter (e.g. DFlash2 + SuffixIndex, up to 16 tok/slot) */
+    MTP1       = 1  /* 1-step Multi-Token Prediction (1..4 tok/slot) */
 };
 
 struct BatchSpecResult {
-    static constexpr uint32_t MAX_EMIT_PER_SLOT = 8u;
+    static constexpr uint32_t MAX_EMIT_PER_SLOT = 16u;
 
-    /* Caller-allocated buffers: out_tokens_stride8[B * 8], out_counts[B]. */
+    /* Caller-allocated buffers: out_tokens_stride8[B * MAX_EMIT_PER_SLOT], out_counts[B].
+     * Field name retained for source compatibility; per-slot stride is MAX_EMIT_PER_SLOT (16). */
     int32_t*  out_tokens_stride8 = nullptr;
     uint32_t* out_counts         = nullptr;
     uint64_t  drafted            = 0ull;
@@ -74,6 +75,12 @@ struct BackendCapabilities {
     bool                 has_vision           = false;
     int32_t              image_token_id       = -1;
     uint32_t             vision_spatial_merge = 2u;
+
+    /* Teacher-forced prompt logprobs & single-slot decode logprob capability */
+    bool                 has_prompt_logprobs  = false;
+
+    /* Recommended default sampling hints (applied only when omitted by caller) */
+    float                default_min_p        = 0.0f;
 
     bool is_eos_token(int32_t tok) const {
         for (int32_t id : eos_token_ids) {
@@ -164,6 +171,39 @@ public:
                                int32_t* next_token_out,
                                bool init_spec_slot0 = false) = 0;
 
+    /* Optional chunked teacher-forced prompt logprob hook:
+     * Prefills `tokens[0..T-1]` into `sess` (identical KV/recurrent state update to prefill_chunk)
+     * and computes exact natural log-probabilities for each position i in [0..T-1] whose
+     * `target_next_tokens[i] >= 0`, writing results to `out_logprobs[i]`.
+     * If `compute_next_token` is true, also samples `next_token_out` from position T-1
+     * and (if `out_next_token_logprob != nullptr`) writes exact log P(*next_token_out | prompt).
+     * Default returns false (unsupported). */
+    virtual bool prefill_chunk_logprobs(uint32_t sess,
+                                        const int32_t* tokens,
+                                        uint32_t T,
+                                        const int32_t* target_next_tokens,
+                                        float* out_logprobs,
+                                        bool compute_next_token,
+                                        const SamplingParams* sampling,
+                                        int32_t* next_token_out,
+                                        float* out_next_token_logprob = nullptr) {
+        (void)sess; (void)tokens; (void)T; (void)target_next_tokens; (void)out_logprobs;
+        (void)compute_next_token; (void)sampling; (void)next_token_out; (void)out_next_token_logprob;
+        return false;
+    }
+
+    /* Optional single-slot decode step returning exact log P(*next_token_out | context). */
+    virtual bool decode_slot_logprob(uint32_t sess,
+                                     int32_t input_token,
+                                     const SamplingParams* sampling,
+                                     int32_t* next_token_out,
+                                     float* out_next_token_logprob) {
+        const int32_t no_target = -1;
+        float dummy_lp = 0.0f;
+        return prefill_chunk_logprobs(sess, &input_token, 1u, &no_target, &dummy_lp,
+                                      true, sampling, next_token_out, out_next_token_logprob);
+    }
+
     virtual bool prefill_chunk_multimodal(uint32_t sess,
                                           const int32_t* tokens,
                                           uint32_t T,
@@ -230,6 +270,24 @@ public:
         return false;
     }
 
+    /* Backwards-compatible extended speculative step hooks carrying per-request ignore_eos.
+     * Existing backends that only override spec_step_slot0 / spec_step_batch continue to
+     * compile and run unchanged via the default forwarding implementations below; backends
+     * supporting transactional EOS truncation override these to honor ignore_eos cleanly. */
+    virtual bool spec_step_slot0_ex(int32_t cur_tok,
+                                    uint32_t max_emit,
+                                    bool allow_mtp,
+                                    bool allow_block_spec,
+                                    std::vector<int32_t>& emitted_out,
+                                    uint64_t* out_drafted = nullptr,
+                                    uint64_t* out_accepted = nullptr,
+                                    const SamplingParams* sampling = nullptr,
+                                    bool ignore_eos = false) {
+        (void)ignore_eos;
+        return spec_step_slot0(cur_tok, max_emit, allow_mtp, allow_block_spec,
+                               emitted_out, out_drafted, out_accepted, sampling);
+    }
+
     virtual bool spec_step_batch(BatchSpecMode mode,
                                  uint32_t B,
                                  const uint32_t* slot_ids,
@@ -241,6 +299,20 @@ public:
         (void)mode; (void)B; (void)slot_ids; (void)input_tokens;
         (void)max_emit_per_slot; (void)allow_block_spec; (void)result; (void)sampling_params;
         return false;
+    }
+
+    virtual bool spec_step_batch_ex(BatchSpecMode mode,
+                                    uint32_t B,
+                                    const uint32_t* slot_ids,
+                                    const int32_t* input_tokens,
+                                    const uint32_t* max_emit_per_slot,
+                                    bool allow_block_spec,
+                                    BatchSpecResult& result,
+                                    const SamplingParams* sampling_params = nullptr,
+                                    const uint8_t* ignore_eos_mask = nullptr) {
+        (void)ignore_eos_mask;
+        return spec_step_batch(mode, B, slot_ids, input_tokens, max_emit_per_slot,
+                               allow_block_spec, result, sampling_params);
     }
 
     virtual void suffix_reset_slot(uint32_t sess) { (void)sess; }

@@ -68,7 +68,7 @@ DEFAULT_SEED = 42
 ALL_BENCHMARKS = ("humaneval", "gsm8k", "mmlu_pro", "ifeval")
 HARD_DOMAINS = ("mmlu_pro", "olympiad_math", "livebench_reasoning", "code_security")
 SUPPORTED_SUITES = ("default", "hard", "hard-smoke")
-SUPPORTED_ARCHES = ("auto", "qwen4", "inkling2")
+SUPPORTED_ARCHES = ("auto", "qwen4", "inkling2", "m5", "glimmer")
 
 DATASET_TARGETS = {
     "humaneval": {"filename": "humaneval_164.jsonl", "count": 164},
@@ -1522,18 +1522,43 @@ def _split_think_text(raw_text: str, start_in_think: bool) -> tuple[str, str]:
 
 
 def detect_model_arch(model_path_or_id: str, arch_arg: str = "auto") -> str:
-    """Resolve model architecture ('qwen4' | 'inkling2' | 'generic') from explicit flag, config.json, or name."""
+    """Resolve model architecture ('qwen4' | 'inkling2' | 'm5' | 'glimmer' | 'generic') from explicit flag, config.json/params.json, or name."""
     a = (arch_arg or "auto").strip().lower()
-    if a in ("qwen4", "inkling2"):
+    if a in ("qwen4", "inkling2", "m5", "glimmer"):
         return a
     if model_path_or_id:
         p = Path(model_path_or_id)
-        cfg_path = p / "config.json" if p.is_dir() else None
+        cfg_path = None
+        if p.is_dir():
+            if (p / "config.json").exists():
+                cfg_path = p / "config.json"
+            elif (p / "params.json").exists():
+                cfg_path = p / "params.json"
         if cfg_path and cfg_path.exists():
             try:
                 cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
                 mtype = str(cfg.get("model_type") or "").lower()
+                text_cfg = cfg.get("text_config") if isinstance(cfg.get("text_config"), dict) else {}
+                tmtype = str(text_cfg.get("model_type") or "").lower()
                 archs = " ".join(str(x).lower() for x in (cfg.get("architectures") or []))
+                if (
+                    "nemotron_shortcut" in mtype
+                    or "nemotron_shortcut" in tmtype
+                    or "mistral5" in mtype
+                    or "mistral_5" in mtype
+                    or "mistral5" in tmtype
+                    or mtype == "ml5"
+                    or tmtype == "ml5"
+                    or "nemotronshortcut" in archs
+                    or "mistral5" in archs
+                    or (
+                        (cfg.get("hybrid_override_pattern") or cfg.get("hybrid_layer_pattern"))
+                        and any(k in cfg for k in ("gdp_num_heads", "wide_residual_num_streams", "moe_latent_size", "moe"))
+                    )
+                ):
+                    return "m5"
+                if "muse_glimmer" in mtype or "muse_glimmer" in tmtype or "museglimmer" in archs:
+                    return "glimmer"
                 if "inkling" in mtype or "inkling" in archs:
                     return "inkling2"
                 if "qwen4" in mtype or "qwen4" in archs:
@@ -1541,8 +1566,20 @@ def detect_model_arch(model_path_or_id: str, arch_arg: str = "auto") -> str:
             except Exception:
                 pass
         low = model_path_or_id.lower()
+        if "glimmer" in low or "muse_glimmer" in low or "muse-glimmer" in low:
+            return "glimmer"
         if "inkling" in low:
             return "inkling2"
+        if (
+            "mistral-5" in low
+            or "mistral_5" in low
+            or "mistral5" in low
+            or "nemochonk" in low
+            or "nemotron_shortcut" in low
+            or "nemotron-shortcut" in low
+            or re.search(r"(?:^|[/_\-\s])m5(?:$|[/_\-\s.])", low)
+        ):
+            return "m5"
         if "qwen4" in low or "q4gb10" in low:
             return "qwen4"
     return "qwen4"
@@ -1773,6 +1810,13 @@ def run_hf_bf16_generation(
     elif resolved_arch == "inkling2":
         if 200006 not in eos_ids:
             eos_ids.append(200006)
+    elif resolved_arch == "m5":
+        if 2 not in eos_ids:
+            eos_ids.append(2)
+    elif resolved_arch == "glimmer":
+        for eid in (200001, 200008):
+            if eid not in eos_ids:
+                eos_ids.append(eid)
 
     # Render prompts & group by benchmark + prompt length to minimize padding/tail waste
     bench_order = {b: i for i, b in enumerate(list(ALL_BENCHMARKS) + list(HARD_DOMAINS))}
@@ -2269,8 +2313,11 @@ def run_evaluation(args: argparse.Namespace) -> int:
     if backend_name == "openai_http":
         health_before = fetch_server_health(args.server_url)
         if health_before:
-            if getattr(args, "arch", "auto") == "auto" and health_before.get("model"):
-                resolved_arch = detect_model_arch(str(health_before.get("model")), arch_arg="auto")
+            if getattr(args, "arch", "auto") == "auto":
+                if health_before.get("model_arch") in ("qwen4", "inkling2", "m5", "glimmer"):
+                    resolved_arch = str(health_before["model_arch"])
+                elif health_before.get("model"):
+                    resolved_arch = detect_model_arch(str(health_before.get("model")), arch_arg="auto")
             log(
                 f"Server /health: model={health_before.get('model')} arch={resolved_arch} kv_nvfp4={health_before.get('kv_nvfp4')} "
                 f"gdn_state_bf16={health_before.get('gdn_state_bf16')} dflash2={health_before.get('dflash2')} "
@@ -2795,11 +2842,19 @@ def run_self_tests() -> int:
         f"rec={rec_retry} log={attempt_log}",
     )
 
-    # 11. Multi-arch detection (qwen4 & inkling2)
+    # 11. Multi-arch detection (qwen4, inkling2, m5, glimmer)
     check("arch_explicit_ink2", detect_model_arch("foo", "inkling2") == "inkling2")
     check("arch_explicit_qwen4", detect_model_arch("foo", "qwen4") == "qwen4")
+    check("arch_explicit_m5", detect_model_arch("foo", "m5") == "m5")
+    check("arch_explicit_glimmer", detect_model_arch("foo", "glimmer") == "glimmer")
     check("arch_auto_ink2", detect_model_arch("models/Inkling-2-Mini", "auto") == "inkling2")
     check("arch_auto_qwen4", detect_model_arch("models/qwen4_recipe_b_plus_h2.q4gb10", "auto") == "qwen4")
+    check("arch_auto_m5_mistral5", detect_model_arch("models/Mistral-5-Nano", "auto") == "m5")
+    check("arch_auto_m5_flash", detect_model_arch("models/Mistral-5-Flash", "auto") == "m5")
+    check("arch_auto_m5_nemochonk", detect_model_arch("models/nemochonk-95b", "auto") == "m5")
+    check("arch_auto_m5_short", detect_model_arch("models/m5-nano", "auto") == "m5")
+    check("arch_auto_glimmer", detect_model_arch("models/Muse-Glimmer-1.5-30B", "auto") == "glimmer")
+    check("arch_auto_glimmer_nvfp4", detect_model_arch("meta-models/Muse-Glimmer-1.5-30B-NVFP4", "auto") == "glimmer")
 
     print(f"SELF-TEST PASS: {passed}/{total} checks passed (0 failures).")
     return 0
@@ -2815,8 +2870,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
     # Evaluation backend
     ap.add_argument("--server-url", type=str, default="", help="OpenAI-compatible server base URL (e.g. http://127.0.0.1:8000)")
-    ap.add_argument("--hf-bf16-model", type=str, default="", help="Local dir or HF repo ID for BF16 PyTorch model (Qwen4 or Inkling-2-Mini)")
-    ap.add_argument("--arch", type=str, choices=SUPPORTED_ARCHES, default="auto", help="Model architecture metadata/loader hint (auto|qwen4|inkling2)")
+    ap.add_argument("--hf-bf16-model", type=str, default="", help="Local dir or HF repo ID for BF16 PyTorch model (Qwen4, Inkling-2-Mini, or Mistral-5)")
+    ap.add_argument("--arch", type=str, choices=SUPPORTED_ARCHES, default="auto", help="Model architecture metadata/loader hint (auto|qwen4|inkling2|m5|glimmer)")
     ap.add_argument("--model", type=str, default="", help="Override model ID in OpenAI requests")
     ap.add_argument("--label", type=str, default="", help="Human-readable run label saved in summary JSON")
 

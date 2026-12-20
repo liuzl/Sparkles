@@ -26,6 +26,7 @@ struct DenseFp8Weight {
 struct DenseNvfp4Weight {
     uint8_t* data        = nullptr; /* [N, K / 2] packed E2M1 nibbles (lo=even, hi=odd) */
     uint8_t* scale       = nullptr; /* [N, K / 16] UE4M3 block-16 scales */
+    uint2*   scale_T     = nullptr; /* [K / 128, N] pre-transposed weight scales for SM121 TMA dense prefill */
     float*   outer_scale = nullptr; /* [N] FP32 = row_amax / (6.0f * 448.0f) */
     uint32_t N           = 0u;
     uint32_t K           = 0u;
@@ -267,6 +268,137 @@ void launch_int8_gemm_small_kv_dynw_fused(const __nv_bfloat16* d_x,
                                           float* d_dynw_out,
                                           uint32_t M,
                                           cudaStream_t stream);
+
+/* 7B. Direct Small-M (M=2..63) NVFP4 BF16-TC GEMM & Fused Attention / KV+DynW (Zero Dequant/cuBLAS!) */
+void launch_nvfp4_gemm_small_bf16(const __nv_bfloat16* d_x,
+                                  const uint8_t* d_w,
+                                  const uint8_t* d_scale,
+                                  const float* d_outer_scale,
+                                  __nv_bfloat16* d_y,
+                                  uint32_t M, uint32_t N, uint32_t K,
+                                  cudaStream_t stream);
+
+void launch_nvfp4_gemm_small_attn_fused(const __nv_bfloat16* d_x,
+                                        const DenseNvfp4Weight& wq,
+                                        const DenseNvfp4Weight* wr_nvfp4,
+                                        const DenseFp8Weight* wr_fp8,
+                                        const DenseNvfp4Weight& wgate,
+                                        const __nv_bfloat16* d_wsink,
+                                        const DenseNvfp4Weight* wk,
+                                        const DenseNvfp4Weight* wv,
+                                        __nv_bfloat16* d_q_out,
+                                        __nv_bfloat16* d_r_out,
+                                        __nv_bfloat16* d_gate_out,
+                                        float* d_sink_out,
+                                        __nv_bfloat16* d_k_out,
+                                        __nv_bfloat16* d_v_out,
+                                        uint32_t M,
+                                        cudaStream_t stream);
+
+void launch_nvfp4_gemm_small_kv_dynw_fused(const __nv_bfloat16* d_x,
+                                           const DenseNvfp4Weight& wkv,
+                                           const __nv_bfloat16* d_wwp,
+                                           __nv_bfloat16* d_kv_out,
+                                           float* d_dynw_out,
+                                           uint32_t M,
+                                           cudaStream_t stream);
+
+/* 7C. Native SM121 Early-TMA 2-Term Residual NVFP4 Dense Prefill (Quant-Once + Pre-Transposed WSF) */
+size_t ink2_nvfp4_dense_act_2term_bytes(uint32_t M, uint32_t K);
+
+void launch_transpose_nvfp4_wsf(const uint8_t* d_scale,
+                                uint2* d_scale_T,
+                                uint32_t N, uint32_t K,
+                                cudaStream_t stream);
+
+bool launch_nvfp4_quant_act_2term(const __nv_bfloat16* d_x,
+                                  uint8_t* d_act_scratch,
+                                  uint32_t M, uint32_t K,
+                                  cudaStream_t stream);
+
+bool launch_nvfp4_dense_prefill_2term_prequant(uint8_t* d_act_scratch,
+                                               const DenseNvfp4Weight& w,
+                                               __nv_bfloat16* d_y,
+                                               uint32_t* d_bn_done,
+                                               uint32_t M,
+                                               bool discard_x_l2,
+                                               cudaStream_t stream);
+
+bool launch_nvfp4_dense_prefill_2term(const __nv_bfloat16* d_x,
+                                      uint8_t* d_act_scratch,
+                                      const DenseNvfp4Weight& w,
+                                      __nv_bfloat16* d_y,
+                                      uint32_t* d_bn_done,
+                                      uint32_t M,
+                                      bool discard_x_l2,
+                                      cudaStream_t stream);
+
+static constexpr uint32_t INK2_DENSE_NVFP4_2TERM_MIN_M = 64u;
+
+static inline bool ink2_prefer_nvfp4_2term_prefill(uint32_t M, uint32_t N, uint32_t K) {
+    return M >= INK2_DENSE_NVFP4_2TERM_MIN_M && ((N & 127u) == 0u) && ((K & 127u) == 0u);
+}
+
+/* 7D. Native SM121 Early-TMA MXFP8 (OMMA.SF.16832, block-32 UE8M0) Dense Prefill
+ *     for INT8 blk-128 & FP8 per-row weights (Quant-Once on X + L2-hot on-the-fly W -> MXFP8 + L2 discard). */
+bool ink2_dense_prefill_want_mxfp8();
+
+size_t ink2_mxfp8_dense_act_bytes(uint32_t M, uint32_t K);
+
+bool launch_mxfp8_quant_act(const __nv_bfloat16* d_x,
+                            uint8_t* d_act_scratch,
+                            uint32_t* d_bn_done,
+                            uint32_t M, uint32_t K,
+                            cudaStream_t stream);
+
+bool launch_int8_dense_prefill_mxfp8_prequant(uint8_t* d_act_scratch,
+                                              void* d_w_scratch,
+                                              const DenseInt8Weight& w,
+                                              __nv_bfloat16* d_y,
+                                              uint32_t* d_bn_done,
+                                              uint32_t M,
+                                              bool discard_x_l2,
+                                              bool stream_y_cs,
+                                              cudaStream_t stream);
+
+bool launch_int8_dense_prefill_mxfp8(const __nv_bfloat16* d_x,
+                                     uint8_t* d_act_scratch,
+                                     void* d_w_scratch,
+                                     const DenseInt8Weight& w,
+                                     __nv_bfloat16* d_y,
+                                     uint32_t* d_bn_done,
+                                     uint32_t M,
+                                     bool discard_x_l2,
+                                     bool stream_y_cs,
+                                     cudaStream_t stream);
+
+bool launch_fp8_dense_prefill_mxfp8_prequant(uint8_t* d_act_scratch,
+                                             void* d_w_scratch,
+                                             const DenseFp8Weight& w,
+                                             __nv_bfloat16* d_y,
+                                             uint32_t* d_bn_done,
+                                             uint32_t M,
+                                             bool discard_x_l2,
+                                             bool stream_y_cs,
+                                             cudaStream_t stream);
+
+bool launch_fp8_dense_prefill_mxfp8(const __nv_bfloat16* d_x,
+                                    uint8_t* d_act_scratch,
+                                    void* d_w_scratch,
+                                    const DenseFp8Weight& w,
+                                    __nv_bfloat16* d_y,
+                                    uint32_t* d_bn_done,
+                                    uint32_t M,
+                                    bool discard_x_l2,
+                                    bool stream_y_cs,
+                                    cudaStream_t stream);
+
+static constexpr uint32_t INK2_DENSE_MXFP8_MIN_M      = 256u;
+static constexpr uint32_t INK2_DENSE_MXFP8_ATTN_MIN_M = 512u;
+
+static inline bool ink2_prefer_mxfp8_dense_prefill(uint32_t M, uint32_t N, uint32_t K) {
+    return M >= INK2_DENSE_MXFP8_MIN_M && ((N & 127u) == 0u) && ((K & 127u) == 0u);
+}
 
 /* 8. Empirical GB10 SM121 Direct-TC vs Dequant+cuBLAS Crossover Predicates (Sprint 7B):
  *    - FP8:  Direct SM121 BF16-TC (BN=64, BM=128, LDG.256, 2-stage cp.async) beats dequant+cuBLAS

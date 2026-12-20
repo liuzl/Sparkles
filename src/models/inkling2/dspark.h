@@ -26,12 +26,62 @@ namespace inkling2 {
 
 static constexpr uint32_t DSPARK_BLOCK_SIZE         = 8u;
 static constexpr uint32_t DSPARK_NUM_DRAFT          = 7u;  /* block_size - 1 */
+static constexpr uint32_t DSPARK_MAX_DRAFT          = DSPARK_NUM_DRAFT;
 static constexpr uint32_t DSPARK_NUM_TAPS           = 4u;  /* target_layer_ids = [5, 23, 41, 48] */
 static constexpr uint32_t DSPARK_NUM_LAYERS         = 3u;
 static constexpr uint32_t DSPARK_MAX_COMMIT_STRIDE  = 16u; /* max tap_stride / accept_len for K_ver <= 16 */
 static constexpr uint32_t DSPARK_CHAINED_BLOCK_SIZE = 16u; /* anchor + 15 chained draft tokens */
 static constexpr uint32_t DSPARK_CHAINED_NUM_DRAFT  = 15u; /* 7 (block 1) + 8 (block 2) */
 static constexpr uint32_t DSPARK_SPECIAL_TAIL_START = 199998u; /* 60 special/control tokens [199998..200057] */
+static constexpr uint32_t DSPARK_LEVIATHAN_MAX_K    = 20u; /* Compact Top-Kd support for lossless Leviathan verify */
+
+/* Cached runtime env controls for lossless per-slot Leviathan sampled DSpark shaping:
+ *   SPARKLES_DSPARK_LEVIATHAN_SHAPE (1=shaped Top-Kd stochastic Leviathan [default ON], 0=opt-out greedy)
+ *   SPARKLES_DSPARK_DRAFT_TAU       (slot-0 temperature multiplier on target temp, default 1.0)
+ *   SPARKLES_DSPARK_SLOT_TAU_SLOPE  (per-slot additive multiplier delta across slots 0..K-1, default 0.02)
+ *   SPARKLES_DSPARK_DRAFT_TOPK      (explicit cap K_d in [1..20], 0=auto min(target_top_k, 16) or 16)
+ *   SPARKLES_DSPARK_DRAFT_PRESENCE  (1=apply target presence_penalty to draft candidates, default 1) */
+struct DSparkLeviathanEnvConfig {
+    bool     enabled        = true;
+    float    draft_tau      = 1.0f;
+    float    slot_tau_slope = 0.02f;
+    uint32_t draft_topk     = 0u;
+    bool     apply_presence = true;
+};
+
+bool                     dspark_leviathan_shape_enabled();
+DSparkLeviathanEnvConfig dspark_get_leviathan_env_config();
+
+/* Exact compact Top-Kd (Kd <= 20) draft proposal distribution for one draft slot (176 B/slot).
+ * ABI-identical to Ink2DraftDist; when k_eff == 0, target verification uses greedy point-mass q(x) = 1[x == dtok]. */
+struct DSparkDraftDist {
+    int32_t  cand_id[DSPARK_LEVIATHAN_MAX_K];
+    float    cand_prob[DSPARK_LEVIATHAN_MAX_K];
+    uint32_t k_eff;
+    int32_t  chosen_tok;
+    float    chosen_prob;
+    uint32_t _pad;
+};
+static_assert(sizeof(DSparkDraftDist) == 176u, "DSparkDraftDist ABI must be 176 bytes/slot");
+
+/* Per-slot stochastic draft-shaping control read by sampled draft kernels & CUDA Graphs. */
+struct DSparkDraftSampleCfg {
+    uint32_t        active;
+    float           target_temp;
+    float           target_top_p;
+    float           target_min_p;
+    uint32_t        target_top_k;
+    uint64_t        seed;
+    uint64_t        counter;
+    float           draft_tau;
+    float           slot_tau_slope;
+    uint32_t        draft_topk;
+    float           presence_penalty;
+    uint32_t        presence_slot;
+    uint32_t        presence_words;
+    uint32_t        apply_presence;
+    const uint32_t* d_presence_bits;
+};
 
 enum DSparkQuantMode : uint32_t {
     DSPARK_QUANT_BF16  = 0u,
@@ -186,10 +236,35 @@ bool dspark_draft_block(
     int32_t pos,
     cudaStream_t stream);
 
+/* Variable-depth B=1 greedy DSpark draft cycle for `num_draft` in [1..7].
+ * Runs the Block-8 draft transformer + `num_draft`-row unembed + `num_draft` Markov RNN steps
+ * (100% bit-exact prefix match with `dspark_draft_block`!), using dedicated per-K CUDA Graphs. */
+bool dspark_draft_block_k(
+    DSparkState* st,
+    int32_t anchor_token,
+    int32_t pos,
+    uint32_t num_draft,
+    cudaStream_t stream);
+
 /* Zero-host-sync CUDA-Graphed draft launch when `d_params` (anchor_token, pos) and `d_f_rnn`
  * were already populated on GPU by the target engine's verify/commit kernel. */
 bool dspark_draft_block_device(
     DSparkState* st,
+    cudaStream_t stream);
+
+/* Variable-depth (`num_draft` in [1..7]) zero-host-sync device-params overload. */
+bool dspark_draft_block_k_device(
+    DSparkState* st,
+    uint32_t num_draft,
+    cudaStream_t stream);
+
+/* Eagerly warm & capture B=1 CUDA Graphs for the given `K_draft` ladder (each in [1..7]),
+ * eliminating lazy graph captures during live serving. Resets slot-0 draft scratch when done. */
+bool dspark_warmup_b1_graphs(
+    DSparkState* st,
+    const uint32_t* k_draft_list,
+    uint32_t num_k,
+    bool include_sampled,
     cudaStream_t stream);
 
 /* Eager draft cycle with optional intermediate tensor dumps for mathematical parity testing. */
@@ -386,7 +461,27 @@ bool dspark_commit_context_batch_k_device(
     const int32_t* d_start_positions,
     cudaStream_t stream);
 
-/* Prefix-cache snapshot support (works with host or device buffers via cudaMemcpyDefault). */
+/* Prefix-cache snapshot support (works with host or device buffers via cudaMemcpyDefault).
+ * Dynamic pos-sized API stores ONLY valid rows [0, min(pos, kv_slots)) per layer plus f_rnn
+ * and DSparkDeviceParams, avoiding full max_ctx allocation and VMM over-mapping. */
+size_t dspark_snapshot_bytes_for_pos(const DSparkState* st, uint32_t pos);
+
+bool dspark_save_slot_snapshot_pos(
+    const DSparkState* st,
+    uint32_t slot,
+    uint32_t pos,
+    void* dst_buf,
+    cudaStream_t stream);
+
+bool dspark_restore_slot_snapshot_pos(
+    DSparkState* st,
+    uint32_t slot,
+    uint32_t saved_pos,
+    const void* src_buf,
+    int32_t restored_pos,
+    cudaStream_t stream);
+
+/* Legacy full-max_ctx snapshot API (delegates to *_pos with pos = max_ctx). */
 size_t dspark_snapshot_bytes(const DSparkState* st);
 
 bool dspark_save_slot_snapshot(
@@ -433,6 +528,79 @@ const int32_t* dspark_chained16_out_dev(const DSparkState* st);
 bool dspark_copy_chained16_to_host(
     DSparkState* st,
     int32_t host_out[DSPARK_CHAINED_BLOCK_SIZE],
+    cudaStream_t stream);
+
+/* ============================================================================
+ * Zero-`-lcuda` CUDA VMM Demand-Paged Layer-1 KV Control & Diagnostics
+ * ============================================================================
+ * Layer-1 full-context KV reserves a fixed virtual address range upfront so
+ * captured CUDA Graphs never recapture, while physically backing and zeroing
+ * only 2/4 MiB chunks touched up to `(slot, pos_end)`. Lock-free O(1) fast path. */
+
+bool dspark_ensure_kv_mapped(
+    DSparkState* st,
+    uint32_t slot,
+    uint32_t pos_end,
+    cudaStream_t stream);
+
+void dspark_vmm_stats(
+    const DSparkState* st,
+    bool* out_active,
+    uint64_t* out_reserved_bytes,
+    uint64_t* out_mapped_bytes);
+
+/* ============================================================================
+ * Lossless Leviathan Per-Slot Sampled DSpark API (B=1 & Batched B=2..32)
+ * ============================================================================
+ * - Device buffer `dspark_draft_dists_dev(st)` has layout `[max_slots, DSPARK_MAX_DRAFT]`
+ *   with stride `DSPARK_MAX_DRAFT` (176 B/slot, ABI-identical to Ink2DraftDist).
+ * - Heterogeneous per-slot: greedy slots (active==0, temp<=0, or top_k==1) stay exact
+ *   argmax with `k_eff == 0`; stochastic slots sample from exact calibrated Top-Kd q_j
+ *   (respecting active `d_v_limit` shortlist & mapping back to original vocab IDs) and
+ *   feed `chosen_tok` into the next Markov RNN step.
+ * - When all slots are greedy or SPARKLES_DSPARK_LEVIATHAN_SHAPE=0, routes directly to
+ *   the greedy CUDA Graph with 0.0% overhead. */
+
+const DSparkDraftDist* dspark_draft_dists_dev(const DSparkState* st);
+
+bool dspark_draft_sampled(
+    DSparkState* st,
+    int32_t anchor_token,
+    int32_t pos,
+    const DSparkDraftSampleCfg* cfg,
+    cudaStream_t stream);
+
+/* Variable-depth (`num_draft` in [1..7]) B=1 Lossless Leviathan sampled DSpark draft cycle
+ * (100% bit-exact prefix match with `dspark_draft_sampled` for both tokens & DSparkDraftDist!). */
+bool dspark_draft_sampled_k(
+    DSparkState* st,
+    int32_t anchor_token,
+    int32_t pos,
+    uint32_t num_draft,
+    const DSparkDraftSampleCfg* cfg,
+    cudaStream_t stream);
+
+bool dspark_draft_batch_k_sampled(
+    DSparkState* st,
+    uint32_t B,
+    uint32_t num_draft,
+    const uint32_t* slot_ids,
+    const int32_t* anchor_tokens,
+    const int32_t* start_positions,
+    const DSparkDraftSampleCfg* sample_cfgs,
+    int32_t* d_out_draft_tokens_stride8,
+    cudaStream_t stream);
+
+/* Device-metadata overload for external CUDA Graph capture (B=1..max_slots, K=1..7). */
+bool dspark_draft_batch_k_sampled_device(
+    DSparkState* st,
+    uint32_t B,
+    uint32_t num_draft,
+    const uint32_t* d_slot_ids,
+    const int32_t* d_anchor_tokens,
+    const int32_t* d_start_positions,
+    const DSparkDraftSampleCfg* d_sample_cfgs,
+    int32_t* d_out_draft_tokens_stride8,
     cudaStream_t stream);
 
 } /* namespace inkling2 */

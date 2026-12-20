@@ -241,6 +241,20 @@ public:
             eng_, sess, tokens, T, compute_next_token, sampling, next_token_out, init_spec_slot0) && qwen4_engine_ple_step_ok(eng_);
     }
 
+    bool prefill_chunk_logprobs(uint32_t sess,
+                                const int32_t* tokens,
+                                uint32_t T,
+                                const int32_t* target_next_tokens,
+                                float* out_logprobs,
+                                bool compute_next_token,
+                                const SamplingParams* sampling,
+                                int32_t* next_token_out,
+                                float* out_next_token_logprob = nullptr) override {
+        return qwen4_engine_prefill_chunk_logprobs(
+            eng_, sess, tokens, T, target_next_tokens, out_logprobs,
+            compute_next_token, sampling, next_token_out, out_next_token_logprob);
+    }
+
     bool prefill_chunk_multimodal(uint32_t sess,
                                   const int32_t* tokens,
                                   uint32_t T,
@@ -321,9 +335,22 @@ public:
                          uint64_t* out_drafted,
                          uint64_t* out_accepted,
                          const SamplingParams* sampling) override {
+        return spec_step_slot0_ex(cur_tok, max_emit, allow_mtp, allow_block_spec,
+                                  emitted_out, out_drafted, out_accepted, sampling, false);
+    }
+
+    bool spec_step_slot0_ex(int32_t cur_tok,
+                            uint32_t max_emit,
+                            bool allow_mtp,
+                            bool allow_block_spec,
+                            std::vector<int32_t>& emitted_out,
+                            uint64_t* out_drafted,
+                            uint64_t* out_accepted,
+                            const SamplingParams* sampling,
+                            bool ignore_eos) override {
         return qwen4_engine_spec_step_slot0(
             eng_, cur_tok, max_emit, allow_mtp, allow_block_spec,
-            emitted_out, out_drafted, out_accepted, sampling) && qwen4_engine_ple_step_ok(eng_);
+            emitted_out, out_drafted, out_accepted, sampling, ignore_eos) && qwen4_engine_ple_step_ok(eng_);
     }
 
     bool spec_step_batch(BatchSpecMode mode,
@@ -334,22 +361,43 @@ public:
                          bool allow_block_spec,
                          BatchSpecResult& result,
                          const SamplingParams* sampling_params) override {
+        return spec_step_batch_ex(mode, B, slot_ids, input_tokens, max_emit_per_slot,
+                                  allow_block_spec, result, sampling_params, nullptr);
+    }
+
+    bool spec_step_batch_ex(BatchSpecMode mode,
+                            uint32_t B,
+                            const uint32_t* slot_ids,
+                            const int32_t* input_tokens,
+                            const uint32_t* max_emit_per_slot,
+                            bool allow_block_spec,
+                            BatchSpecResult& result,
+                            const SamplingParams* sampling_params,
+                            const uint8_t* ignore_eos_mask) override {
         if (!result.out_tokens_stride8 || !result.out_counts) return false;
         if (mode == BatchSpecMode::BLOCK_SPEC) {
             return qwen4_engine_decode_slots_dflash2(
                 eng_, B, slot_ids, input_tokens, max_emit_per_slot, allow_block_spec,
                 result.out_tokens_stride8, result.out_counts,
-                &result.drafted, &result.accepted, &result.ran_block_verify, sampling_params) && qwen4_engine_ple_step_ok(eng_);
+                &result.drafted, &result.accepted, &result.ran_block_verify,
+                sampling_params, ignore_eos_mask) && qwen4_engine_ple_step_ok(eng_);
         }
         if (mode == BatchSpecMode::MTP1) {
             if (B == 0u || B > 32u) return false;
+            int32_t tmp8[32u * 8u];
             uint32_t used_kd = 0u;
             if (!qwen4_engine_decode_slots_mtp(
                     eng_, B, slot_ids, input_tokens,
-                    result.out_tokens_stride8, result.out_counts,
+                    tmp8, result.out_counts,
                     &result.drafted, &result.accepted, sampling_params,
-                    result.req_kd, &used_kd) || !qwen4_engine_ple_step_ok(eng_)) {
+                    result.req_kd, &used_kd, ignore_eos_mask) || !qwen4_engine_ple_step_ok(eng_)) {
                 return false;
+            }
+            for (uint32_t i = 0u; i < B; ++i) {
+                const uint32_t cnt = std::min<uint32_t>(result.out_counts[i], 8u);
+                int32_t* dst = result.out_tokens_stride8 + (size_t)i * BatchSpecResult::MAX_EMIT_PER_SLOT;
+                const int32_t* src = tmp8 + (size_t)i * 8u;
+                for (uint32_t k = 0u; k < cnt; ++k) dst[k] = src[k];
             }
             result.used_kd          = used_kd;
             result.ran_block_verify = false;
@@ -433,7 +481,7 @@ private:
         caps_.has_block_spec       = qwen4_engine_has_dflash2(eng_);
         caps_.has_batch_block_spec = qwen4_engine_has_batch_dflash2(eng_);
         caps_.batch_block_spec_cap = qwen4_engine_batch_dflash2_cap(eng_);
-        caps_.max_block_spec_emit  = BatchSpecResult::MAX_EMIT_PER_SLOT;
+        caps_.max_block_spec_emit  = 24u; /* Slot-0 3-step chained DFlash2 / suffix burst up to DFLASH2_MAX_TREE (24) */
         caps_.has_mtp              = qwen4_engine_has_mtp(eng_);
         caps_.has_batch_mtp        = qwen4_engine_has_batch_mtp(eng_);
         caps_.batch_mtp_cap        = qwen4_engine_batch_mtp_cap(eng_);
@@ -443,6 +491,7 @@ private:
         caps_.has_vision           = qwen4_engine_has_vision(eng_);
         caps_.image_token_id       = caps_.has_vision ? 248056 : -1;
         caps_.vision_spatial_merge = 2u;
+        caps_.has_prompt_logprobs  = true;
     }
 
     Qwen4Engine*        eng_         = nullptr;

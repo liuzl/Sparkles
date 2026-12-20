@@ -255,6 +255,16 @@ static inline void apply_qwen4_card_defaults(SamplingParams& sp,
     }
 }
 
+/* Apply backend-recommended default sampling hints ONLY to omitted parameters
+ * (e.g. Mistral 5 production default min_p = 0.005 when caller omits min_p). */
+static inline void apply_backend_sampling_defaults(SamplingParams& sp,
+                                                   const SamplingPresenceFlags& flags,
+                                                   float backend_default_min_p) {
+    if (!flags.has_min_p && backend_default_min_p > 0.0f && backend_default_min_p < 1.0f) {
+        sp.min_p = backend_default_min_p;
+    }
+}
+
 static inline bool parse_sampling_preset_flag(const JsonValue& body,
                                               bool server_card_defaults,
                                               bool& use_card_defaults,
@@ -551,6 +561,7 @@ struct AnthropicParsedRequest {
     ToolPolicy               policy;
     bool                     parse_tool_calls = false;
     ChatTemplateOptions      topts{};
+    uint32_t                 thinking_budget_tokens = 0u;
     std::vector<std::string> stop_seqs;
     bool                     stream = false;
     bool                     ignore_eos = false;
@@ -804,26 +815,26 @@ static inline bool parse_anthropic_messages_request(const JsonValue& body,
         std::string title = blk.str_or("title");
         const JsonValue* src = blk.get("source");
         std::string st = (src && src->is_object()) ? src->str_or("type") : std::string();
-        std::string body;
+        std::string doc_body;
         bool have_body = false;
         if (st == "text") {
             const JsonValue* dv = src->get("data");
-            if (dv && dv->is_string()) { body = dv->sval; have_body = true; }
+            if (dv && dv->is_string()) { doc_body = dv->sval; have_body = true; }
         } else if (st == "content") {
             const JsonValue* cv = src->get("content");
-            if (cv && cv->is_string()) { body = cv->sval; have_body = true; }
+            if (cv && cv->is_string()) { doc_body = cv->sval; have_body = true; }
             else if (cv && cv->is_array()) {
                 for (const auto& c : cv->arr) {
                     if (!c.is_object() || c.str_or("type") != "text") continue;
                     const JsonValue* t = c.get("text");
                     if (!t || !t->is_string()) continue;
-                    if (!body.empty()) body += "\n";
-                    body += t->sval;
+                    if (!doc_body.empty() && !t->sval.empty()) doc_body += "\n";
+                    doc_body += t->sval;
                     have_body = true;
                 }
             }
         }
-        if (have_body) return title.empty() ? body : ("[Document: " + title + "]\n" + body);
+        if (have_body) return title.empty() ? doc_body : ("[Document: " + title + "]\n" + doc_body);
         std::string mt = (src && src->is_object()) ? src->str_or("media_type") : std::string();
         std::string desc = title.empty() ? std::string("document") : ("document \"" + title + "\"");
         if (!mt.empty()) desc += " (" + mt + ")";
@@ -1080,10 +1091,10 @@ static inline bool parse_anthropic_messages_request(const JsonValue& body,
                         return false;
                     }
                     total_text_bytes += dt.size();
-                    if (!user_text.empty()) user_text += "\n";
+                    if (!user_text.empty() && !dt.empty()) user_text += "\n";
                     user_text += dt;
                     if (!user_parts.empty() && user_parts.back().kind == ChatContentPart::Kind::TEXT) {
-                        if (!user_parts.back().text.empty()) user_parts.back().text += "\n";
+                        if (!user_parts.back().text.empty() && !dt.empty()) user_parts.back().text += "\n";
                         user_parts.back().text += dt;
                     } else {
                         ChatContentPart p{};
@@ -1133,10 +1144,10 @@ static inline bool parse_anthropic_messages_request(const JsonValue& body,
                                     out.has_images = true;
                                 } else if (sub.is_object() && sub.str_or("type") == "document") {
                                     std::string dt = anthropic_document_to_text(sub);
-                                    if (!res_text.empty()) res_text += "\n";
+                                    if (!res_text.empty() && !dt.empty()) res_text += "\n";
                                     res_text += dt;
                                     if (!tr_parts.empty() && tr_parts.back().kind == ChatContentPart::Kind::TEXT) {
-                                        if (!tr_parts.back().text.empty()) tr_parts.back().text += "\n";
+                                        if (!tr_parts.back().text.empty() && !dt.empty()) tr_parts.back().text += "\n";
                                         tr_parts.back().text += dt;
                                     } else {
                                         ChatContentPart p{};
@@ -1231,10 +1242,12 @@ static inline bool parse_anthropic_messages_request(const JsonValue& body,
                             err = "'thinking.budget_tokens' must be a positive integer";
                             return false;
                         }
+                        out.thinking_budget_tokens = (uint32_t)std::min<int64_t>(bval, (int64_t)max_ctx);
                     }
                 }
             } else if (tv->sval == "disabled") {
                 out.topts.enable_thinking = 0;
+                out.thinking_budget_tokens = 0u;
             } else {
                 err = "'thinking.type' must be 'enabled', 'adaptive', or 'disabled'";
                 return false;
@@ -1503,7 +1516,7 @@ struct ResponsesParsedRequest {
     std::string              instructions;
     std::string              previous_response_id;
     bool                     store = true;
-    uint32_t                 max_output_tokens = 512u;
+    uint32_t                 max_output_tokens = 0u; /* Defaulted to max_ctx by parse_openai_responses_request */
     std::vector<ChatMessage> messages;
     JsonValue                jinja_msgs;
     std::vector<JsonValue>   normalized_tools;
@@ -1512,6 +1525,7 @@ struct ResponsesParsedRequest {
     ToolPolicy               policy;
     bool                     parse_tool_calls = false;
     ChatTemplateOptions      topts{};
+    uint32_t                 thinking_budget_tokens = 0u;
     std::vector<std::string> stop_seqs;
     bool                     stream = false;
     bool                     ignore_eos = false;
@@ -2055,7 +2069,7 @@ static inline bool parse_openai_responses_request(const JsonValue& body,
     }
     out.max_output_tokens = mot;
 
-    /* reasoning: { effort: "none" | "off" | "low" | "medium" | "high" | "xhigh" } */
+    /* reasoning: { effort: "none" | "off" | "low" | "medium" | "high" | "xhigh", budget_tokens?: N } */
     out.topts.tools_json = out.tools_json;
     if (const JsonValue* rv = body.get("reasoning")) {
         if (!rv->is_null()) {
@@ -2082,6 +2096,21 @@ static inline bool parse_openai_responses_request(const JsonValue& body,
                         err = "'reasoning.effort' must be 'none', 'off', 'low', 'medium', 'high', or 'xhigh'";
                         return false;
                     }
+                }
+            }
+            if (const JsonValue* bv = rv->get("budget_tokens")) {
+                if (!bv->is_null()) {
+                    int64_t bval = 0;
+                    if (!bv->try_int64(bval) || bval <= 0) {
+                        err = "'reasoning.budget_tokens' must be a positive integer";
+                        return false;
+                    }
+                    if (out.topts.enable_thinking == 0) {
+                        err = "Conflicting 'reasoning.effort' and 'reasoning.budget_tokens' settings";
+                        return false;
+                    }
+                    out.topts.enable_thinking = 1;
+                    out.thinking_budget_tokens = (uint32_t)std::min<int64_t>(bval, (int64_t)max_ctx);
                 }
             }
         }

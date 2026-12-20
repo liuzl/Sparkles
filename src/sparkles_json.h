@@ -486,7 +486,7 @@ private:
         return false;
     }
 
-    static constexpr size_t MAX_JSON_NODES = 131072u;
+    static constexpr size_t MAX_JSON_NODES = 1100000u;
     std::string_view src_;
     size_t           pos_        = 0u;
     size_t           node_count_ = 0u;
