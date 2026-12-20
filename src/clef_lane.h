@@ -264,6 +264,7 @@ class Lane {
     int pending() const { return count.load(); }
     // During I/O the scheduler polls on its ordinary 5 ms idle timer. Don't
     // spin on queued decisions or block a new generation request.
+    bool restoring() const { return state.load() == State::restoring; }
     bool runnable() const { return pending() && state != State::restoring; }
     bool tick(bool chat, bool idle_only = false) {
         // Keep ownership outside advance so an exception cannot strand a

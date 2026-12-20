@@ -3850,6 +3850,13 @@ int main(int argc, char** argv) {
     }
 
     std::unique_ptr<joint::Lane> decisions;
+    // Yield only between GPU steps and outside the admission lock. Both
+    // schedulers contend with the same cold loader for unified memory.
+    size_t restore_yield_ms = 0;
+    auto yield_to_restore = [&](bool generated) {
+        if (generated && restore_yield_ms && decisions && decisions->restoring())
+            std::this_thread::sleep_for(std::chrono::milliseconds(restore_yield_ms));
+    };
     if (const char* mode=getenv("SPARKLES_CLEF")) {
 #if SPARKLES_ENABLE_CLEF
         const char* dir=getenv("SPARKLES_CLEF_DIR");
@@ -3875,6 +3882,12 @@ int main(int argc, char** argv) {
         }
         const char* bg = getenv("SPARKLES_CLEF_ASYNC_RESTORE");
         const bool background = bg && !strcmp(bg, "1");
+        if (const char* value = getenv("SPARKLES_CLEF_RESTORE_YIELD_MS")) {
+            if (!parse_decimal_size(value, 100, restore_yield_ms) || (restore_yield_ms && !background)) {
+                fprintf(stderr, "Clef restore yield requires async restore and 0..100 ms\n");
+                return 1;
+            }
+        }
         size_t min_gib = 32; // GB10: ~24 GiB measured plus staging and KV headroom
         const char* min_env = getenv("SPARKLES_CLEF_MIN_AVAILABLE_GIB");
         if ((bg && !background && strcmp(bg, "0")) || (background && !release_seconds) ||
@@ -3902,7 +3915,11 @@ int main(int argc, char** argv) {
             return 1;
         }
         const bool idle_only=!opt || !strcmp(opt,"1");
-        scfg.auxiliary_step=[&,idle_only](bool chat){ return decisions->tick(chat,idle_only); };
+        scfg.auxiliary_step=[&,idle_only](bool chat){
+            const bool progress = decisions->tick(chat,idle_only);
+            yield_to_restore(chat);
+            return progress;
+        };
         scfg.auxiliary_pending=[&](){ return decisions->runnable(); };
 #else
         fprintf(stderr,"SPARKLES_CLEF=%s requires a Qwen4 build\n",mode);
@@ -3931,7 +3948,10 @@ int main(int argc, char** argv) {
         pcfg.kv_disk_dir.clear();
         pcfg.max_prefix_checkpoints = std::min(8u, scfg.max_prefix_checkpoints);
         pcfg.max_waiting_requests = 1;
-        pcfg.auxiliary_step = {};
+        pcfg.auxiliary_step = [yield_to_restore](bool chat) {
+            yield_to_restore(chat);
+            return false;
+        };
         pcfg.auxiliary_pending = {};
         peer = std::make_unique<SparklesScheduler>(extra.get(), pcfg);
         dispatcher.peer = peer.get();

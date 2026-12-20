@@ -307,3 +307,11 @@ HTTP P-core set before creating its copy workers. This keeps them off
 the dedicated scheduler core. The loader retains inherited affinity if
 pinning is disabled or no separate P-core set is available. Measure the
 cold path with your own workload and set the client deadline accordingly.
+
+On a busy shared-memory device, set `SPARKLES_CLEF_RESTORE_YIELD_MS` to
+0–100 (default 0). With async restore enabled, both generation workers
+wait this many milliseconds after a generation step while Clef reloads.
+This can increase token gaps during a cold load. It does not extend the
+request deadline. No delay is added for a released or resident head.
+When the greedy peer is enabled with disk PLE it opens a third private
+reader, validates the same immutable file and borrows the primary scales.
