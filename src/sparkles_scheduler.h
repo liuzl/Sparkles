@@ -57,6 +57,7 @@ struct SchedulerConfig {
     uint64_t kv_disk_max_bytes           = 0ull;  /* Optional exact byte cap override (0 => kv_disk_max_gb * 1 GiB) */
     uint32_t kv_disk_min_tokens          = 512u;  /* Min checkpoint tokens eligible for disk spill/override */
     bool     pin_pcores                  = true;  /* Pin GPU dispatch worker thread to dedicated P-core on heterogeneous CPUs */
+    bool     stable_greedy = false; /* Run greedy requests alone on slot zero */
 };
 
 struct EventWakeup {

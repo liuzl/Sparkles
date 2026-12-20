@@ -93,6 +93,40 @@ struct Chat final : SparklesBackend {
     }
 };
 
+static void check_greedy_barrier() {
+    Chat chat;
+    chat.c.max_batch = 3;
+    SchedulerConfig cfg;
+    cfg.pin_pcores = false;
+    cfg.stable_greedy = true;
+    SparklesScheduler scheduler(&chat, cfg);
+    auto submit = [&](float temp, uint32_t k) {
+        RequestSpec req;
+        req.sampling.temperature = temp;
+        req.sampling.top_k = k;
+        req.prompt_tokens = {1, 2, 3};
+        req.max_tokens = 4;
+        return scheduler.submit(std::move(req));
+    };
+    trace.clear();
+    auto a = submit(0, 0), b = submit(0.7f, 8), c = submit(0.7f, 1);
+    scheduler.step_once();
+    assert(trace == "P" && scheduler.stats().waiting_requests == 2);
+    scheduler.step_once();
+    assert(trace == "PD");
+    a->cancel();
+    int limit = 16;
+    while (scheduler.has_pending_work()) {
+        assert(--limit > 0);
+        scheduler.step_once();
+    }
+    assert(trace == "PDPDDDPDDD");
+    assert(a->done && b->done && c->done);
+    assert(a->completion_tokens == 2 && b->completion_tokens == 4 && c->completion_tokens == 4);
+    assert(scheduler.stats().active_slots == 0);
+    trace.clear();
+}
+
 static std::string post(ServerContext& ctx, std::string body, int status, int budget = 5000,
                         std::string path = "/v1/systemone") {
     int fd[2];
@@ -135,6 +169,7 @@ static void check_webp() {
 
 int main(int argc, char** argv) {
     check_webp();
+    check_greedy_barrier();
     assert(argc >= 2 && bpe.load(argv[1]));
     joint::Lane lane(std::make_unique<MockHead>());
     auto make = [&](const std::string& body) {

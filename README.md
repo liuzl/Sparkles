@@ -95,6 +95,15 @@ make clean && make -j8 all
 
 ### 4. Start serving
 
+Set `SPARKLES_STABLE_GREEDY=1` to run each greedy generation (temperature
+zero or top-k one) alone on slot zero. A queued greedy request waits for
+active generations to drain and blocks later admissions until it completes.
+New arrivals cannot change its decode path. Sampled requests can batch between
+greedy requests. Prefix reuse stays enabled. This trades concurrent throughput
+and time to first token for repeatability. Cache history, hardware and builds
+can still affect results. Unset the variable or set it to `0` for normal
+continuous batching.
+
 Qwen4 builds also support an optional [native Clef-2 decision endpoint](docs/CLEF2.md).
 It is disabled by default and requires separate Clef-2 weights.
 

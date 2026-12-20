@@ -1835,6 +1835,11 @@ struct SparklesScheduler::Impl {
         return matched;
     }
 
+    bool stable_greedy(const ActiveRequest& ar) const {
+        const auto& sp = ar.spec.sampling;
+        return cfg.stable_greedy && (sp.temperature <= 0.0f || sp.top_k == 1u);
+    }
+
     void admit_waiting_requests() {
         constexpr size_t   COALESCE_WINDOW  = 8u;
         constexpr uint32_t MAX_FIFO_BYPASS  = 4u;
@@ -1873,12 +1878,24 @@ struct SparklesScheduler::Impl {
                 const double now = mono_sec();
                 size_t pick_idx = 0u;
                 const ActiveRequest& head = *waiting.front();
-                const bool force_fifo = (waiting.size() == 1u) ||
+                // A greedy request is a FIFO barrier. Never let coalescing pull it
+                // into a sampled batch or allow later requests to starve it.
+                const bool exclusive = stable_greedy(head);
+                if (cfg.stable_greedy && slots[0].req && stable_greedy(*slots[0].req)) break;
+                if (exclusive && std::any_of(slots.begin(), slots.end(),
+                        [](const Slot& sl) { return bool(sl.req); })) break;
+
+                const bool force_fifo = exclusive || (waiting.size() == 1u) ||
                                         (head.bypass_count >= MAX_FIFO_BYPASS) ||
                                         ((now - head.enqueue_ts) >= FIFO_MAX_AGE_SEC);
 
                 if (force_fifo) {
                     slot_idx = select_slot_for_request(head.spec, probe);
+                    if (exclusive && slot_idx != 0) {
+                        // Discard any live hit belonging to a different physical slot.
+                        probe = ReuseProbeResult{};
+                        slot_idx = 0;
+                    }
                     pick_idx = 0u;
                 } else {
                     /* Light prefix-aware batch coalescing over bounded lookahead window:
@@ -1893,6 +1910,7 @@ struct SparklesScheduler::Impl {
 
                     for (size_t i = 0u; i < win; ++i) {
                         const ActiveRequest& cand = *waiting[i];
+                        if (stable_greedy(cand)) break;
                         if (cand.handle->cancelled.load(std::memory_order_acquire)) continue;
                         ReuseProbeResult rp{};
                         const int32_t s_cand = select_slot_for_request(cand.spec, rp);
@@ -3056,7 +3074,10 @@ struct SparklesScheduler::Impl {
 
         /* Fast Path A: Single-user lossless speculative decode on slot 0 (MTP / block spec / SuffixIndex).
          * Supports BOTH greedy (T <= 0) AND exact stochastic rejection sampling (T > 0)! */
-        if (B == 1u && active_slots[0] == 0u && !any_prefilling && !any_waiting &&
+        // Pending arrivals cannot join an exclusive request. Keep the solo
+        // verifier even when a second request is queued mid-generation.
+        if (B == 1u && active_slots[0] == 0u && !any_prefilling &&
+            (!any_waiting || stable_greedy(*slots[0].req)) &&
             caps.has_speculation) {
             Slot& sl = slots[0];
             ActiveRequest& ar = *sl.req;

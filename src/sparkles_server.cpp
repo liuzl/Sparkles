@@ -3540,6 +3540,14 @@ int main(int argc, char** argv) {
     common.use_cuda_graph = true;
 
     SchedulerConfig scfg{};
+    if (const char* stable = getenv("SPARKLES_STABLE_GREEDY")) {
+        if (strcmp(stable, "0") && strcmp(stable, "1")) {
+            fprintf(stderr, "SPARKLES_STABLE_GREEDY must be 0 or 1\n");
+            return 1;
+        }
+        scfg.stable_greedy = strcmp(stable, "1") == 0;
+        fprintf(stderr, "Stable greedy scheduling: %s\n", stable);
+    }
     scfg.mixed_prefill_quantum      = 256u;
     scfg.solo_prefill_quantum       = 4096u;
     scfg.periodic_checkpoint_stride = 4096u;
