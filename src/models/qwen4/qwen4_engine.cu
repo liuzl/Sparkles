@@ -18,6 +18,7 @@
 #include "qwen4_vision.h"
 #include "dflash2.h"
 #include "ple_disk.h"
+#include "load_workers.h"
 #include "suffix_draft.h"
 #include "steering_svec.h"
 #include "core/vmm_slab.h"
@@ -647,6 +648,16 @@ struct Qwen4Engine {
 
     std::mt19937_64 rng;
 };
+
+// A concurrent Clef loader makes CUDA allocation calls from separate
+// threads. Keep capture restrictions local to the generation owner.
+static cudaStreamCaptureMode capture_mode() {
+    static const bool async = [] {
+        const char* value = std::getenv("SPARKLES_CLEF_ASYNC_RESTORE");
+        return value && !std::strcmp(value, "1");
+    }();
+    return async ? cudaStreamCaptureModeThreadLocal : cudaStreamCaptureModeGlobal;
+}
 
 template <typename T>
 static bool dev_alloc(Qwen4Engine* eng, T** out, size_t count, bool zero = false) {
@@ -7284,7 +7295,7 @@ static bool ensure_batch_df_verify_graph_captured(
     }
     const double t0 = now_sec();
     CUDA_CHECK(cudaStreamSynchronize(eng->stream));
-    CUDA_CHECK(cudaStreamBeginCapture(eng->stream, cudaStreamCaptureModeGlobal));
+    CUDA_CHECK(cudaStreamBeginCapture(eng->stream, capture_mode()));
     bool ok = enqueue_batch_df_verify_cycle(eng, B, kd, record_df_taps);
     cudaError_t end_err = cudaStreamEndCapture(eng->stream, &eng->batch_df_verify_graph[B][kd]);
     if (!ok || end_err != cudaSuccess) {
@@ -7363,7 +7374,7 @@ static bool enqueue_df_tree_commit_state(Qwen4Engine* eng) {
 
 static bool init_engine_arenas(Qwen4Engine* eng) {
     const Qwen4Config& c = eng->cfg;
-    cudaDeviceSetLimit(cudaLimitStackSize, 0);
+    if (!eng->opts.ple_owner) cudaDeviceSetLimit(cudaLimitStackSize, 0);
     CUDA_CHECK(cudaStreamCreateWithFlags(&eng->stream, cudaStreamNonBlocking));
     CUDA_CHECK(cudaStreamCreateWithFlags(&eng->aux_stream, cudaStreamNonBlocking));
     CUDA_CHECK(cudaEventCreateWithFlags(&eng->ev_moe_fork, cudaEventDisableTiming));
@@ -8701,10 +8712,7 @@ static bool verify_q4gb10_record_crcs(int fd, const std::vector<q4gb10_record_t>
         }
     };
 
-    std::vector<std::thread> threads;
-    threads.reserve(n_threads);
-    for (size_t t = 0; t < n_threads; ++t) threads.emplace_back(worker);
-    for (auto& th : threads) th.join();
+    load_workers(n_threads, failed, [&](size_t) { worker(); });
     if (failed.load()) return false;
     fprintf(stderr, "qwen4_engine_load: verified CRC32 for %zu records in %.2fs\n",
             recs.size(), now_sec() - t0);
@@ -8740,11 +8748,14 @@ struct PageCacheGuard {
     static constexpr uint64_t CHECK_INTERVAL_BYTES    = 512ull << 20;
 
     bool force_evict = false;
+    // Shared Clef on GB10 can reuse reclaimable Linux cache across unloads.
+    // Never pin file pages. Fall back to the normal guard on missing telemetry.
+    bool reuse_clef = false;
     std::atomic<uint64_t> bytes_since_check{0};
     std::atomic<bool> evict_now{false};
     std::mutex check_mu;
 
-    explicit PageCacheGuard(bool force) : force_evict(force), evict_now(force) {
+    explicit PageCacheGuard(bool force, bool reuse = false) : force_evict(force), reuse_clef(reuse), evict_now(force) {
         if (!force_evict) refresh();
     }
 
@@ -8776,7 +8787,9 @@ struct PageCacheGuard {
         uint64_t avail = 0, mfree = 0;
         bool should_evict = true;
         if (read_proc_meminfo(avail, mfree)) {
-            should_evict = (avail < MIN_MEM_AVAILABLE_BYTES) || (mfree < MIN_MEM_FREE_BYTES);
+            const bool headroom = reuse_clef && avail >= (26ull << 30);
+            should_evict = avail < MIN_MEM_AVAILABLE_BYTES ||
+                           mfree < (headroom ? (1ull << 30) : MIN_MEM_FREE_BYTES);
         }
         evict_now.store(should_evict, std::memory_order_relaxed);
         return should_evict;
@@ -8991,12 +9004,7 @@ static bool execute_async_copy_jobs(std::vector<AsyncCopyJob>& jobs, PageCacheGu
         }
     };
 
-    std::vector<std::thread> threads;
-    threads.reserve(n_workers);
-    for (size_t w = 0; w < n_workers; ++w) {
-        threads.emplace_back(worker_fn, w);
-    }
-    for (auto& th : threads) th.join();
+    load_workers(n_workers, failed, worker_fn);
 
     if (need_dev_staging) {
         for (size_t w = 0; w < n_workers; ++w) {
@@ -9453,10 +9461,7 @@ bool qwen4_convert_ple_to_fp8_file(const char* ple_dir,
         }
     };
 
-    std::vector<std::thread> threads;
-    threads.reserve(n_workers);
-    for (size_t w = 0; w < n_workers; ++w) threads.emplace_back(worker_fn, w);
-    for (auto& th : threads) th.join();
+    load_workers(n_workers, failed, worker_fn);
     free_gpu();
 
     if (failed.load(std::memory_order_relaxed)) {
@@ -9639,7 +9644,7 @@ Qwen4Engine* qwen4_engine_load(const char* model_path,
         }
     }
     const double t0 = now_sec();
-    cudaDeviceSetLimit(cudaLimitStackSize, 0);
+    if (!opts.ple_owner) cudaDeviceSetLimit(cudaLimitStackSize, 0);
     // Allocation failures during indexing and byte comparison can unwind
     // the loader before the async copy phase starts.
     struct LoadFiles {
@@ -9987,14 +9992,22 @@ Qwen4Engine* qwen4_engine_load(const char* model_path,
     if (ok && (hdr.flags & Q4GB10_HFLAG_PLE_EXTERNAL) && eng->cfg.ple_layer_id >= 0 &&
         !engine_has_ple(eng)) {
         if (const auto* owner = eng->opts.ple_owner) {
-            // Borrow only the resident table and scales. Keep projections, recurrent
-            // history, scratch, and the allocation ownership lists model-local.
-            ok = !eng->opts.ple_disk && !owner->opts.ple_disk && owner->ple.ple_is_fp8 &&
+            // Disk mode shares only the immutable scale pointer. Its reader
+            // owns a separate descriptor, staging, events and worker pool.
+            ok = eng->opts.ple_disk == owner->ple_disk.is_open() &&
+                 owner->opts.ple_disk == eng->opts.ple_disk && owner->ple.ple_is_fp8 &&
                  !eng->opts.ple_fp8_file.empty() && eng->opts.ple_fp8_file == owner->opts.ple_fp8_file &&
-                 owner->ple.ngram_table && owner->ple.ngram_row_scales &&
-                 owner->cfg.ple_row_dim == eng->cfg.ple_row_dim &&
+                 owner->ple.ngram_row_scales && owner->cfg.ple_row_dim == eng->cfg.ple_row_dim &&
                  owner->ple.ngram_total_rows == eng->cfg.ple_total_rows;
-            if (!ok) fprintf(stderr, "Clef-2 requires a matching resident FP8 PLE table and path\n");
+            if (ok && eng->opts.ple_disk) {
+                ok = !owner->ple.ngram_table &&
+                     owner->ple_disk.total_rows() == eng->cfg.ple_total_rows &&
+                     owner->ple_disk.row_dim() == eng->cfg.ple_row_dim &&
+                     eng->ple_disk.open_peer(eng->opts.ple_fp8_file.c_str(), owner->ple_disk);
+            } else if (ok) {
+                ok = owner->ple.ngram_table != nullptr;
+            }
+            if (!ok) fprintf(stderr, "Clef-2 requires matching PLE mode, file and layout\n");
             if (ok) {
                 eng->ple.ple_is_fp8 = true;
                 eng->ple.ngram_table = owner->ple.ngram_table;
@@ -10011,10 +10024,14 @@ Qwen4Engine* qwen4_engine_load(const char* model_path,
         }
     }
 
-    PageCacheGuard cache_guard(eng->opts.evict_pagecache);
+    const char* reuse = std::getenv("SPARKLES_CLEF_RETAIN_FILE");
+    const bool retain = opts.ple_owner && opts.hidden_out && reuse && !strcmp(reuse, "1");
+    PageCacheGuard cache_guard(eng->opts.evict_pagecache, retain);
+    const double queued_at = now_sec();
     if (ok) {
         ok = execute_async_copy_jobs(copy_jobs, cache_guard);
     }
+    const double copied_at = now_sec();
     cache_guard.maybe_evict_file(fd);
     close(fd);
     fd = -1;
@@ -10031,7 +10048,12 @@ Qwen4Engine* qwen4_engine_load(const char* model_path,
         ok = load_external_ple_shards(eng, ple_dir, cache_guard);
     }
 
+    const double evicted_at = now_sec();
     if (ok) ok = init_engine_arenas(eng);
+    if (ok && opts.ple_owner && std::getenv("SPARKLES_MEMORY_REPORT"))
+        fprintf(stderr, "[clef_load] retain=%d bind_ms=%.3f copy_ms=%.3f cache_ms=%.3f arena_ms=%.3f\n",
+                int(retain), (queued_at-t0)*1000, (copied_at-queued_at)*1000,
+                (evicted_at-copied_at)*1000, (now_sec()-evicted_at)*1000);
     if (ok && !eng->opts.vision_weights_path.empty()) {
         std::string verr;
         if (!qwen4_vision_load(&eng->vision_enc, eng->opts.vision_weights_path.c_str(), eng->cublas, &verr, eng->cublas_lt, eng->opts.vision_fp8)) {
@@ -10044,6 +10066,9 @@ Qwen4Engine* qwen4_engine_load(const char* model_path,
         }
     }
     if (!ok) return nullptr;
+    if (eng->opts.ple_owner && eng->ple_disk.is_open())
+        fprintf(stderr, "[Clef-2] shared_disk=1 shared_scales=%llu private_reader=1\n",
+                (unsigned long long)eng->ple_disk.scales_length());
     if (eng->opts.ple_owner)
         fprintf(stderr, "[Clef-2] exact_matrices=%u borrowed_bytes=%llu private_gpu_bytes=%llu\n",
                 eng->borrowed_count, (unsigned long long)eng->borrowed_bytes,
@@ -10055,11 +10080,13 @@ Qwen4Engine* qwen4_engine_load(const char* model_path,
 // Only immutable weights are borrowed. KV, graphs, streams and the drafter
 // are private to this engine. Its caller must keep the primary alive.
 Qwen4Engine* qwen4_engine_greedy_peer(const Qwen4Engine* owner) {
-    if (!owner || !owner->owns_weights || owner->opts.ple_disk || !owner->ple.ple_is_fp8 ||
+    if (!owner || !owner->owns_weights || !owner->ple.ple_is_fp8 ||
         !owner->opts.paged_kv || !owner->dflash2 || !owner->opts.use_cuda_graph ||
         owner->opts.max_ctx < 32768u || owner->opts.hidden_out) return nullptr;
 
     auto opts = owner->opts;
+    if (opts.ple_disk != owner->ple_disk.is_open()) return nullptr;
+    if (opts.ple_disk) opts.ple_owner = owner;
     opts.max_batch = 2;
     opts.kv_pool_pages = 4096;
     opts.max_ctx = 32768;
@@ -10077,7 +10104,8 @@ Qwen4Engine* qwen4_engine_create_custom(const Qwen4Config& cfg,
                                         const std::vector<Qwen4LayerWeights>& layers,
                                         const Qwen4MTPWeights& mtp)
 {
-    Qwen4Engine* eng = new Qwen4Engine();
+    std::unique_ptr<Qwen4Engine, decltype(&qwen4_engine_free)> loading(new Qwen4Engine(), qwen4_engine_free);
+    auto* eng = loading.get();
     eng->cfg = cfg;
     eng->opts = opts;
     eng->owns_weights = false;
@@ -10103,11 +10131,19 @@ Qwen4Engine* qwen4_engine_create_custom(const Qwen4Config& cfg,
         mix64((uint64_t)mtp.present);
         eng->checkpoint_header_hash = (h == 0ull) ? 1ull : h;
     }
-    if (!init_engine_arenas(eng)) {
-        qwen4_engine_free(eng);
-        return nullptr;
+    // The reader must be open before allocating private callback and staging buffers.
+    if (opts.ple_disk) {
+        const auto* owner = opts.ple_owner;
+        if (!owner || !owner->ple_disk.is_open() || !ple.ple_is_fp8 || ple.ngram_table ||
+            !ple.ngram_row_scales || ple.ngram_row_scales != owner->ple.ngram_row_scales ||
+            ple.ngram_total_rows != cfg.ple_total_rows ||
+            cfg.ple_total_rows != owner->ple_disk.total_rows() ||
+            cfg.ple_row_dim != owner->ple_disk.row_dim() ||
+            opts.ple_fp8_file != owner->opts.ple_fp8_file ||
+            !eng->ple_disk.open_peer(opts.ple_fp8_file.c_str(), owner->ple_disk)) return nullptr;
     }
-    return eng;
+    if (!init_engine_arenas(eng)) return nullptr;
+    return loading.release();
 }
 
 /* ============================================================================
@@ -10173,7 +10209,7 @@ static bool ensure_mtp_graph_captured(Qwen4Engine* eng, uint32_t kd, double* out
     }
     const double t0 = now_sec();
     CUDA_CHECK(cudaStreamSynchronize(eng->stream));
-    CUDA_CHECK(cudaStreamBeginCapture(eng->stream, cudaStreamCaptureModeGlobal));
+    CUDA_CHECK(cudaStreamBeginCapture(eng->stream, capture_mode()));
 
     bool ok = true;
     /* 0. Copy host-provided {cur_tok, pos0} into MtpCycleState */
@@ -10251,7 +10287,7 @@ static bool ensure_mtp_logits_graph_captured(Qwen4Engine* eng, uint32_t kd) {
         return true;
     }
     if (!eng->in_warmup_capture) CUDA_CHECK(cudaStreamSynchronize(eng->stream));
-    CUDA_CHECK(cudaStreamBeginCapture(eng->stream, cudaStreamCaptureModeGlobal));
+    CUDA_CHECK(cudaStreamBeginCapture(eng->stream, capture_mode()));
     bool ok = enqueue_mtp_draft_and_trunk_logits(eng, kd);
     if (ok) {
         ok = launch_radix_sample_spec_verify(
@@ -10291,7 +10327,7 @@ static bool ensure_mtp_df_graph_captured(Qwen4Engine* eng, double* out_capture_m
     }
     const double t0 = now_sec();
     CUDA_CHECK(cudaStreamSynchronize(eng->stream));
-    CUDA_CHECK(cudaStreamBeginCapture(eng->stream, cudaStreamCaptureModeGlobal));
+    CUDA_CHECK(cudaStreamBeginCapture(eng->stream, capture_mode()));
 
     bool ok = true;
     launch_mtp_init_cycle(eng->d_mtp_cycle, eng->d_mtp_in, eng->stream);
@@ -10342,7 +10378,7 @@ static bool ensure_df_verify_graph_captured(
     }
     const double t0 = now_sec();
     CUDA_CHECK(cudaStreamSynchronize(eng->stream));
-    CUDA_CHECK(cudaStreamBeginCapture(eng->stream, cudaStreamCaptureModeGlobal));
+    CUDA_CHECK(cudaStreamBeginCapture(eng->stream, capture_mode()));
 
     bool ok = true;
     launch_dflash2_set_verify_ctrl(eng->d_ctrl, eng->d_df_vst, eng->stream);
@@ -10382,7 +10418,7 @@ static bool ensure_df_verify_logits_graph_captured(
         return true;
     }
     CUDA_CHECK(cudaStreamSynchronize(eng->stream));
-    CUDA_CHECK(cudaStreamBeginCapture(eng->stream, cudaStreamCaptureModeGlobal));
+    CUDA_CHECK(cudaStreamBeginCapture(eng->stream, capture_mode()));
 
     bool ok = true;
     launch_dflash2_set_verify_ctrl(eng->d_ctrl, eng->d_df_vst, eng->stream);
@@ -10928,7 +10964,7 @@ static bool ensure_df_tree_verify_graph_captured(
     const uint32_t idx = T_br - 1u;
     const double t0 = now_sec();
     if (!eng->in_warmup_capture) CUDA_CHECK(cudaStreamSynchronize(eng->stream));
-    CUDA_CHECK(cudaStreamBeginCapture(eng->stream, cudaStreamCaptureModeGlobal));
+    CUDA_CHECK(cudaStreamBeginCapture(eng->stream, capture_mode()));
 
     bool ok = true;
     if (T_br == 1u) {
@@ -10971,7 +11007,7 @@ static bool ensure_decode_graph_captured(Qwen4Engine* eng, double* out_capture_m
     }
     const double t0 = now_sec();
     CUDA_CHECK(cudaStreamSynchronize(eng->stream));
-    CUDA_CHECK(cudaStreamBeginCapture(eng->stream, cudaStreamCaptureModeGlobal));
+    CUDA_CHECK(cudaStreamBeginCapture(eng->stream, capture_mode()));
     bool ok = enqueue_trunk_forward(eng, 0u, 1u, nullptr, eng->d_ctrl, true, false, false, eng->pruned_ready);
     cudaError_t end_err = cudaStreamEndCapture(eng->stream, &eng->decode_graph);
     if (!ok || end_err != cudaSuccess) {
@@ -12840,7 +12876,7 @@ static bool ensure_batch_decode_graph_captured(
     }
     const double t0 = now_sec();
     if (!eng->in_warmup_capture) CUDA_CHECK(cudaStreamSynchronize(eng->stream));
-    CUDA_CHECK(cudaStreamBeginCapture(eng->stream, cudaStreamCaptureModeGlobal));
+    CUDA_CHECK(cudaStreamBeginCapture(eng->stream, capture_mode()));
     bool ok = enqueue_batch_decode_forward(
         eng, B, eng->d_batch_ctrl, true, eng->pruned_ready, eng->d_argmax_out, true);
     cudaError_t end_err = cudaStreamEndCapture(eng->stream, &eng->batch_graph[B]);
@@ -12865,7 +12901,7 @@ static bool ensure_batch_logits_graph_captured(
     }
     const double t0 = now_sec();
     if (!eng->in_warmup_capture) CUDA_CHECK(cudaStreamSynchronize(eng->stream));
-    CUDA_CHECK(cudaStreamBeginCapture(eng->stream, cudaStreamCaptureModeGlobal));
+    CUDA_CHECK(cudaStreamBeginCapture(eng->stream, capture_mode()));
     bool ok = enqueue_batch_decode_forward(
         eng, B, eng->d_batch_ctrl, true, false, eng->d_argmax_out, false);
     cudaError_t end_err = cudaStreamEndCapture(eng->stream, &eng->batch_logits_graph[B]);
@@ -14086,6 +14122,15 @@ bool qwen4_engine_suffix_batch_has_match(const Qwen4Engine* eng, uint32_t B, con
     return true;
 }
 
+bool qwen4_engine_ple_step_ok(Qwen4Engine* eng) {
+    if (!eng) return false;
+    if (!eng->ple_disk.is_open()) return true;
+    // A graph host callback cannot return an I/O error to CUDA. Check the
+    // sticky result before the serving backend can publish a token or score.
+    return eng->ple_io_stream && cudaStreamSynchronize(eng->ple_io_stream) == cudaSuccess &&
+           eng->ple_disk.last_error_ok();
+}
+
 void qwen4_engine_sync_stream(Qwen4Engine* eng) {
     if (!eng) return;
     if (eng->stream)        cudaStreamSynchronize(eng->stream);
@@ -14542,6 +14587,9 @@ Qwen4HybridSnapshot* qwen4_engine_alloc_snapshot(Qwen4Engine* eng) {
             return nullptr;
         }
     }
+    if (std::getenv("SPARKLES_MEMORY_REPORT"))
+        std::fprintf(stderr, "[memory] snapshot_bytes=%zu df=%d\n", (size_t)snap->total_bytes,
+                     int(snap->df_tap_cap > 0u));
     if (snap->df_tap_cap > 0u) eng->spec_snap_df_allocs += 1u;
     return snap;
 }
@@ -18756,7 +18804,7 @@ static bool ensure_serving_batch_mtp_graph_captured(Qwen4Engine* eng, uint32_t B
     }
     const double t0 = now_sec();
     if (!eng->in_warmup_capture) CUDA_CHECK(cudaStreamSynchronize(eng->stream));
-    CUDA_CHECK(cudaStreamBeginCapture(eng->stream, cudaStreamCaptureModeGlobal));
+    CUDA_CHECK(cudaStreamBeginCapture(eng->stream, capture_mode()));
     bool ok = enqueue_serving_batch_mtp_cycle(eng, B, kd);
     cudaError_t end_err = cudaStreamEndCapture(eng->stream, &eng->serving_batch_mtp_graph[B][kd]);
     if (!ok || end_err != cudaSuccess) {
@@ -18778,7 +18826,7 @@ static bool ensure_serving_batch_mtp_logits_graph_captured(Qwen4Engine* eng, uin
         return true;
     }
     if (!eng->in_warmup_capture) CUDA_CHECK(cudaStreamSynchronize(eng->stream));
-    CUDA_CHECK(cudaStreamBeginCapture(eng->stream, cudaStreamCaptureModeGlobal));
+    CUDA_CHECK(cudaStreamBeginCapture(eng->stream, capture_mode()));
     bool ok = enqueue_serving_batch_mtp_draft_and_trunk(eng, B, kd, false);
     if (ok) {
         ok = enqueue_radix_sample_spec_verify_chunked(
@@ -20221,7 +20269,7 @@ static bool ensure_serving_batch_df_verify_graph_captured(
         return true;
     }
     CUDA_CHECK(cudaStreamSynchronize(eng->stream));
-    CUDA_CHECK(cudaStreamBeginCapture(eng->stream, cudaStreamCaptureModeGlobal));
+    CUDA_CHECK(cudaStreamBeginCapture(eng->stream, capture_mode()));
     bool ok = enqueue_serving_batch_df_verify_cycle(eng, B, kd, record_df_taps, record_df_taps && (B >= 2u));
     cudaError_t end_err = cudaStreamEndCapture(eng->stream, &eng->serving_batch_df_verify_graph[mode][B][kd]);
     if (!ok || end_err != cudaSuccess) {
@@ -20394,7 +20442,7 @@ static bool ensure_serving_batch_df_logits_graph_captured(
         return true;
     }
     CUDA_CHECK(cudaStreamSynchronize(eng->stream));
-    CUDA_CHECK(cudaStreamBeginCapture(eng->stream, cudaStreamCaptureModeGlobal));
+    CUDA_CHECK(cudaStreamBeginCapture(eng->stream, capture_mode()));
     bool ok = enqueue_serving_batch_df_verify_trunk(eng, B, kd, record_df_taps, false);
     if (ok) {
         if (record_df_taps && eng->dflash2 != nullptr && dflash2_leviathan_shape_enabled()) {

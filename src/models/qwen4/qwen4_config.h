@@ -556,6 +556,7 @@ void qwen4_engine_suffix_observe(Qwen4Engine* eng, int start_pos, const int32_t*
 void qwen4_engine_suffix_reset_slot(Qwen4Engine* eng, uint32_t sess);
 void qwen4_engine_suffix_observe_slot(Qwen4Engine* eng, uint32_t sess, int start_pos, const int32_t* tokens, uint32_t n);
 bool qwen4_engine_suffix_batch_has_match(const Qwen4Engine* eng, uint32_t B, const uint32_t* slot_ids);
+bool qwen4_engine_ple_step_ok(Qwen4Engine* eng);
 void qwen4_engine_sync_stream(Qwen4Engine* eng);
 bool qwen4_engine_warmup_serving_graphs(Qwen4Engine* eng, double* out_warmup_ms = nullptr);
 uint64_t qwen4_engine_lazy_graph_captures(const Qwen4Engine* eng);

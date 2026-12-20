@@ -105,7 +105,7 @@ can still affect results. Unset the variable or set it to `0` for normal
 continuous batching.
 
 **Experimental second greedy worker.** Set `SPARKLES_GREEDY_PEER=1` together
-with `SPARKLES_STABLE_GREEDY=1` for Qwen4 with resident FP8 PLE, paged KV,
+with `SPARKLES_STABLE_GREEDY=1` for Qwen4 with resident or disk FP8 PLE, paged KV,
 DFlash2, CUDA graphs and a context of at least 32768. A second engine borrows
 the primary's read-only model weights. It has its own CUDA streams, drafter,
 KV pool and up to eight prefix checkpoints, with disk caching disabled.

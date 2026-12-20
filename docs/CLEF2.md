@@ -43,10 +43,21 @@ SPARKLES_CLEF=shared ./build/sparkles_server \
   --ple-fp8-file "$SPARKLES_CLEF_DIR/clef.ple" --no-ple-disk
 ```
 
-- **shared** borrows resident PLE data and scales. Other eligible matrices must
+- **shared** with `--no-ple-disk` borrows resident PLE data and scales. Other eligible matrices must
   match by name, layout, flags, CRC and every stored byte including scales.
   A mismatch loads a private matrix. The generation engine owns shared memory
   and outlives the decision engine.
+- **shared** with `--ple-disk` keeps the matrix and vision owners above.
+  Both engines read rows from the same immutable PLE file and use the
+  primary's FP16 scales. Each engine has a private descriptor, worker pool,
+  CUDA I/O stream and staging buffers. The decision reader checks the opened
+  file identity, modification time and header layout against the original.
+  Use the same path and verify the model artifacts as above. Do not modify
+  or replace the file while serving. A recorded host callback failure blocks
+  subsequent serving results on that engine until restart.
+  Check `ple_disk`, `clef_ready`, `clef_vision` and the startup log
+  (`shared_disk=1`, `private_reader=1`). Revert with `--no-ple-disk`.
+  Budget for random storage reads and longer uncached requests.
 - **disk** uses an independent disk-backed Clef-2 PLE. Set `SPARKLES_CLEF=disk`
   and keep the normal generation PLE configuration.
 - `SPARKLES_CLEF_DIR` defaults to the working directory. With the default,
@@ -162,7 +173,11 @@ print(json.load(urllib.request.urlopen(req, timeout=10))["answers"])
 make test-clef CLEF_HF="$SPARKLES_CLEF_DIR/hf"
 ```
 
-This Linux CPU test uses the real tokenizer and scheduler, socket pairs and a
+For the disk reader, run `make test-clef-ple-peer` on Linux with CUDA.
+Run `build/test-clef-ple-peer --staging` on an idle GPU to check pinned
+buffers, simultaneous reads, bounds and a truncated synthetic file.
+
+The Linux CPU test uses the real tokenizer and scheduler, socket pairs and a
 mock decision head. It covers schema handling, routing, scheduling, microbatching,
 timeouts, cancellation, failure and exact matrix matching. It does not require
 a running server. For GPU validation, send the example to a running shared server,
@@ -215,3 +230,80 @@ a multi-image decision made during generation matches its idle result.
 The idle test verifies recovery with the same short decision before and
 after expiry and long prefill. A timeout does not preempt an executing GPU
 kernel. This test does not inject CUDA faults into the shared process.
+
+### Experimental idle release (shared mode only)
+
+Set `SPARKLES_CLEF_RELEASE_SECONDS` to an integer from 1 to 86400 to allow
+the scheduler to release Clef's private GPU allocations after that many
+idle seconds. Unset or zero preserves residency. This is independent of
+`SPARKLES_CLEF_IDLE`, which controls scheduling priority. Startup still
+loads both models and runs the semantic checks. Plan enough memory for
+both, including any growth in generation KV while Clef is asleep.
+
+The scheduler releases only between steps with no generation work, no
+pending decision and no active preparation. Tokenization and image
+preparation remain available on CPU. Shared PLE, shared read-only
+matrices and the vision encoder stay with the generation owner. The next
+live decision triggers one reload. With background restore and interleaved
+scheduling, the load may start between generation steps. Other modes wait
+for a tick without generation work. Reload is
+synchronous by default. HTTP workers can enqueue or expire during loading. Deadlines are
+checked again before inference. With synchronous reload a generation request arriving during a reload
+can wait for the entire load. The default 5 s decision deadline
+may be too short. Clients can set X-Timeout-Ms up to 60000.
+
+In /health, clef_ready means the lane accepts requests, including when
+cold. clef_residency reports disabled, resident, releasing, released,
+restoring or failed. A failed restore fails queued decisions and closes
+the decision lane until restart. Keep all model artifacts immutable.
+Device, inode, length and mtime checks on the three reloaded files
+detect ordinary replacement, not adversarial modifications. No changes
+to weights or configuration are supported during a release cycle.
+
+Set SPARKLES_MEMORY_REPORT=1 only for measurement. Each successfully
+allocated prefix snapshot logs its byte count and DFlash2 eligibility.
+Each successful score copy logs the current joint-head allocation totals.
+These totals are instantaneous, not additive across requests. They exclude
+driver, library, vision and graph workspaces.
+
+#### Experimental file cache reuse
+
+Set `SPARKLES_CLEF_RETAIN_FILE=1` to let the shared hidden-state loader
+keep reclaimable file pages at startup and across reloads on GB10.
+When Linux reports at least 26 GiB MemAvailable, the MemFree threshold
+for advising eviction drops from 4 GiB to 1 GiB. Below 26 GiB the usual
+policy applies. Forced eviction and missing telemetry still favor eviction.
+This is off by default. Low free memory may stall other allocations on
+unified memory systems. Test under pressure before use. No pages are
+locked and reloads can still require disk I/O after cache eviction.
+
+With memory reporting enabled, `[clef_load]` reports elapsed milliseconds
+through job preparation (including binding), copy execution, file cleanup
+and arena initialization. These exclude later joint-head work and request
+processing. The retain flag indicates policy selection, not cache hits.
+
+#### Optional background restore
+
+With shared release enabled, set `SPARKLES_CLEF_ASYNC_RESTORE=1` to
+run private allocations and uploads on a single background worker. The
+scheduler continues generation during the load, checks for completion
+between ticks and joins before using the decision engine. When idle it
+polls on the usual 5 ms scheduler timer. Generation uses thread-local CUDA
+graph capture restrictions in this mode. CPU tokenization and admission
+remain live. Cancelling the last waiter does not abort an in-flight load.
+Shutdown waits for the loader before destroying either model.
+
+Both modes check Linux MemAvailable at admission to a cold reload on
+GB10. `SPARKLES_CLEF_MIN_AVAILABLE_GIB` defaults to 32 (range 32–4096).
+Insufficient or unreadable available memory returns 503 for the waiting
+batch without starting the loader. The lane remains released. Retry with
+backoff. This check is a point-in-time estimate on unified memory. It
+does not reserve memory, account for other processes' future growth, or
+enforce container memory limits. A CUDA failure after admission still
+requires operator intervention. The initial startup load is unchanged.
+
+On a heterogeneous CPU with P-core pinning enabled the loader uses the
+HTTP P-core set before creating its copy workers. This keeps them off
+the dedicated scheduler core. The loader retains inherited affinity if
+pinning is disabled or no separate P-core set is available. Measure the
+cold path with your own workload and set the client deadline accordingly.

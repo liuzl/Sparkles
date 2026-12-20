@@ -238,7 +238,7 @@ public:
                        int32_t* next_token_out,
                        bool init_spec_slot0) override {
         return qwen4_engine_prefill_chunk(
-            eng_, sess, tokens, T, compute_next_token, sampling, next_token_out, init_spec_slot0);
+            eng_, sess, tokens, T, compute_next_token, sampling, next_token_out, init_spec_slot0) && qwen4_engine_ple_step_ok(eng_);
     }
 
     bool prefill_chunk_multimodal(uint32_t sess,
@@ -253,7 +253,7 @@ public:
                                   bool init_spec_slot0) override {
         if (num_images == 0u || images == nullptr) {
             return qwen4_engine_prefill_chunk(
-                eng_, sess, tokens, T, compute_next_token, sampling, next_token_out, init_spec_slot0);
+                eng_, sess, tokens, T, compute_next_token, sampling, next_token_out, init_spec_slot0) && qwen4_engine_ple_step_ok(eng_);
         }
         std::vector<Qwen4VisionSpan> spans;
         if (!build_vision_spans(images, num_images, spans)) {
@@ -263,7 +263,7 @@ public:
             eng_, sess, tokens, T,
             spans.data(), static_cast<uint32_t>(spans.size()), prompt_tok_offset,
             compute_next_token ? next_token_out : nullptr, nullptr,
-            compute_next_token, sampling, init_spec_slot0);
+            compute_next_token, sampling, init_spec_slot0) && qwen4_engine_ple_step_ok(eng_);
     }
 
     bool prefill_ragged_chunks(uint32_t n_items,
@@ -279,7 +279,7 @@ public:
             }
         }
         if (!any_images) {
-            return qwen4_engine_prefill_ragged_chunks(eng_, n_items, items, next_tokens_out);
+            return qwen4_engine_prefill_ragged_chunks(eng_, n_items, items, next_tokens_out) && qwen4_engine_ple_step_ok(eng_);
         }
         std::vector<std::vector<Qwen4VisionSpan>> per_item_spans(n_items);
         std::vector<Qwen4RaggedVisionSlice> slices(n_items);
@@ -294,7 +294,7 @@ public:
             }
         }
         return qwen4_engine_prefill_ragged_chunks_mm(
-            eng_, n_items, items, slices.data(), next_tokens_out);
+            eng_, n_items, items, slices.data(), next_tokens_out) && qwen4_engine_ple_step_ok(eng_);
     }
 
     bool decode_batch(uint32_t B,
@@ -302,7 +302,7 @@ public:
                       const int32_t* input_tokens,
                       const SamplingParams* sampling_params,
                       int32_t* next_tokens_out) override {
-        return qwen4_engine_decode_slots(eng_, B, slot_ids, input_tokens, sampling_params, next_tokens_out);
+        return qwen4_engine_decode_slots(eng_, B, slot_ids, input_tokens, sampling_params, next_tokens_out) && qwen4_engine_ple_step_ok(eng_);
     }
 
     uint32_t mtp_slot_pos(uint32_t sess) const override {
@@ -323,7 +323,7 @@ public:
                          const SamplingParams* sampling) override {
         return qwen4_engine_spec_step_slot0(
             eng_, cur_tok, max_emit, allow_mtp, allow_block_spec,
-            emitted_out, out_drafted, out_accepted, sampling);
+            emitted_out, out_drafted, out_accepted, sampling) && qwen4_engine_ple_step_ok(eng_);
     }
 
     bool spec_step_batch(BatchSpecMode mode,
@@ -339,7 +339,7 @@ public:
             return qwen4_engine_decode_slots_dflash2(
                 eng_, B, slot_ids, input_tokens, max_emit_per_slot, allow_block_spec,
                 result.out_tokens_stride8, result.out_counts,
-                &result.drafted, &result.accepted, &result.ran_block_verify, sampling_params);
+                &result.drafted, &result.accepted, &result.ran_block_verify, sampling_params) && qwen4_engine_ple_step_ok(eng_);
         }
         if (mode == BatchSpecMode::MTP1) {
             if (B == 0u || B > 32u) return false;
@@ -348,7 +348,7 @@ public:
                     eng_, B, slot_ids, input_tokens,
                     result.out_tokens_stride8, result.out_counts,
                     &result.drafted, &result.accepted, sampling_params,
-                    result.req_kd, &used_kd)) {
+                    result.req_kd, &used_kd) || !qwen4_engine_ple_step_ok(eng_)) {
                 return false;
             }
             result.used_kd          = used_kd;

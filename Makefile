@@ -130,7 +130,11 @@ test-serving: $(SERVING_TEST_BIN)
 	./$(SERVING_TEST_BIN)
 
 ifeq ($(ENABLE_QWEN4),1)
-.PHONY: test-clef clef-vision-encode
+.PHONY: test-clef test-clef-ple-peer clef-vision-encode
+test-clef-ple-peer: | $(BUILD_DIR)
+	$(CXX) $(CXXFLAGS) -UNDEBUG -I$(CUDA_HOME)/include tests/test_clef_ple_peer.cpp -L$(CUDA_HOME)/lib64 -Wl,-rpath,$(CUDA_HOME)/lib64 -lcudart -o $(BUILD_DIR)/test-clef-ple-peer
+	timeout 15 ./$(BUILD_DIR)/test-clef-ple-peer
+
 clef-vision-encode: $(QWEN4_ENGINE_OBJS) $(QWEN4_TOKENIZER_OBJS) $(QWEN4_ADAPTER_OBJS) $(BUILD_DIR)/sparkles_scheduler.o
 	$(CXX) $(CXXFLAGS) -O1 -DCLEF_TEST_VISION -ffunction-sections -fdata-sections -c tests/test_clef.cpp -o $(BUILD_DIR)/clef-vision-encode.o
 	$(NVCC) $(ARCH_FLAG) $(BUILD_DIR)/clef-vision-encode.o $^ -Xlinker --gc-sections -o $(BUILD_DIR)/clef-vision-encode $(LDFLAGS)

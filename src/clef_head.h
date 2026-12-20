@@ -15,6 +15,11 @@ struct Head {
     virtual ~Head() = default;
     virtual int encode(const char*, int, int*, int) = 0;
     virtual int run(const int*, int, const int*, int, float*, int) = 0;
+    // The GPU owner releases, then delegates restore exclusively to one
+    // loader. No run/slice/release until it joins. Keep CPU encoders alive across
+    // release: HTTP workers can still prepare requests while the GPU sleeps.
+    virtual void release_device() noexcept = 0;
+    virtual void restore_device() = 0;
     virtual bool vision() const { return false; }
     virtual bool prepare_image(const std::vector<uint8_t>&, sparkles::ImageSpanPayload&) { return false; }
     virtual int slice(const int*, int, const int*, int, float*, int, int, int,

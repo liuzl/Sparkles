@@ -147,7 +147,14 @@ public:
             ::close(pfd);
             return false;
         }
-        if (phdr.row_dim != expect_row_dim ||
+        if (!phdr.total_rows || !phdr.row_dim || phdr.row_dim != expect_row_dim ||
+            phdr.total_rows > UINT64_MAX / phdr.row_dim ||
+            phdr.total_rows > UINT64_MAX / sizeof(__half) ||
+            phdr.data_offset < PLEFP8_HEADER_SIZE || phdr.data_offset % PLEFP8_ALIGN ||
+            phdr.scales_offset % PLEFP8_ALIGN || phdr.scales_offset > phdr.file_size ||
+            phdr.data_offset > phdr.scales_offset ||
+            phdr.data_length > phdr.scales_offset - phdr.data_offset ||
+            phdr.scales_length > phdr.file_size - phdr.scales_offset ||
             phdr.data_length != phdr.total_rows * (uint64_t)phdr.row_dim ||
             phdr.scales_length != phdr.total_rows * sizeof(__half)) {
             fprintf(stderr, "ple_disk: PLEFP8 dimensions mismatch in %s (row_dim=%u vs %u)\n",
@@ -169,6 +176,7 @@ public:
         (void)posix_fadvise(pfd, (off_t)phdr.data_offset, (off_t)phdr.data_length, POSIX_FADV_RANDOM);
         (void)posix_fadvise(pfd, (off_t)phdr.scales_offset, (off_t)phdr.scales_length, POSIX_FADV_SEQUENTIAL);
 
+        opened_        = st;
         fd_            = pfd;
         total_rows_    = phdr.total_rows;
         row_dim_       = phdr.row_dim;
@@ -180,6 +188,24 @@ public:
 
         if (out_hdr) *out_hdr = phdr;
         start_pool();
+        return true;
+    }
+
+    // Separate descriptors, workers, callbacks and staging. A path match alone
+    // cannot establish that the owner's resident scales describe our file.
+    bool open_peer(const char* path, const PleDiskReader& owner) {
+        if (this == &owner || is_open() || !owner.is_open()) return false;
+        if (!open(path, owner.row_dim())) return false;
+        const auto& a = owner.opened_;
+        const auto& b = opened_;
+        if (a.st_dev != b.st_dev || a.st_ino != b.st_ino || a.st_size != b.st_size ||
+            a.st_mtim.tv_sec != b.st_mtim.tv_sec || a.st_mtim.tv_nsec != b.st_mtim.tv_nsec ||
+            total_rows_ != owner.total_rows_ || num_shards_ != owner.num_shards_ ||
+            data_offset_ != owner.data_offset_ || data_length_ != owner.data_length_ ||
+            scales_offset_ != owner.scales_offset_ || scales_length_ != owner.scales_length_) {
+            close();
+            return false;
+        }
         return true;
     }
 
@@ -540,6 +566,7 @@ private:
         max_rows_per_slot_ = 0u;
     }
 
+    struct stat opened_{};
     int      fd_            = -1;
     uint64_t total_rows_    = 0ull;
     uint32_t row_dim_       = 0u;

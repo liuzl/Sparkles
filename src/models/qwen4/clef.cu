@@ -2,6 +2,8 @@
 #include "qwen4_config.h"
 #include "qwen4_kernels.h"
 #include <numeric>
+#include <sys/stat.h>
+#include <array>
 #include "qwen4_bpe.h"
 #include "sparkles_json.h"
 #include <cuda_bf16.h>
@@ -237,6 +239,21 @@ struct Head final : joint::Head {
 
     sparkles::Qwen4Tokenizer tokenizer;
     Qwen4Engine* engine = nullptr;
+    Qwen4Engine* owner = nullptr; // borrowed, lives until after the scheduler and this head
+    size_t weight_bytes = 0;
+    int device = -1;
+    using Stamp = std::array<uint64_t, 5>;
+    std::array<Stamp, 3> files{};
+    std::array<Stamp, 3> stamps() const {
+        auto stamp = [&](const char* name) -> Stamp {
+            struct stat s{};
+            REQUIRE(stat((dir + name).c_str(), &s) == 0);
+            return {uint64_t(s.st_dev), uint64_t(s.st_ino), uint64_t(s.st_size),
+                    uint64_t(s.st_mtim.tv_sec), uint64_t(s.st_mtim.tv_nsec)};
+        };
+        return {stamp("/clef.q4gb10"), stamp("/hf/joint_head.safetensors"),
+                stamp("/hf/model-00032-of-00033.safetensors")};
+    }
     cublasHandle_t blas = nullptr;
     float* hidden = nullptr;
     B *lex = nullptr, *arena = nullptr;
@@ -245,30 +262,58 @@ struct Head final : joint::Head {
     File weights;
     std::map<string, B*> tensors;
 
-    ~Head() {
+    ~Head() override { release_device(); }
+
+    void release_device() noexcept override {
         if (engine)
             qwen4_engine_free(engine);
         if (blas)
             cublasDestroy(blas);
+        engine = nullptr;
+        blas = nullptr;
         for (auto& kv : tensors)
             cudaFree(kv.second);
         cudaFree(arena);
         cudaFree(lex);
         cudaFree(hidden);
+        arena = lex = nullptr;
+        hidden = nullptr;
+        tensors.clear();
+        weight_bytes = used = 0;
     }
 
-    void init(int batch, Qwen4Engine* owner = nullptr) {
+    void init(int batch, Qwen4Engine* primary = nullptr) {
         REQUIRE(batch >= 0 && batch <= 8);
         lanes = batch;
         REQUIRE(tokenizer.load(dir + "/hf"));
+        GPU(cudaGetDevice(&device));
+        owner = primary;
+        has_vision = qwen4_engine_has_vision(owner);
+        if (owner && std::getenv("SPARKLES_CLEF_RELEASE_SECONDS")) files = stamps();
+        allocate_device();
+    }
+
+    void restore_device() override {
+        GPU(cudaSetDevice(device));
+        REQUIRE(owner && !engine && files == stamps());
+        try {
+            allocate_device();
+            REQUIRE(files == stamps());
+        } catch (...) {
+            release_device();
+            throw;
+        }
+    }
+
+    void allocate_device() {
+        const int batch = lanes;
         GPU(cudaMalloc(&hidden, size_t(Context) * D * sizeof(float)));
         if (batch) {
             Qwen4RuntimeOptions o;
             o.ple_fp8_file = dir == "." ? "clef.ple" : dir + "/clef.ple";
-            o.ple_disk = !owner;
+            o.ple_disk = !owner || qwen4_engine_is_ple_disk(owner);
             o.ple_fp8 = true;
             o.ple_owner = owner;
-            has_vision = qwen4_engine_has_vision(owner);
             if (has_vision) o.vision_owner = owner;
             o.max_ctx = Context;
             // Only slot zero ever owns a long or visual request. Permanently
@@ -307,6 +352,7 @@ struct Head final : joint::Head {
                 bytes *= x;
             GPU(cudaMalloc(&p, bytes));
             weights.read(name, p, shape);
+            weight_bytes += bytes;
         }
         return p;
     }
@@ -438,6 +484,9 @@ struct Head final : joint::Head {
                         w("residual_gate", {}));
         GPU(cudaGetLastError());
         GPU(cudaMemcpy(out, logits, o * sizeof(float), cudaMemcpyDeviceToHost));
+        if (std::getenv("SPARKLES_MEMORY_REPORT"))
+            std::fprintf(stderr, "[memory] joint_weights=%zu joint_fixed=%zu\n", weight_bytes,
+                         ArenaBytes + size_t(Context) * D * sizeof(float) + size_t(V) * D * sizeof(B));
         for (int i = 0; i < o; i++)
             REQUIRE(std::isfinite(out[i]));
     }
@@ -520,6 +569,7 @@ int Head::slice(const int* ids, int n, const int* meta, int len, float* out, int
                 prep->content_hash, prep->patches_f32.data(), prep->num_patches});
     }
     REQUIRE(qwen4_engine_clef_long(engine, padded.data(), end, end - start, start, spans.data(), spans.size()));
+    REQUIRE(qwen4_engine_ple_step_ok(engine));
     if (end >= n)
         infer(records[0], ids, hidden, out);
     return 0;
@@ -558,6 +608,7 @@ int Head::run(const int* ids, int n, const int* meta, int len, float* out, int s
         offset += records[i].n;
     }
     REQUIRE(qwen4_engine_prefill_ragged_chunks(engine, batch.size(), batch.data(), nullptr));
+    REQUIRE(qwen4_engine_ple_step_ok(engine));
     offset = 0;
     for (const auto& r : records) {
         infer(r, ids + offset, hidden + offset * D, out);

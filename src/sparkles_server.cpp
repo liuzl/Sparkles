@@ -1456,6 +1456,7 @@ static void handle_health(int fd, const ServerContext& ctx) {
         << "\"webp_available\":" << (sparkles::detail::webp_decoder().info &&
                                     sparkles::detail::webp_decoder().decode ? "true":"false") << ","
         << "\"clef_max_tokens\":" << (ctx.decisions ? joint::context : 0) << ","
+        << "\"clef_residency\":" << json_escape(ctx.decisions ? ctx.decisions->residency() : "disabled") << ","
         << "\"clef_pending\":" << (ctx.decisions ? ctx.decisions->pending():0) << ","
         << "\"active_slots\":" << st.active_slots << ","
         << "\"decoding_slots\":" << st.decoding_slots << ","
@@ -3864,9 +3865,37 @@ int main(int argc, char** argv) {
             fprintf(stderr,"Clef requires Qwen4 and SPARKLES_CLEF=disk or shared\n");
             return 1;
         }
+        size_t release_seconds = 0;
+        if (const char* limit = getenv("SPARKLES_CLEF_RELEASE_SECONDS")) {
+            if (!parse_decimal_size(limit, 86400, release_seconds) ||
+                (release_seconds && strcmp(mode, "shared"))) {
+                fprintf(stderr, "SPARKLES_CLEF_RELEASE_SECONDS needs 0..86400; release requires shared mode\n");
+                return 1;
+            }
+        }
+        const char* bg = getenv("SPARKLES_CLEF_ASYNC_RESTORE");
+        const bool background = bg && !strcmp(bg, "1");
+        size_t min_gib = 32; // GB10: ~24 GiB measured plus staging and KV headroom
+        const char* min_env = getenv("SPARKLES_CLEF_MIN_AVAILABLE_GIB");
+        if ((bg && !background && strcmp(bg, "0")) || (background && !release_seconds) ||
+            (min_env && (!parse_decimal_size(min_env, 4096, min_gib) || min_gib < 32))) {
+            fprintf(stderr, "Invalid Clef restore settings: async=0|1 (1 requires idle release), minimum=32..4096 GiB\n");
+            return 1;
+        }
         auto head = joint::load_head(dir && *dir ? dir : ".", !strcmp(mode,"disk") ? nullptr : backend.get());
         if (!head) return 1;
-        decisions=std::make_unique<joint::Lane>(std::move(head));
+        auto admit = [min_gib] {
+            std::ifstream input("/proc/meminfo");
+            std::string line;
+            while (std::getline(input, line)) {
+                unsigned long long kb = 0;
+                if (std::sscanf(line.c_str(), "MemAvailable: %llu kB", &kb) == 1)
+                    return kb >= (uint64_t(min_gib) << 20);
+            }
+            return false;
+        };
+        decisions=std::make_unique<joint::Lane>(std::move(head), std::chrono::seconds(release_seconds),
+                                                background, admit, http_pcores);
         // Force lazy head weights and kernel setup before advertising readiness.
         if (!decisions->warmup()) {
             fprintf(stderr,"Clef semantic warmup failed\n");
@@ -3874,7 +3903,7 @@ int main(int argc, char** argv) {
         }
         const bool idle_only=!opt || !strcmp(opt,"1");
         scfg.auxiliary_step=[&,idle_only](bool chat){ return decisions->tick(chat,idle_only); };
-        scfg.auxiliary_pending=[&](){ return decisions->pending()!=0; };
+        scfg.auxiliary_pending=[&](){ return decisions->runnable(); };
 #else
         fprintf(stderr,"SPARKLES_CLEF=%s requires a Qwen4 build\n",mode);
         return 1;

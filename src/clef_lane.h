@@ -4,10 +4,12 @@
 #include <chrono>
 #include <deque>
 #include <future>
+#include <functional>
 #include <memory>
 #include <mutex>
 
 #include "clef_head.h"
+#include "core/sparkles_cpu_affinity.h"
 
 namespace joint {
 using Clock = std::chrono::steady_clock;
@@ -30,6 +32,54 @@ class Lane {
     std::atomic<int> count{0};
     int preparing = 0; // guarded by mu, not visible as runnable GPU work
     std::atomic<bool> failed{false};
+
+    enum class State { resident, releasing, released, restoring };
+    std::atomic<State> state{State::resident};
+    const std::chrono::milliseconds idle_limit;
+    Clock::time_point last_use = Clock::now(); // GPU owner only
+
+    const bool async_restore;
+    const std::vector<int> loader_cpus;
+    const std::function<bool()> allow_restore;
+    std::future<void> loading; // only the scheduler starts and reaps the loader
+    Clock::time_point started;
+
+    void restored() {
+        last_use = Clock::now();
+        state = State::resident;
+        std::fprintf(stderr, "[Clef-2] restored in %.2f ms\n",
+                     std::chrono::duration<double, std::milli>(last_use - started).count());
+    }
+
+    bool poll_restore() {
+        if (loading.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+            loading.get(); // publish all device pointers, propagate errors to tick
+            restored();
+            return true;
+        }
+        std::lock_guard<std::mutex> lock(mu);
+        prune_locked();
+        return false;
+    }
+
+    bool release_if_idle(bool chat) {
+        if (!idle_limit.count() || chat || failed || state != State::resident ||
+            Clock::now() - last_use < idle_limit)
+            return false;
+        {
+            std::lock_guard<std::mutex> lock(mu);
+            if (count || preparing || current || !waiting.empty())
+                return false;
+            state = State::releasing;
+        }
+        // New requests may enqueue here. They cannot run until the next tick.
+        const auto start = Clock::now();
+        head->release_device();
+        state = State::released;
+        std::fprintf(stderr, "[Clef-2] released in %.2f ms\n",
+                     std::chrono::duration<double, std::milli>(Clock::now() - start).count());
+        return true;
+    }
 
     void finish(Task& job, int status) {
         // HTTP writers can outlive the queue slot. Drop patch buffers
@@ -123,9 +173,24 @@ class Lane {
     }
 
   public:
-    explicit Lane(std::unique_ptr<Head> p) : head(std::move(p)) {}
+    explicit Lane(std::unique_ptr<Head> p, std::chrono::milliseconds limit = {},
+                  bool background = false, std::function<bool()> admission = {},
+                  std::vector<int> cpus = {})
+        : head(std::move(p)), idle_limit(limit), async_restore(background),
+          loader_cpus(std::move(cpus)), allow_restore(std::move(admission)) {}
+    const char* residency() const {
+        if (failed) return "failed";
+        switch (state.load()) {
+            case State::released: return "released";
+            case State::releasing: return "releasing";
+            case State::restoring: return "restoring";
+            default: return "resident";
+        }
+    }
     Lane(const Lane&) = delete;
     ~Lane() {
+        // The generation backend owns borrowed weights until after Lane destruction.
+        if (loading.valid()) loading.wait();
         if (current)
             finish(current, 503);
         for (auto& j : waiting)
@@ -197,14 +262,56 @@ class Lane {
     bool vision() const { return head->vision(); }
     bool healthy() const { return !failed; }
     int pending() const { return count.load(); }
+    // During I/O the scheduler polls on its ordinary 5 ms idle timer. Don't
+    // spin on queued decisions or block a new generation request.
+    bool runnable() const { return pending() && state != State::restoring; }
     bool tick(bool chat, bool idle_only = false) {
-        if (!pending())
-            return false;
         // Keep ownership outside advance so an exception cannot strand a
         // dequeued batch or escape the shared generation worker.
         std::vector<Task> pack;
         try {
+            if (loading.valid())
+                return poll_restore();
+            if (!pending())
+                return release_if_idle(chat);
+            if (state == State::released) {
+                {
+                    std::lock_guard<std::mutex> lock(mu);
+                    prune_locked();
+                    // Only an interleaved background restore may overlap generation.
+                    // Waiting for an idle tick here starves decisions under steady load.
+                    if (!pending() || (chat && (idle_only || !async_restore)) || failed)
+                        return false;
+                    if (allow_restore && !allow_restore()) {
+                        // No allocations yet. Reject this queue but keep the lane
+                        // cold and retryable when memory pressure subsides.
+                        for (auto& job : waiting)
+                            finish(job, 503);
+                        waiting.clear();
+                        std::fprintf(stderr, "[Clef-2] restore denied: insufficient memory\n");
+                        return true;
+                    }
+                    state = State::restoring;
+                }
+                started = Clock::now();
+                if (async_restore) {
+                    loading = std::async(std::launch::async, [this] {
+                        // The loader inherits the scheduler's single core. Give it
+                        // the non-scheduler P-cores before it spawns copy workers.
+                        if (!loader_cpus.empty() && !sparkles::pin_current_thread_to_cpus(loader_cpus))
+                            std::fprintf(stderr, "[Clef-2] loader affinity unavailable\n");
+                        head->restore_device();
+                    });
+                } else {
+                    head->restore_device();
+                    restored();
+                }
+                // Recheck deadlines after I/O and give queued chat a turn.
+                return true;
+            }
             bool progressed = advance(chat, idle_only, pack);
+            if (progressed && idle_limit.count())
+                last_use = Clock::now();
             if (!failed)
                 return progressed;
         } catch (...) {

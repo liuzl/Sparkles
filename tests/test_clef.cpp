@@ -4,6 +4,7 @@
 #include "sparkles_server.cpp"
 #undef main
 #include "models/qwen4/qwen4_bpe.h"
+#include "models/qwen4/load_workers.h"
 #include <cassert>
 #include <iostream>
 #ifdef CLEF_TEST_VISION
@@ -15,6 +16,15 @@ static std::string trace;
 static int last_batch, position;
 static bool inject_error, throw_error;
 struct MockHead final : joint::Head {
+    int releases = 0, restores = 0;
+    bool fail_restore = false;
+    std::function<void()> on_restore;
+    void release_device() noexcept override { ++releases; }
+    void restore_device() override {
+        ++restores;
+        if (on_restore) on_restore();
+        if (fail_restore) throw std::runtime_error("restore failed");
+    }
     bool vision() const override { return true; }
     bool prepare_image(const std::vector<uint8_t>& bytes, ImageSpanPayload& out) override {
 #ifdef CLEF_TEST_VISION
@@ -207,6 +217,27 @@ static void check_webp() {
 }
 
 int main(int argc, char** argv) {
+    // A resource error during a cold reload must not kill the chat process.
+    {
+        std::atomic<bool> failed{false};
+        std::atomic<int> ended{0};
+        int launched = 0;
+        qwen4::load_workers(8, failed, [&](size_t) {
+            while (!failed.load()) std::this_thread::yield();
+            ++ended;
+        }, [&](auto fn) {
+            if (launched == 2) throw std::runtime_error("partial launch");
+            ++launched;
+            return std::thread(fn);
+        });
+        assert(failed && ended == 2);
+        failed = false;
+        qwen4::load_workers(4, failed, [](size_t) { throw std::bad_alloc(); });
+        assert(failed);
+        failed = false;
+        qwen4::load_workers(4, failed, [&](size_t) { ++ended; });
+        assert(!failed && ended == 6);
+    }
     check_webp();
     check_greedy_barrier();
     check_peer_admission();
@@ -235,6 +266,89 @@ int main(int argc, char** argv) {
     }
     std::string body =
         R"({"model":"clef-2-q4gb10","state":"确认","questions":{"a":{"type":"choice","criteria":{"z":"cancel","a":"do it"}},"b":{"type":"noul"},"c":{"type":"score","criteria":["low","mid","high"]}}})";
+    // The idle check runs on the scheduler, never in the submitting thread.
+    {
+        auto mock = std::make_unique<MockHead>();
+        auto* counts = mock.get();
+        joint::Lane lazy(std::move(mock), std::chrono::milliseconds(1));
+        auto idle = []{ std::this_thread::sleep_for(std::chrono::milliseconds(4)); };
+        idle();
+        assert(!lane.tick(false) && std::string(lane.residency()) == "resident");
+        assert(!lazy.tick(true) && counts->releases == 0);
+        assert(lazy.tick(false) && counts->releases == 1 && lazy.healthy());
+        assert(std::string(lazy.residency()) == "released" && !lazy.tick(false));
+        auto expired = make(body);
+        assert(lazy.enqueue(expired));
+        expired->cancelled = true;
+        assert(!lazy.tick(false) && counts->restores == 0);
+        assert(expired->done.get_future().get() == 504);
+        auto first = make(body), second = make(body);
+        assert(lazy.enqueue(first) && lazy.enqueue(second));
+        assert(!lazy.tick(true) && counts->restores == 0);
+        assert(lazy.tick(false) && counts->restores == 1);
+        first->cancelled = true;
+        assert(lazy.tick(false) && !lazy.pending());
+        assert(first->done.get_future().get() == 504 && second->done.get_future().get() == 200);
+        auto long_task = make(body);
+        long_task->ids.resize(2200);
+        long_task->meta[0] = int(long_task->ids.size());
+        assert(lazy.enqueue(long_task));
+        assert(lazy.tick(false) && lazy.pending() == 1);
+        idle();
+        assert(lazy.tick(false) && counts->releases == 1);
+        assert(long_task->done.get_future().get() == 200);
+        idle();
+        assert(lazy.tick(false) && counts->releases == 2);
+        counts->fail_restore = true;
+        auto bad = make(body);
+        assert(lazy.enqueue(bad) && lazy.tick(false));
+        assert(!lazy.healthy() && !lazy.pending() && bad->done.get_future().get() == 503);
+        trace.clear();
+    }
+    // Simulate a stalled restore without timing the loader or depending on CUDA.
+    for (int scenario = 0; scenario < 3; ++scenario) {
+        std::promise<void> entered, resume;
+        auto gate = resume.get_future().share();
+        auto mock = std::make_unique<MockHead>();
+        auto* counts = mock.get();
+        mock->on_restore = [&]{ entered.set_value(); gate.wait(); };
+        mock->fail_restore = scenario == 1;
+        bool admitted = false;
+        auto job = make(body);
+        auto completion = job->done.get_future();
+        {
+            joint::Lane cold(std::move(mock), std::chrono::milliseconds(1), true,
+                             [&]{ return admitted; });
+            std::this_thread::sleep_for(std::chrono::milliseconds(4));
+            assert(cold.tick(false));
+            auto denied = make(body);
+            assert(cold.enqueue(denied) && cold.tick(false));
+            assert(denied->done.get_future().get() == 503 && counts->restores == 0);
+            assert(cold.healthy() && std::string(cold.residency()) == "released");
+            admitted = true;
+            auto cancelled = make(body);
+            assert(cold.enqueue(cancelled));
+            assert(!cold.tick(true, true) && counts->restores == 0);
+            assert(cold.tick(true, false));
+            entered.get_future().wait();
+            cancelled->cancelled = true;
+            assert(!cold.tick(true) && !cold.runnable());
+            assert(cancelled->done.get_future().get() == 504 && !cold.pending());
+            assert(cold.enqueue(job) && !cold.tick(false) && !cold.runnable());
+            assert(std::string(cold.residency()) == "restoring");
+            resume.set_value();
+            if (scenario != 2) {
+                for (int i = 0; i < 1000 && cold.pending(); ++i) {
+                    cold.tick(false);
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                }
+                assert(!cold.pending() && counts->restores == 1);
+                assert(cold.healthy() == (scenario == 0));
+            }
+        } // scenario 2: shutdown joins the loader and fails remaining jobs
+        assert(completion.get() == (scenario == 0 ? 200 : 503));
+        trace.clear();
+    }
     Chat chat;
     SchedulerConfig cfg;
     cfg.pin_pcores = false;
