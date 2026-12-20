@@ -4,7 +4,9 @@
 
 #include "qwen4_config.h"
 #include "qwen4_tokenizer.h"
+#include "qwen4_bpe.h"
 #include "dflash2.h"
+#include "core/batch_cases.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -220,6 +222,7 @@ static void print_usage(const char* prog) {
         "Usage: %s --model <path.q4gb10> [options]\n"
         "Options:\n"
         "  --model <path>           Path to Q4GB10 v1 model file (required)\n"
+        "  --tokenizer-dir <dir>    Tokenizer directory (optional, for prompt strings / logprob text)\n"
         "  --ple-dir <dir>          HF safetensors directory for external PLE shards\n"
         "  --ple-fp8-file <path>    Pre-baked PLEFP8 binary file (skips BF16 shards & GPU quant)\n"
         "  --ple-disk               Stream FP8 PLE rows on demand from --ple-fp8-file (-20.5 GiB UMA)\n"
@@ -234,6 +237,7 @@ static void print_usage(const char* prog) {
         "  --gdn-state-bf16         Store GDN recurrent state S in BF16 (FP32 math in registers, 2x less state traffic/RAM)\n"
         "  --batch <B>              Number of concurrent sessions (1..32, default: 1)\n"
         "  --batch-prompts-file <p> JSON (bench/prompts.json) or line-separated prompts file for --batch\n"
+        "  --batch-cases <json>     Load weights once and run multi-case JSON manifest sequentially with full state resets\n"
         "  --bench-reps <R>         Warm benchmark repetitions inside one model load (default: 1)\n"
         "  --token-ids <csv>        Comma/space-separated input token IDs\n"
         "  --token-ids-file <path>  File containing input token IDs\n"
@@ -287,11 +291,13 @@ static void print_usage(const char* prog) {
 
 int main(int argc, char** argv) {
     std::string model_path;
+    std::string tokenizer_dir;
     std::string ple_dir;
     std::string save_ple_fp8_path;
     std::string token_ids_str;
     std::string token_ids_file;
     std::string batch_prompts_file;
+    std::string batch_cases_path;
     std::string eval_positions_str;
     std::string dump_logits_path;
     std::string dump_logprobs_path;
@@ -322,6 +328,8 @@ int main(int argc, char** argv) {
         };
         if (strcmp(a, "--model") == 0) {
             model_path = need(a);
+        } else if (strcmp(a, "--tokenizer-dir") == 0 || strcmp(a, "--tokenizer") == 0) {
+            tokenizer_dir = need(a);
         } else if (strcmp(a, "--ple-dir") == 0) {
             ple_dir = need(a);
         } else if (strcmp(a, "--ple-fp8-file") == 0) {
@@ -357,6 +365,8 @@ int main(int argc, char** argv) {
             opts.max_batch = batch_size;
         } else if (strcmp(a, "--batch-prompts-file") == 0) {
             batch_prompts_file = need(a);
+        } else if (strcmp(a, "--batch-cases") == 0) {
+            batch_cases_path = need(a);
         } else if (strcmp(a, "--bench-reps") == 0) {
             bench_reps = std::max(1u, (uint32_t)strtoul(need(a), nullptr, 10));
         } else if (strcmp(a, "--token-ids") == 0) {
@@ -522,7 +532,72 @@ int main(int argc, char** argv) {
     std::vector<std::vector<int32_t>> batch_prompts;
     std::vector<std::vector<int32_t>> dump_sequences;
     const bool dump_taps_mode = !dump_dflash2_taps_path.empty();
-    if (!batch_prompts_file.empty()) {
+    const bool batch_cases_mode = !batch_cases_path.empty();
+    sparkles::BatchCasesManifest batch_manifest{};
+    sparkles::Qwen4Tokenizer qwen_tok;
+    bool qwen_tok_loaded = false;
+
+    auto try_load_qwen_tokenizer = [&]() {
+        if (qwen_tok_loaded) return;
+        std::vector<std::string> cand_dirs;
+        if (!tokenizer_dir.empty()) cand_dirs.push_back(tokenizer_dir);
+        if (!ple_dir.empty()) cand_dirs.push_back(ple_dir);
+        cand_dirs.push_back(model_path);
+        const size_t slash = model_path.find_last_of('/');
+        if (slash != std::string::npos && slash > 0u) {
+            cand_dirs.push_back(model_path.substr(0u, slash));
+        }
+        for (const auto& d : cand_dirs) {
+            if (!d.empty() && qwen_tok.load(d)) {
+                qwen_tok_loaded = true;
+                break;
+            }
+        }
+    };
+
+    if (batch_cases_mode) {
+        if (batch_size > 1u) {
+            fprintf(stderr, "Error: --batch-cases requires --batch 1\n");
+            return 1;
+        }
+        if (dump_taps_mode) {
+            fprintf(stderr, "Error: --batch-cases cannot be combined with --dump-dflash2-taps\n");
+            return 1;
+        }
+        std::string merr;
+        if (!sparkles::load_batch_cases_manifest(batch_cases_path, batch_manifest, &merr)) {
+            fprintf(stderr, "Error: %s\n", merr.c_str());
+            return 1;
+        }
+        try_load_qwen_tokenizer();
+        for (size_t ci = 0u; ci < batch_manifest.cases.size(); ++ci) {
+            auto& c = batch_manifest.cases[ci];
+            if (!c.has_token_ids) {
+                if (!qwen_tok_loaded) {
+                    fprintf(stderr,
+                            "Error: cases[%zu] ('%s') uses 'prompt' without 'token_ids', "
+                            "but Qwen4 tokenizer could not be loaded (pass --tokenizer-dir <dir>)\n",
+                            ci, c.name.c_str());
+                    return 1;
+                }
+                if (c.raw_prompt) {
+                    c.token_ids = qwen_tok.encode(c.prompt, /*allow_special=*/true);
+                } else {
+                    sparkles::ChatMessage user_msg{};
+                    user_msg.role = "user";
+                    user_msg.content = c.prompt;
+                    c.token_ids = qwen_tok.apply_chat_template({user_msg}).token_ids;
+                }
+                if (c.token_ids.empty()) {
+                    fprintf(stderr, "Error: cases[%zu] ('%s') prompt produced zero tokens\n",
+                            ci, c.name.c_str());
+                    return 1;
+                }
+                c.has_token_ids = true;
+            }
+        }
+        prompt_tokens = batch_manifest.cases[0].token_ids;
+    } else if (!batch_prompts_file.empty()) {
         std::vector<std::vector<int32_t>> loaded;
         if (!load_batch_prompts_file(batch_prompts_file.c_str(), loaded) || loaded.empty()) {
             fprintf(stderr, "Failed to read prompts from %s\n", batch_prompts_file.c_str());
@@ -559,7 +634,7 @@ int main(int argc, char** argv) {
             batch_prompts.assign(batch_size, prompt_tokens);
         }
     } else {
-        fprintf(stderr, "Error: specify --token-ids, --token-ids-file, or --batch-prompts-file\n");
+        fprintf(stderr, "Error: specify --token-ids, --token-ids-file, --batch-prompts-file, or --batch-cases\n");
         return 1;
     }
 
@@ -583,7 +658,17 @@ int main(int argc, char** argv) {
 
     size_t max_prompt_len = prompt_tokens.size();
     size_t total_batch_prompt_tokens = 0u;
-    if (dump_taps_mode) {
+    if (batch_cases_mode) {
+        size_t max_case_ctx = 0u;
+        for (const auto& c : batch_manifest.cases) {
+            const uint32_t c_max_tok = c.prefill_only ? 0u : (c.has_max_tokens ? c.max_tokens : max_tokens);
+            max_prompt_len = std::max(max_prompt_len, c.token_ids.size());
+            max_case_ctx = std::max(max_case_ctx, c.token_ids.size() + (size_t)c_max_tok);
+        }
+        if (max_case_ctx > opts.max_ctx) {
+            opts.max_ctx = (uint32_t)(max_case_ctx + 64u);
+        }
+    } else if (dump_taps_mode) {
         for (const auto& ds : dump_sequences) {
             max_prompt_len = std::max(max_prompt_len, ds.size());
         }
@@ -664,6 +749,159 @@ int main(int argc, char** argv) {
     if (!eng) {
         fprintf(stderr, "Failed to load model %s\n", model_path.c_str());
         return 1;
+    }
+
+    if (batch_cases_mode) {
+        const Qwen4CaseRuntimeState base_state = qwen4_engine_get_case_runtime_state(eng);
+        const uint32_t V = qwen4_engine_config(eng).vocab_size;
+        std::vector<sparkles::BatchCaseResult> case_results;
+        case_results.reserve(batch_manifest.cases.size());
+
+        printf("load_s: %.4f\n", load_s);
+        for (size_t ci = 0u; ci < batch_manifest.cases.size(); ++ci) {
+            const auto& c = batch_manifest.cases[ci];
+            Qwen4CaseRuntimeState cs = base_state;
+            if (c.has_temp) {
+                cs.temperature = c.temp;
+                if (!c.has_greedy) cs.greedy = (c.temp <= 0.0f);
+            }
+            if (c.has_greedy) {
+                cs.greedy = c.greedy;
+                if (c.greedy) cs.temperature = 0.0f;
+            }
+            if (c.has_top_p) cs.top_p = c.top_p;
+            if (c.has_top_k) cs.top_k = c.top_k;
+            if (c.has_min_p) cs.min_p = c.min_p;
+            if (c.has_seed)  cs.seed  = c.seed;
+            if (c.has_no_mtp && c.no_mtp) {
+                cs.mtp_depth = 0u;
+            } else if (c.has_mtp_depth && c.mtp_depth >= 0) {
+                cs.mtp_depth = (uint32_t)c.mtp_depth;
+            }
+            if (c.has_no_dflash) cs.allow_dflash2 = !c.no_dflash;
+            if (c.has_no_suffix) cs.allow_suffix  = !c.no_suffix && base_state.allow_suffix;
+
+            qwen4_engine_set_case_runtime_state(eng, cs);
+            qwen4_engine_reset(eng);
+
+            const uint32_t case_max_tok = c.prefill_only ? 0u : (c.has_max_tokens ? c.max_tokens : max_tokens);
+            const uint32_t case_lp_k    = c.has_logprobs_top_k ? c.logprobs_top_k : logprobs_top_k;
+            const bool want_lp          = !c.dump_logprobs.empty();
+            const std::string tmp_logits = want_lp ? (c.dump_logprobs + ".logits.tmp") : std::string();
+
+            std::vector<int32_t> case_out;
+            Qwen4BenchStats cstats{};
+            const auto t_wall0 = std::chrono::steady_clock::now();
+            bool case_ok = qwen4_engine_generate(
+                eng,
+                c.token_ids,
+                case_max_tok,
+                case_out,
+                &cstats,
+                want_lp ? tmp_logits.c_str() : nullptr,
+                want_lp,
+                nullptr);
+
+            if (case_ok && want_lp) {
+                std::vector<LogprobStepRecord> lp_steps;
+                if (!case_out.empty()) {
+                    FILE* lf = fopen(tmp_logits.c_str(), "rb");
+                    if (!lf) {
+                        fprintf(stderr, "Failed to read dumped logits for case '%s' from %s\n",
+                                c.name.c_str(), tmp_logits.c_str());
+                        case_ok = false;
+                    } else {
+                        std::vector<float> row(V);
+                        lp_steps.reserve(case_out.size());
+                        for (size_t step = 0u; step < case_out.size(); ++step) {
+                            if (fread(row.data(), sizeof(float), V, lf) != V) {
+                                fprintf(stderr, "Short read on logits file for case '%s' at step %zu\n",
+                                        c.name.c_str(), step);
+                                case_ok = false;
+                                break;
+                            }
+                            lp_steps.push_back(compute_step_logprobs(
+                                (uint32_t)step, row.data(), V, case_out[step], case_lp_k));
+                        }
+                        fclose(lf);
+                    }
+                }
+                std::remove(tmp_logits.c_str());
+                if (case_ok) {
+                    const std::string gen_text = qwen_tok_loaded
+                        ? qwen_tok.decode(case_out, /*skip_special=*/false)
+                        : std::string();
+                    if (!write_logprobs_json(
+                            c.dump_logprobs.c_str(),
+                            "qwen4",
+                            case_lp_k,
+                            c.token_ids,
+                            case_out,
+                            gen_text,
+                            lp_steps)) {
+                        fprintf(stderr, "Failed to write dump_logprobs JSON for case '%s' to %s\n",
+                                c.name.c_str(), c.dump_logprobs.c_str());
+                        case_ok = false;
+                    }
+                }
+            } else if (want_lp) {
+                std::remove(tmp_logits.c_str());
+            }
+
+            if (case_ok && !c.dump_tokens.empty()) {
+                FILE* tf = fopen(c.dump_tokens.c_str(), "w");
+                if (!tf) {
+                    fprintf(stderr, "Failed to open dump_tokens file for case '%s': %s\n",
+                            c.name.c_str(), c.dump_tokens.c_str());
+                    case_ok = false;
+                } else {
+                    for (size_t i = 0u; i < case_out.size(); ++i) {
+                        fprintf(tf, "%s%d", i ? " " : "", case_out[i]);
+                    }
+                    if (!case_out.empty()) fprintf(tf, "\n");
+                    fclose(tf);
+                }
+            }
+
+            qwen4_engine_set_case_runtime_state(eng, base_state);
+            const double wall_ms = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - t_wall0).count();
+
+            if (!case_ok) {
+                fprintf(stderr, "Batch case %zu ('%s') failed\n", ci, c.name.c_str());
+                qwen4_engine_free(eng);
+                return 1;
+            }
+
+            sparkles::BatchCaseResult res{};
+            res.name          = c.name;
+            res.prompt_tokens = (uint32_t)c.token_ids.size();
+            res.gen_tokens    = (uint32_t)case_out.size();
+            res.prefill_ms    = cstats.prefill_ms;
+            res.prefill_tok_s = (cstats.prefill_ms > 0.0)
+                ? (1000.0 * (double)cstats.prefill_tokens / cstats.prefill_ms) : 0.0;
+            res.decode_ms     = cstats.decode_ms;
+            res.decode_tok_s  = (cstats.decode_ms > 0.0)
+                ? (1000.0 * (double)cstats.decode_tokens / cstats.decode_ms) : 0.0;
+            res.wall_ms       = wall_ms;
+            res.tokens        = std::move(case_out);
+            printf("case[%zu] %s: prompt=%u gen=%u prefill=%.2fms (%.1f tok/s) decode=%.2fms (%.1f tok/s) wall=%.2fms\n",
+                   ci, res.name.c_str(), res.prompt_tokens, res.gen_tokens,
+                   res.prefill_ms, res.prefill_tok_s, res.decode_ms, res.decode_tok_s, res.wall_ms);
+            case_results.push_back(std::move(res));
+        }
+
+        const std::string summary_path = !batch_manifest.summary_out.empty()
+            ? batch_manifest.summary_out : bench_json_path;
+        if (!summary_path.empty()) {
+            if (!sparkles::write_batch_cases_summary_json(summary_path, "qwen4", load_s, case_results)) {
+                fprintf(stderr, "Failed to write batch-cases summary JSON to %s\n", summary_path.c_str());
+                qwen4_engine_free(eng);
+                return 1;
+            }
+        }
+        qwen4_engine_free(eng);
+        return 0;
     }
 
     if (dump_taps_mode) {

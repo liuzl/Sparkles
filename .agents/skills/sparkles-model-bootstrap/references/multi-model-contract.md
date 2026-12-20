@@ -1,6 +1,6 @@
 # Multi-model plugin contract
 
-Sparkles keeps zero generic abstractions on the CUDA hot path. Each model owns its compile-time specialized kernels, memory layout, CUDA Graphs, and speculative drafter inside `src/models/<slug>/`. The shared serving shell (`src/sparkles_scheduler.{h,cpp}`, `src/sparkles_server.cpp`) compiles with `-Isrc` only and never includes any model header. See [../../../../docs/MULTI_MODEL_ARCHITECTURE.md](../../../../docs/MULTI_MODEL_ARCHITECTURE.md) for the full design.
+Sparkles keeps zero generic abstractions on the CUDA hot path. Each model owns its compile-time specialized kernels, memory layout, CUDA Graphs, and speculative drafter inside `src/models/<slug>/`. The shared serving shell (`src/sparkles_scheduler.{h,cpp}`, `src/sparkles_server.cpp`) compiles with `-Isrc` only and never includes any model header. See [../../../../docs/ARCHITECTURE.md](../../../../docs/ARCHITECTURE.md) for the full design.
 
 ## 1. Lean directory layout (`src/models/<slug>/`)
 
@@ -55,6 +55,7 @@ Implement `arch_name()`, `default_model_name()`, `can_load_model()` (for `--arch
 |---|---|
 | `--model <path>` | Model checkpoint file or directory |
 | `--token-ids <csv>` and `--token-ids-file <path>` | Deterministic token ID input (bypasses tokenizer drift during math bringup) |
+| `--batch-cases <json>` | Load weights and warm up once, then run all cases in a JSON manifest sequentially with full per-case state resets (KV/VMM, recurrent SSM/conv, drafter KV/controllers, `SuffixIndex`, RNG seed) |
 | `--max-tokens <N>`, `--max-ctx <N>`, `--prefill-chunk <N>` | Generation and context bounds |
 | `--greedy` and `--temperature <T>` | Deterministic argmax versus stochastic sampling |
 | `--dump-tokens <path>` | Write generated token IDs for parity checks |
@@ -62,6 +63,37 @@ Implement `arch_name()`, `default_model_name()`, `can_load_model()` (for `--arch
 | `--eval-positions <csv> --dump-logits <bin>` | Dump FP32 logits at selected prompt positions for HF oracle KL calculation |
 | `--debug-layers` | Emit per-layer hidden-state statistics and MoE router probes for `FP32_exact` debugging |
 | `--bench-json <path>` | Emit structured timing, throughput, and memory telemetry |
+
+### `--batch-cases <json>` manifest schema
+
+Parsed via `src/core/batch_cases.h` (built on `src/sparkles_json.h`, zero external dependencies). Each case starts from a full clean state reset so outputs match a fresh cold process bit-for-bit, applies per-case overrides, and restores defaults before the next case:
+
+```json
+{
+  "summary_out": "/optional/path/summary.json",
+  "cases": [
+    {
+      "name": "factual_prose",
+      "token_ids": [1, 2, 3],
+      "max_tokens": 32,
+      "greedy": true,
+      "temp": 0.0,
+      "top_p": 1.0,
+      "top_k": 0,
+      "min_p": 0.0,
+      "seed": 42,
+      "logprobs_top_k": 20,
+      "dump_logprobs": "/tmp/case0.json",
+      "dump_tokens": "/tmp/case0.txt",
+      "prefill_only": false,
+      "no_mtp": false,
+      "mtp_depth": -1
+    }
+  ]
+}
+```
+
+Each case must specify `token_ids` (or optional `prompt` string tokenized via the engine's tokenizer). Optional runtime-toggleable speculation keys (`no_mtp`, `mtp_depth`, `no_dflash`, `no_dspark`, `no_suffix`) override speculation depth or disable drafters without reloading weights. When `summary_out` is set, the engine writes top-level `arch`, `load_s`, and per-case `name`, `prompt_tokens`, `gen_tokens`, `prefill_ms`, `prefill_tok_s`, `decode_ms`, `decode_tok_s`, `wall_ms`, and `tokens`.
 
 ## 4. Build, registry, and test registration points
 

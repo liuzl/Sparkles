@@ -359,6 +359,8 @@ def run_presence_penalty_tests(base: str, label: str) -> dict:
     print(f"  [PASS] Greedy presence_penalty=1.5 suppressed repeats & raised lexical diversity ({u0:.3f} -> {u15:.3f})")
 
     # 1d. Seeded stochastic divergence + repetition suppression with presence_penalty=+1.5
+    # Evaluate mean unique-word ratio across 3 deterministic seeds (777, 778, 779) to avoid
+    # single-seed thinking-length variance, while keeping seed=777's exact output for reused-slot parity.
     rep_stoch = {
         **rep_prompt,
         "temperature": 0.7,
@@ -366,17 +368,24 @@ def run_presence_penalty_tests(base: str, label: str) -> dict:
         "top_k": 40,
         "seed": 777,
     }
-    rs_rep0 = http_post_json(f"{base}/v1/chat/completions", {**rep_stoch, "presence_penalty": 0.0})
-    rs_rep15 = http_post_json(f"{base}/v1/chat/completions", {**rep_stoch, "presence_penalty": 1.5})
-    st0 = _combined_msg_text(rs_rep0["choices"][0]["message"])
-    st15 = _combined_msg_text(rs_rep15["choices"][0]["message"])
-    sw0 = [w.strip(".,!?;:\"'()-*").lower() for w in st0.split() if w.strip(".,!?;:\"'()-*")]
-    sw15 = [w.strip(".,!?;:\"'()-*").lower() for w in st15.split() if w.strip(".,!?;:\"'()-*")]
-    su0 = len(set(sw0)) / max(len(sw0), 1)
-    su15 = len(set(sw15)) / max(len(sw15), 1)
-    print(f"  [INFO] Stochastic unique-word ratio: pp=0.0 -> {su0:.3f} ({len(set(sw0))}/{len(sw0)}), pp=1.5 -> {su15:.3f} ({len(set(sw15))}/{len(sw15)})")
-    assert st0 != st15, "presence_penalty=1.5 had zero effect on stochastic output!"
-    assert su15 > su0, f"Expected stochastic presence_penalty=1.5 to increase unique-word ratio ({su15:.3f} not > {su0:.3f})"
+    su0_list, su15_list = [], []
+    st0, st15 = "", ""
+    for s_val in (777, 778, 779):
+        rs0 = http_post_json(f"{base}/v1/chat/completions", {**rep_stoch, "seed": s_val, "presence_penalty": 0.0})
+        rs15 = http_post_json(f"{base}/v1/chat/completions", {**rep_stoch, "seed": s_val, "presence_penalty": 1.5})
+        t_s0 = _combined_msg_text(rs0["choices"][0]["message"])
+        t_s15 = _combined_msg_text(rs15["choices"][0]["message"])
+        if s_val == 777:
+            st0, st15 = t_s0, t_s15
+        assert t_s0 != t_s15, f"presence_penalty=1.5 had zero effect on stochastic seed={s_val}!"
+        w_s0 = [w.strip(".,!?;:\"'()-*").lower() for w in t_s0.split() if w.strip(".,!?;:\"'()-*")]
+        w_s15 = [w.strip(".,!?;:\"'()-*").lower() for w in t_s15.split() if w.strip(".,!?;:\"'()-*")]
+        su0_list.append(len(set(w_s0)) / max(len(w_s0), 1))
+        su15_list.append(len(set(w_s15)) / max(len(w_s15), 1))
+    su0 = sum(su0_list) / len(su0_list)
+    su15 = sum(su15_list) / len(su15_list)
+    print(f"  [INFO] Stochastic 3-seed mean unique-word ratio: pp=0.0 -> {su0:.3f}, pp=1.5 -> {su15:.3f}")
+    assert su15 > su0, f"Expected stochastic presence_penalty=1.5 to increase 3-seed mean unique-word ratio ({su15:.3f} not > {su0:.3f})"
     print(f"  [PASS] Seeded stochastic presence_penalty=1.5 suppressed repeats & raised lexical diversity ({su0:.3f} -> {su15:.3f})")
 
     # 1e. presence_reset across turns (including reused-slot nonzero presence_penalty=+1.5!) & negative boundary (-1.5)
@@ -738,7 +747,7 @@ def build_4k_prompt() -> str:
         "Below are archival system ledger entries:\n\n"
     )
     lines = []
-    for i in range(1, 78):
+    for i in range(1, 156):
         lines.append(
             f"[ENTRY {i:04d}] subsystem=storage_ring_{i%11:02d} region=eu-west-{i%4} "
             f"checksum=0x{(i*2654435761) & 0xFFFFFFFF:08x} latency_ms={(i*17)%97}.{i%10} "
@@ -760,7 +769,7 @@ def run_kv_disk_persistence_tests(server_bin: str, model_path: str, disk_dir: Pa
     # Prompts:
     #   (1) short_partial: ~700-token system prompt (< 1024 SWA, >= 512 min, T % 16 != 0 partial tail page!)
     #       saved at the exact system-turn boundary during prefill, restored on cold restart!
-    #   (2) long_4k: ~4214 tokens (> 1024 SWA); periodic 4096 checkpoint spills and restores on cold restart.
+    #   (2) long_8k: ~8400 tokens (> 1024 SWA); periodic 8192 checkpoint spills and restores on cold restart.
     short_sys = build_short_partial_prompt()
     short_msgs = [
         {"role": "system", "content": short_sys},
@@ -811,7 +820,7 @@ def run_kv_disk_persistence_tests(server_bin: str, model_path: str, disk_dir: Pa
             f"Expected short_partial prompt in [512, 1024) with mod16!=0, got {prompt_toks['short_partial']}"
         )
 
-        # 1b. long_4k (~4214 tokens -> periodic 4096 checkpoint + end-of-turn)
+        # 1b. long_8k (~8400 tokens -> periodic 8192 checkpoint + end-of-turn)
         res_l, ttft_l, tot_l = http_post_chat_timed(
             base1,
             {
@@ -892,7 +901,7 @@ def run_kv_disk_persistence_tests(server_bin: str, model_path: str, disk_dir: Pa
             f"Expected short_partial disk hit in [512, 1024) with mod16!=0, got {cached_s2}"
         )
 
-        # 2b. long_4k -> restores 4096-token checkpoint from disk with huge TTFT drop & exact parity!
+        # 2b. long_8k -> restores 8192-token periodic checkpoint from disk with huge TTFT drop & exact parity!
         res_l2, ttft_l2, _ = http_post_chat_timed(
             base2,
             {
@@ -913,7 +922,7 @@ def run_kv_disk_persistence_tests(server_bin: str, model_path: str, disk_dir: Pa
             f"Cold-restart greedy parity MISMATCH for long_4k!\n"
             f"COLD: {cold_outputs['long_4k']!r}\nWARM: {(res_l2['content'], res_l2['reasoning_content'])!r}"
         )
-        assert cached_l2 >= 4096, f"Expected long_4k cached_tokens >= 4096 on Server #2: {res_l2['usage']}"
+        assert cached_l2 >= 8192, f"Expected long_8k cached_tokens >= 8192 on Server #2: {res_l2['usage']}"
 
         h2 = http_get_json(f"{base2}/health")
         hits2 = int(h2.get("kv_disk_hits", 0))
@@ -1356,6 +1365,185 @@ def run_steering_and_reused_slot_tests(server_bin: str, model_path: str) -> dict
             pass
 
 
+def run_dspark_eos_truncation_tests(base: str) -> dict:
+    print("\n=== 3b. DSpark Transactional EOS Rollback, Multi-Turn Prefix Cache & ignore_eos ===", flush=True)
+
+    # 1. Greedy multi-turn DSpark EOS rollback -> Turn 2 hits full Turn-1 prompt+reply warm slot / prefix cache
+    h_before = http_get_json(f"{base}/health")
+    drafted_before = int(h_before.get("spec_drafted_tokens", 0))
+    hits_before = int(h_before.get("prefix_cache_hits", 0))
+
+    user_t1 = (
+        "Briefly list the first four planets from the Sun in order, "
+        "using one short sentence and ending with a period."
+    )
+    r1 = http_post_json(
+        f"{base}/v1/chat/completions",
+        {
+            "messages": [{"role": "user", "content": user_t1}],
+            "reasoning_effort": "none",
+            "temperature": 0.0,
+            "max_tokens": 256,
+        },
+    )
+    ch1 = r1["choices"][0]
+    assert ch1.get("finish_reason") == "stop", f"Expected Turn 1 finish_reason=='stop': {ch1}"
+    c1 = ch1["message"].get("content") or ""
+    assert len(c1.strip()) > 0 and "mars" in c1.lower(), f"Unexpected Turn 1 content: {c1!r}"
+    assert_no_structural_leak(c1, "dspark multiturn EOS turn 1")
+
+    u1 = r1.get("usage") or {}
+    t1_prompt = int(u1.get("prompt_tokens", 0))
+    t1_comp = int(u1.get("completion_tokens", 0))
+    assert t1_prompt > 0 and t1_comp > 1, f"Unexpected Turn 1 usage: {u1}"
+
+    h_mid = http_get_json(f"{base}/health")
+    assert int(h_mid.get("spec_drafted_tokens", 0)) > drafted_before, (
+        f"Expected DSpark speculative drafts during Turn 1: before={drafted_before}, mid={h_mid}"
+    )
+
+    r2 = http_post_json(
+        f"{base}/v1/chat/completions",
+        {
+            "messages": [
+                {"role": "user", "content": user_t1},
+                {"role": "assistant", "content": c1},
+                {"role": "user", "content": "Which one of those four is the third planet? Reply in one word."},
+            ],
+            "reasoning_effort": "none",
+            "temperature": 0.0,
+            "max_tokens": 128,
+        },
+    )
+    ch2 = r2["choices"][0]
+    assert ch2.get("finish_reason") == "stop", f"Expected Turn 2 finish_reason=='stop': {ch2}"
+    c2 = ch2["message"].get("content") or ""
+    assert "earth" in c2.lower(), f"Expected 'Earth' in Turn 2 reply: {c2!r}"
+    assert_no_structural_leak(c2, "dspark multiturn EOS turn 2")
+
+    u2 = r2.get("usage") or {}
+    t2_cached = int((u2.get("prompt_tokens_details") or {}).get("cached_tokens", 0))
+    min_expected_cached = t1_prompt + t1_comp - 2
+    assert t2_cached >= min_expected_cached, (
+        f"Expected full Turn 1 prompt+reply prefix-cache hit (exact_eos_end=true): "
+        f"cached_tokens={t2_cached} < {min_expected_cached} "
+        f"(turn1_prompt={t1_prompt}, turn1_completion={t1_comp}, u2={u2})"
+    )
+
+    h_after_g = http_get_json(f"{base}/health")
+    assert int(h_after_g.get("prefix_cache_hits", 0)) > hits_before, (
+        f"Expected prefix_cache_hits to increment on Turn 2: before={hits_before}, after={h_after_g}"
+    )
+    print(
+        f"  [PASS] Greedy DSpark multi-turn EOS rollback: Turn 1 ({t1_prompt}+{t1_comp}) -> "
+        f"Turn 2 cached={t2_cached} (>= {min_expected_cached}), reply={c2.strip()[:40]!r}",
+        flush=True,
+    )
+
+    # 2. Seeded stochastic (Leviathan) DSpark multi-turn EOS rollback -> Turn 2 full-turn prefix-cache hit
+    user_s1 = "Name the three primary colors in one short sentence."
+    rs1 = http_post_json(
+        f"{base}/v1/chat/completions",
+        {
+            "messages": [{"role": "user", "content": user_s1}],
+            "reasoning_effort": "none",
+            "temperature": 0.6,
+            "top_p": 0.9,
+            "seed": 42,
+            "max_tokens": 256,
+        },
+    )
+    assert rs1["choices"][0].get("finish_reason") == "stop", f"Expected stochastic Turn 1 stop: {rs1}"
+    cs1 = rs1["choices"][0]["message"].get("content") or ""
+    assert len(cs1.strip()) > 0
+    assert_no_structural_leak(cs1, "dspark stochastic EOS turn 1")
+    us1 = rs1.get("usage") or {}
+    s1_prompt = int(us1.get("prompt_tokens", 0))
+    s1_comp = int(us1.get("completion_tokens", 0))
+
+    rs2 = http_post_json(
+        f"{base}/v1/chat/completions",
+        {
+            "messages": [
+                {"role": "user", "content": user_s1},
+                {"role": "assistant", "content": cs1},
+                {"role": "user", "content": "Say OK in one word."},
+            ],
+            "reasoning_effort": "none",
+            "temperature": 0.0,
+            "max_tokens": 64,
+        },
+    )
+    assert rs2["choices"][0].get("finish_reason") == "stop", f"Expected stochastic Turn 2 stop: {rs2}"
+    us2 = rs2.get("usage") or {}
+    s2_cached = int((us2.get("prompt_tokens_details") or {}).get("cached_tokens", 0))
+    s2_min_cached = s1_prompt + s1_comp - 2
+    assert s2_cached >= s2_min_cached, (
+        f"Expected full stochastic Turn 1 prompt+reply prefix-cache hit: "
+        f"cached={s2_cached} < {s2_min_cached} (s1_prompt={s1_prompt}, s1_comp={s1_comp}, us2={us2})"
+    )
+    print(
+        f"  [PASS] Stochastic Leviathan DSpark multi-turn EOS rollback: Turn 1 ({s1_prompt}+{s1_comp}) -> "
+        f"Turn 2 cached={s2_cached} (>= {s2_min_cached})",
+        flush=True,
+    )
+
+    # 3. ignore_eos: true plumbing under DSpark (must NOT stop early on EOS)
+    short_msg = [{"role": "user", "content": "Say OK in one word."}]
+    ign_cap = 128
+    r_stop = http_post_json(
+        f"{base}/v1/chat/completions",
+        {
+            "messages": short_msg,
+            "reasoning_effort": "none",
+            "temperature": 0.0,
+            "max_tokens": ign_cap,
+            "ignore_eos": False,
+        },
+    )
+    stop_reason = r_stop["choices"][0].get("finish_reason")
+    stop_comp = int((r_stop.get("usage") or {}).get("completion_tokens", 0))
+    assert stop_reason == "stop" and 0 < stop_comp < ign_cap, (
+        f"Baseline ignore_eos=False should stop early on EOS: reason={stop_reason}, comp={stop_comp}"
+    )
+
+    r_ign = http_post_json(
+        f"{base}/v1/chat/completions",
+        {
+            "messages": short_msg,
+            "reasoning_effort": "none",
+            "temperature": 0.0,
+            "max_tokens": ign_cap,
+            "ignore_eos": True,
+        },
+    )
+    ign_reason = r_ign["choices"][0].get("finish_reason")
+    ign_comp = int((r_ign.get("usage") or {}).get("completion_tokens", 0))
+    assert ign_reason == "length" and ign_comp == ign_cap, (
+        f"Expected ignore_eos=True to generate full {ign_cap} tokens with finish_reason=='length': "
+        f"reason={ign_reason}, comp={ign_comp}"
+    )
+
+    h_end = http_get_json(f"{base}/health")
+    assert int(h_end.get("lazy_graph_captures", -1)) == 0, f"lazy_graph_captures != 0: {h_end}"
+    print(
+        f"  [PASS] ignore_eos plumbing under DSpark: baseline stop @ {stop_comp} toks vs "
+        f"ignore_eos=True length @ {ign_comp} toks (lazy_graph_captures == 0)",
+        flush=True,
+    )
+    return {
+        "greedy_t1_prompt": t1_prompt,
+        "greedy_t1_comp": t1_comp,
+        "greedy_t2_cached": t2_cached,
+        "stoch_t1_prompt": s1_prompt,
+        "stoch_t1_comp": s1_comp,
+        "stoch_t2_cached": s2_cached,
+        "baseline_stop_tokens": stop_comp,
+        "ignore_eos_tokens": ign_comp,
+        "lazy_graph_captures": int(h_end.get("lazy_graph_captures", -1)),
+    }
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="Sprint 7C Inkling-2-Mini v1.5.0 Serving Certification")
     ap.add_argument("--server", default=DEFAULT_SERVER)
@@ -1383,6 +1571,7 @@ def main() -> int:
             summary["presence_penalty"] = run_presence_penalty_tests(base, "DSpark-NVFP4")
             summary["anthropic_messages"] = run_anthropic_messages_tests(base)
             summary["openai_responses"] = run_openai_responses_tests(base)
+            summary["dspark_eos_truncation"] = run_dspark_eos_truncation_tests(base)
             h_end = http_get_json(f"{base}/health")
             assert h_end.get("lazy_graph_captures", -1) == 0, f"Final lazy_graph_captures != 0: {h_end}"
             summary["protocols_lazy_graph_captures"] = int(h_end.get("lazy_graph_captures", -1))

@@ -4816,6 +4816,7 @@ static __global__ void batch_mtp_init_cycle_kernel(
     st->vtoks[B + s]  = tok;
     st->pos0[s]       = p0;
     st->n_acc[s]      = 0u;
+    if (s == 0u) st->ignore_eos_mask = in->ignore_eos_mask;
     bctrl_draft->token_ids[s] = tok;
     bctrl_draft->pos[s]       = (p0 > 0u) ? (p0 - 1u) : 0u;
     bctrl_draft->slot_ids[s]  = s;
@@ -5183,10 +5184,11 @@ static __global__ void batch_mtp_eval_accept_kernel(
 {
     const uint32_t s = threadIdx.x;
     if (s >= B) return;
+    const bool slot_ignore_eos = ((st->ignore_eos_mask >> s) & 1u) != 0u;
     uint32_t acc = 0u;
     for (uint32_t d = 0u; d < kd; ++d) {
         const int32_t pred = st->ver_argmax[d * B + s];
-        if ((eos0 >= 0 && pred == eos0) || (eos1 >= 0 && pred == eos1)) break;
+        if (!slot_ignore_eos && ((eos0 >= 0 && pred == eos0) || (eos1 >= 0 && pred == eos1))) break;
         if (pred != st->vtoks[(d + 1u) * B + s]) break;
         ++acc;
     }

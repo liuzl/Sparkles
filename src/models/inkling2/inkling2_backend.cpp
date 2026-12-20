@@ -43,6 +43,7 @@ public:
         caps_.has_vision           = inkling2_engine_has_vision(eng_);
         caps_.image_token_id       = Inkling2Tokenizer::IMAGE_PLACEHOLDER_ID;
         caps_.vision_spatial_merge = INK2_VIS_MERGE_SIZE;
+        caps_.has_prompt_logprobs  = true;
     }
 
     ~Inkling2Backend() override {
@@ -67,10 +68,13 @@ public:
         f.push_back(HealthField::make_bool("fused_ragged_prefill", true));
         f.push_back(HealthField::make_string("dense_mode",
             inkling2_dense_mode_name(inkling2_engine_dense_mode(eng_))));
+        f.push_back(HealthField::make_bool("q2_lm_head", inkling2_engine_q2_lm_head_enabled(eng_)));
+        f.push_back(HealthField::make_u64("q2_lm_head_fallbacks", inkling2_engine_q2_lm_head_fallbacks(eng_)));
         f.push_back(HealthField::make_string("vision",
             !inkling2_engine_has_vision(eng_) ? "off" :
             (inkling2_engine_vision_is_fp8(eng_) ? "fp8" : "bf16")));
         f.push_back(HealthField::make_bool("dspark", inkling2_engine_has_dspark(eng_)));
+        f.push_back(HealthField::make_bool("leviathan_dspark", inkling2_engine_leviathan_dspark_enabled(eng_)));
         f.push_back(HealthField::make_string("dspark_kv",
             !inkling2_engine_has_dspark(eng_) ? "off" :
             (inkling2_engine_dspark_kv_fp8(eng_) ? "fp8_g32" : "bf16")));
@@ -93,6 +97,11 @@ public:
         f.push_back(HealthField::make_u64("loop_passes", INK2_LOOP_PASSES));
         f.push_back(HealthField::make_bool("suffix_spec", inkling2_engine_use_suffix(eng_)));
         f.push_back(HealthField::make_u64("lazy_graph_captures", inkling2_engine_lazy_graph_captures(eng_)));
+        f.push_back(HealthField::make_bool("vmm_active", inkling2_engine_vmm_active(eng_)));
+        f.push_back(HealthField::make_double("vmm_reserved_mb",
+            (double)inkling2_engine_vmm_reserved_bytes(eng_) / (1024.0 * 1024.0)));
+        f.push_back(HealthField::make_double("vmm_mapped_mb",
+            (double)inkling2_engine_vmm_mapped_bytes(eng_) / (1024.0 * 1024.0)));
         const auto& svecs = inkling2_engine_steering_vectors(eng_);
         if (!svecs.empty()) {
             f.push_back(HealthField::make_u64("steering_num_layers", svecs[0].num_layers));
@@ -206,6 +215,20 @@ public:
             eng_, sess, tokens, T, compute_next_token, sampling, next_token_out, init_spec_slot0);
     }
 
+    bool prefill_chunk_logprobs(uint32_t sess,
+                                const int32_t* tokens,
+                                uint32_t T,
+                                const int32_t* target_next_tokens,
+                                float* out_logprobs,
+                                bool compute_next_token,
+                                const SamplingParams* sampling,
+                                int32_t* next_token_out,
+                                float* out_next_token_logprob = nullptr) override {
+        return inkling2_engine_prefill_chunk_logprobs(
+            eng_, sess, tokens, T, target_next_tokens, out_logprobs,
+            compute_next_token, sampling, next_token_out, out_next_token_logprob);
+    }
+
     bool prefill_chunk_multimodal(uint32_t sess,
                                   const int32_t* tokens,
                                   uint32_t T,
@@ -249,17 +272,30 @@ public:
 
     bool spec_step_slot0(int32_t cur_tok,
                          uint32_t max_emit,
-                         bool /*allow_mtp*/,
+                         bool allow_mtp,
                          bool allow_block_spec,
                          std::vector<int32_t>& emitted_out,
                          uint64_t* out_drafted,
                          uint64_t* out_accepted,
                          const SamplingParams* sampling) override {
+        return spec_step_slot0_ex(cur_tok, max_emit, allow_mtp, allow_block_spec,
+                                  emitted_out, out_drafted, out_accepted, sampling, false);
+    }
+
+    bool spec_step_slot0_ex(int32_t cur_tok,
+                            uint32_t max_emit,
+                            bool /*allow_mtp*/,
+                            bool allow_block_spec,
+                            std::vector<int32_t>& emitted_out,
+                            uint64_t* out_drafted,
+                            uint64_t* out_accepted,
+                            const SamplingParams* sampling,
+                            bool ignore_eos) override {
         int32_t buf[16] = {};
         uint32_t cnt = 0u;
         if (!inkling2_engine_spec_step_slot0(
                 eng_, cur_tok, max_emit, buf, &cnt, out_drafted, out_accepted,
-                sampling, nullptr, nullptr, allow_block_spec)) {
+                sampling, nullptr, nullptr, allow_block_spec, ignore_eos)) {
             return false;
         }
         emitted_out.assign(buf, buf + cnt);
@@ -274,12 +310,42 @@ public:
                          bool allow_block_spec,
                          BatchSpecResult& result,
                          const SamplingParams* sampling_params = nullptr) override {
+        return spec_step_batch_ex(mode, B, slot_ids, input_tokens, max_emit_per_slot,
+                                  allow_block_spec, result, sampling_params, nullptr);
+    }
+
+    bool spec_step_batch_ex(BatchSpecMode mode,
+                            uint32_t B,
+                            const uint32_t* slot_ids,
+                            const int32_t* input_tokens,
+                            const uint32_t* max_emit_per_slot,
+                            bool allow_block_spec,
+                            BatchSpecResult& result,
+                            const SamplingParams* sampling_params = nullptr,
+                            const uint8_t* ignore_eos_mask = nullptr) override {
         if (mode != BatchSpecMode::BLOCK_SPEC) return false;
-        return inkling2_engine_spec_step_batch(
-            eng_, B, slot_ids, input_tokens, max_emit_per_slot, allow_block_spec,
-            result.out_tokens_stride8, result.out_counts,
-            &result.drafted, &result.accepted, &result.ran_block_verify,
-            sampling_params);
+        if (!result.out_tokens_stride8 || !result.out_counts || B == 0u) return false;
+        int32_t stack_tmp8[32u * 8u];
+        std::vector<int32_t> heap_tmp8;
+        int32_t* tmp8 = stack_tmp8;
+        if (B > 32u) {
+            heap_tmp8.resize((size_t)B * 8u, 0);
+            tmp8 = heap_tmp8.data();
+        }
+        if (!inkling2_engine_spec_step_batch(
+                eng_, B, slot_ids, input_tokens, max_emit_per_slot, allow_block_spec,
+                tmp8, result.out_counts,
+                &result.drafted, &result.accepted, &result.ran_block_verify,
+                sampling_params, ignore_eos_mask)) {
+            return false;
+        }
+        for (uint32_t i = 0u; i < B; ++i) {
+            const uint32_t cnt = std::min<uint32_t>(result.out_counts[i], 8u);
+            int32_t* dst = result.out_tokens_stride8 + (size_t)i * BatchSpecResult::MAX_EMIT_PER_SLOT;
+            const int32_t* src = tmp8 + (size_t)i * 8u;
+            for (uint32_t k = 0u; k < cnt; ++k) dst[k] = src[k];
+        }
+        return true;
     }
 
     void suffix_reset_slot(uint32_t sess) override {
@@ -321,7 +387,7 @@ static bool parse_inkling2_args(const CommonLoadOptions& common,
     opts = Inkling2RuntimeOptions{};
     opts.max_batch          = std::max(1u, std::min(32u, common.max_batch));
     opts.max_ctx            = common.max_ctx;
-    opts.prefill_chunk      = std::min(2048u, std::max(32u, common.prefill_chunk));
+    opts.prefill_chunk      = std::min(4096u, std::max(32u, common.prefill_chunk));
     opts.paged_kv           = common.paged_kv;
     opts.kv_pool_pages      = common.kv_pool_pages;
     opts.use_cuda_graph     = common.use_cuda_graph;

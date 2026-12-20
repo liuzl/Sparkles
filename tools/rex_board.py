@@ -27,8 +27,10 @@ CLI usage:
 from __future__ import annotations
 
 import argparse
+import base64
 from dataclasses import dataclass, field
 import datetime
+import hashlib
 import json
 import math
 import os
@@ -60,6 +62,162 @@ VALID_WIDGETS = frozenset({
 })
 
 VALID_PRESETS = frozenset({"eval", "autoresearch", "calibration", "gate"})
+
+OSC7577_ENV_TOKEN = "OSC7577_TOKEN"
+OSC7577_MAX_TOTAL_LEN = 2048
+OSC7577_MAX_ARGV = 64
+
+
+# ============================================================================
+# OSC 7577 Program Resume Protocol (Rev 0.6)
+# ============================================================================
+
+def _osc7577_valid_text(text: str) -> bool:
+    for ch in text:
+        cp = ord(ch)
+        if cp <= 0x1F or cp == 0x7F or 0x80 <= cp <= 0x9F:
+            return False
+    return True
+
+
+def _osc7577_valid_argv0(argv0: str) -> bool:
+    if not argv0 or not _osc7577_valid_text(argv0):
+        return False
+    if argv0.startswith("/"):
+        return True
+    if argv0.startswith("-") or "/" in argv0:
+        return False
+    return True
+
+
+def _osc7577_mac(body: str, token: str) -> str:
+    return hashlib.sha256(f"{body}:{token}".encode("utf-8")).hexdigest()
+
+
+def osc7577_format_report(
+    argv: list[str],
+    *,
+    pid: int | None = None,
+    timestamp: int | None = None,
+    cwd: str | None = None,
+    token: str | None = None,
+) -> str | None:
+    """Format an OSC 7577 report sequence, or return None if invalid/over-limit."""
+    tok = os.environ.get(OSC7577_ENV_TOKEN, "") if token is None else token
+    if not tok:
+        return None
+    eff_pid = os.getpid() if pid is None else pid
+    eff_ts = int(time.time()) if timestamp is None else int(timestamp)
+    if eff_pid <= 0 or eff_ts <= 0 or not argv or len(argv) > OSC7577_MAX_ARGV:
+        return None
+    if not _osc7577_valid_argv0(argv[0]):
+        return None
+    for a in argv[1:]:
+        if not _osc7577_valid_text(a):
+            return None
+    encoded_args = [base64.b64encode(a.encode("utf-8")).decode("ascii") for a in argv]
+    parts = [f"pid={eff_pid}", f"time={eff_ts}", f"argv={','.join(encoded_args)}"]
+    if cwd is not None:
+        if not cwd.startswith("/") or not _osc7577_valid_text(cwd):
+            return None
+        parts.append(f"cwd={base64.b64encode(cwd.encode('utf-8')).decode('ascii')}")
+    body = ":".join(parts)
+    mac = _osc7577_mac(body, tok)
+    seq = f"\x1b]7577;{body}:mac={mac}\x1b\\"
+    if len(seq.encode("utf-8")) > OSC7577_MAX_TOTAL_LEN:
+        return None
+    return seq
+
+
+def osc7577_format_clear(
+    *,
+    pid: int | None = None,
+    timestamp: int | None = None,
+    token: str | None = None,
+) -> str | None:
+    """Format an OSC 7577 clear=1 sequence, or return None if token absent."""
+    tok = os.environ.get(OSC7577_ENV_TOKEN, "") if token is None else token
+    if not tok:
+        return None
+    eff_pid = os.getpid() if pid is None else pid
+    eff_ts = int(time.time()) if timestamp is None else int(timestamp)
+    if eff_pid <= 0 or eff_ts <= 0:
+        return None
+    body = f"pid={eff_pid}:time={eff_ts}:clear=1"
+    mac = _osc7577_mac(body, tok)
+    seq = f"\x1b]7577;{body}:mac={mac}\x1b\\"
+    if len(seq.encode("utf-8")) > OSC7577_MAX_TOTAL_LEN:
+        return None
+    return seq
+
+
+class Osc7577Reporter:
+    """TTY + OSC7577_TOKEN gated emitter for interactive rex_board CLI runs."""
+
+    def __init__(self, stream: Any = None, *, strip_env: bool = True) -> None:
+        self._stream = sys.stdout if stream is None else stream
+        self._token = ""
+        self._active = False
+        self._reported = False
+        self._last_time = 0
+        try:
+            is_tty = bool(self._stream.isatty())
+        except Exception:
+            is_tty = False
+        if not is_tty:
+            return
+        tok = os.environ.get(OSC7577_ENV_TOKEN, "")
+        if not tok:
+            return
+        self._token = tok
+        self._active = True
+        if strip_env:
+            os.environ.pop(OSC7577_ENV_TOKEN, None)
+
+    @property
+    def active(self) -> bool:
+        return self._active
+
+    def _next_ts(self) -> int:
+        now = max(1, int(time.time()))
+        if now < self._last_time:
+            now = self._last_time
+        return now
+
+    def report(self, argv: list[str], cwd: str | None = None) -> bool:
+        if not self._active:
+            return False
+        ts = self._next_ts()
+        seq = osc7577_format_report(argv, pid=os.getpid(), timestamp=ts, cwd=cwd, token=self._token)
+        if seq is None:
+            if self._reported:
+                self.clear()
+            return False
+        try:
+            self._stream.write(seq)
+            self._stream.flush()
+        except Exception:
+            return False
+        self._reported = True
+        self._last_time = ts
+        return True
+
+    def clear(self) -> bool:
+        if not self._active or not self._reported:
+            return False
+        ts = self._next_ts()
+        seq = osc7577_format_clear(pid=os.getpid(), timestamp=ts, token=self._token)
+        if seq is None:
+            return False
+        try:
+            self._stream.write(seq)
+            self._stream.flush()
+        except Exception:
+            self._reported = False
+            return False
+        self._reported = False
+        self._last_time = ts
+        return True
 
 
 # ============================================================================
@@ -2366,6 +2524,8 @@ def run_gate(
             hazards = 0
             errors = 0
 
+            child_env = os.environ.copy()
+            child_env.pop(OSC7577_ENV_TOKEN, None)
             with subprocess.Popen(
                 cmd,
                 shell=True,
@@ -2373,6 +2533,7 @@ def run_gate(
                 stderr=subprocess.STDOUT,
                 text=True,
                 bufsize=1,
+                env=child_env,
             ) as proc:
                 assert proc.stdout is not None
                 for line in proc.stdout:
@@ -2474,19 +2635,41 @@ def main(argv: list[str] | None = None) -> int:
             summary["rendered_panes"] = sorted(res["frames"].keys())
             print(json.dumps(summary, indent=2))
             return 0
-        return replay_board_live(args.board_jsonl, speed=args.speed, session=args.session, hold_s=args.hold)
+        osc = Osc7577Reporter(sys.stdout, strip_env=True)
+        resume_argv = [os.path.abspath(sys.executable), os.path.abspath(__file__)] + (
+            list(sys.argv[1:]) if argv is None else list(argv)
+        )
+        osc.report(resume_argv, cwd=os.getcwd())
+        try:
+            rc = replay_board_live(args.board_jsonl, speed=args.speed, session=args.session, hold_s=args.hold)
+            osc.clear()
+            return rc
+        except KeyboardInterrupt:
+            osc.clear()
+            return 130
 
     if args.subcmd == "run-gate":
         parsed_steps = [parse_gate_step(s) for s in args.step]
-        return run_gate(
-            name=args.name,
-            steps=parsed_steps,
-            rex=args.rex,
-            session=args.rex_session,
-            board_dir=args.board_dir,
-            continue_on_fail=args.continue_on_fail,
-            hold_s=args.hold,
+        osc = Osc7577Reporter(sys.stdout, strip_env=True)
+        resume_argv = [os.path.abspath(sys.executable), os.path.abspath(__file__)] + (
+            list(sys.argv[1:]) if argv is None else list(argv)
         )
+        osc.report(resume_argv, cwd=os.getcwd())
+        try:
+            rc = run_gate(
+                name=args.name,
+                steps=parsed_steps,
+                rex=args.rex,
+                session=args.rex_session,
+                board_dir=args.board_dir,
+                continue_on_fail=args.continue_on_fail,
+                hold_s=args.hold,
+            )
+            osc.clear()
+            return rc
+        except KeyboardInterrupt:
+            osc.clear()
+            return 130
 
     return 2
 

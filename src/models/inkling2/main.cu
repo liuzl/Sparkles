@@ -5,6 +5,7 @@
 
 #include "inkling2_config.h"
 #include "inkling2_tokenizer.h"
+#include "core/batch_cases.h"
 
 #include <algorithm>
 #include <cctype>
@@ -210,6 +211,7 @@ int main(int argc, char** argv) {
     std::string model_dir = "models/Inkling-2-Mini";
     std::string ids_str;
     std::string ids_file;
+    std::string batch_cases_path;
     std::string eval_pos_csv;
     std::string dump_logits_path;
     std::string dump_logprobs_path;
@@ -221,6 +223,9 @@ int main(int argc, char** argv) {
     uint32_t logprobs_top_k = 20u;
     bool greedy = true;
     float temperature = 0.0f;
+    float top_p = 1.0f;
+    uint32_t top_k = 0u;
+    float min_p = 0.0f;
     float presence_penalty = 0.0f;
     uint64_t rng_seed = 42ull;
     bool dump_layer_debug = false;
@@ -251,6 +256,7 @@ int main(int argc, char** argv) {
         if (a == "--model" && need_arg(model_dir)) {}
         else if (a == "--token-ids" && need_arg(ids_str)) {}
         else if (a == "--token-ids-file" && need_arg(ids_file)) {}
+        else if (a == "--batch-cases" && need_arg(batch_cases_path)) {}
         else if (a == "--eval-positions" && need_arg(eval_pos_csv)) {}
         else if (a == "--dump-logits" && need_arg(dump_logits_path)) {}
         else if (a == "--dump-logprobs" && need_arg(dump_logprobs_path)) {}
@@ -270,6 +276,9 @@ int main(int argc, char** argv) {
             temperature = std::strtof(val.c_str(), nullptr);
             greedy = (temperature <= 0.0f);
         }
+        else if (a == "--top-p" && need_arg(val)) top_p = std::strtof(val.c_str(), nullptr);
+        else if (a == "--top-k" && need_arg(val)) top_k = (uint32_t)std::strtoul(val.c_str(), nullptr, 10);
+        else if (a == "--min-p" && need_arg(val)) min_p = std::strtof(val.c_str(), nullptr);
         else if (a == "--presence-penalty" && need_arg(val)) presence_penalty = std::strtof(val.c_str(), nullptr);
         else if (a == "--seed" && need_arg(val)) rng_seed = std::strtoull(val.c_str(), nullptr, 10);
         else if (a == "--steering-vec" && need_arg(val)) steering_vec_paths.push_back(val);
@@ -321,12 +330,16 @@ int main(int argc, char** argv) {
         else if (a == "--no-suffix" || a == "--no-suffix-spec") { use_suffix = false; }
         else if (a == "-h" || a == "--help") {
             std::fprintf(stderr,
-                "Usage: %s --model <dir> (--token-ids <csv> | --token-ids-file <file>) [options]\n"
+                "Usage: %s --model <dir> (--token-ids <csv> | --token-ids-file <file> | --batch-cases <json>) [options]\n"
+                "  --batch-cases <json>     Load weights once and run multi-case JSON manifest sequentially with full state resets\n"
                 "  --max-tokens <N>         Maximum new tokens to generate (default: 32)\n"
                 "  --max-ctx <N>            Maximum context length (default: 16384)\n"
                 "  --prefill-chunk <N>      Prefill chunk size (default: 1024)\n"
                 "  --greedy                 Greedy argmax decoding (default)\n"
                 "  --temp / --temperature   Sampling temperature (0 = greedy)\n"
+                "  --top-p <float>          Top-p nucleus sampling threshold (default: 1.0)\n"
+                "  --top-k <int>            Top-k sampling cutoff (0 = disabled)\n"
+                "  --min-p <float>          Min-p probability cutoff (default: 0.0)\n"
                 "  --dump-logits <path>     Dump FP32 logits at --eval-positions\n"
                 "  --dump-logprobs <path>   Write per-step exact FP64 top-K logprobs JSON\n"
                 "  --logprobs-top-k <K>     Top-K entries per step for --dump-logprobs (1..64, default: 20)\n"
@@ -341,27 +354,74 @@ int main(int argc, char** argv) {
         }
     }
 
-    if (ids_file.empty() && ids_str.empty()) {
-        std::fprintf(stderr, "Usage: inkling2_engine --model <dir> (--token-ids <csv> | --token-ids-file <file>) [--max-tokens N]\n");
-        return 2;
-    }
+    const bool batch_cases_mode = !batch_cases_path.empty();
+    sparkles::BatchCasesManifest batch_manifest{};
+    sparkles::Inkling2Tokenizer tok;
+    bool tok_loaded = false;
 
     std::vector<int32_t> prompt;
-    if (!ids_file.empty()) {
-        prompt = read_ids_file(ids_file);
-        if (prompt.empty()) {
-            std::fprintf(stderr, "Empty token-ids-file: %s\n", ids_file.c_str());
+    if (batch_cases_mode) {
+        std::string merr;
+        if (!sparkles::load_batch_cases_manifest(batch_cases_path, batch_manifest, &merr)) {
+            std::fprintf(stderr, "Error: %s\n", merr.c_str());
             return 2;
         }
+        tok_loaded = tok.load(model_dir);
+        size_t max_case_need = 0u;
+        for (size_t ci = 0u; ci < batch_manifest.cases.size(); ++ci) {
+            auto& c = batch_manifest.cases[ci];
+            if (!c.has_token_ids) {
+                if (!tok_loaded) {
+                    std::fprintf(stderr,
+                                 "Error: cases[%zu] ('%s') uses 'prompt' without 'token_ids', "
+                                 "but Inkling2 tokenizer could not be loaded from %s\n",
+                                 ci, c.name.c_str(), model_dir.c_str());
+                    return 2;
+                }
+                if (c.raw_prompt) {
+                    c.token_ids = tok.encode(c.prompt, /*allow_special=*/true);
+                } else {
+                    sparkles::ChatMessage user_msg{};
+                    user_msg.role = "user";
+                    user_msg.content = c.prompt;
+                    c.token_ids = tok.apply_chat_template({user_msg}).token_ids;
+                }
+                if (c.token_ids.empty()) {
+                    std::fprintf(stderr, "Error: cases[%zu] ('%s') prompt produced zero tokens\n",
+                                 ci, c.name.c_str());
+                    return 2;
+                }
+                c.has_token_ids = true;
+            }
+            const uint32_t c_max_tok = c.prefill_only ? 0u : (c.has_max_tokens ? c.max_tokens : max_tokens);
+            max_case_need = std::max(max_case_need, c.token_ids.size() + (size_t)c_max_tok + 64u);
+        }
+        if (max_case_need > max_ctx) {
+            max_ctx = (uint32_t)max_case_need;
+        }
+        prompt = batch_manifest.cases[0].token_ids;
     } else {
-        if (!parse_ids_str(ids_str, prompt) || prompt.empty()) {
-            std::fprintf(stderr, "Failed to parse --token-ids: %s\n", ids_str.c_str());
+        if (ids_file.empty() && ids_str.empty()) {
+            std::fprintf(stderr, "Usage: inkling2_engine --model <dir> (--token-ids <csv> | --token-ids-file <file> | --batch-cases <json>) [--max-tokens N]\n");
             return 2;
         }
-    }
 
-    if (prompt.size() + max_tokens + 64u > max_ctx) {
-        max_ctx = (uint32_t)(prompt.size() + max_tokens + 64u);
+        if (!ids_file.empty()) {
+            prompt = read_ids_file(ids_file);
+            if (prompt.empty()) {
+                std::fprintf(stderr, "Empty token-ids-file: %s\n", ids_file.c_str());
+                return 2;
+            }
+        } else {
+            if (!parse_ids_str(ids_str, prompt) || prompt.empty()) {
+                std::fprintf(stderr, "Failed to parse --token-ids: %s\n", ids_str.c_str());
+                return 2;
+            }
+        }
+
+        if (prompt.size() + max_tokens + 64u > max_ctx) {
+            max_ctx = (uint32_t)(prompt.size() + max_tokens + 64u);
+        }
     }
 
     Inkling2RuntimeOptions opts{};
@@ -388,6 +448,231 @@ int main(int argc, char** argv) {
         inkling2_engine_set_slot_steering(eng, 0u, 0, steer_proj, steer_add, true, steer_prefill);
     }
 
+    if (batch_cases_mode) {
+        double warmup_ms = 0.0;
+        (void)inkling2_engine_warmup_serving_graphs(eng, &warmup_ms);
+        const bool base_use_suffix = inkling2_engine_use_suffix(eng);
+        std::vector<sparkles::BatchCaseResult> case_results;
+        case_results.reserve(batch_manifest.cases.size());
+
+        std::printf("load_s: %.4f\n", load_s);
+        for (size_t ci = 0u; ci < batch_manifest.cases.size(); ++ci) {
+            const auto& c = batch_manifest.cases[ci];
+            const uint32_t case_max_tok = c.prefill_only ? 0u : (c.has_max_tokens ? c.max_tokens : max_tokens);
+            const uint32_t case_lp_k    = c.has_logprobs_top_k ? c.logprobs_top_k : logprobs_top_k;
+
+            bool case_greedy = greedy;
+            float case_temp  = temperature;
+            if (c.has_temp) {
+                case_temp = c.temp;
+                if (!c.has_greedy) case_greedy = (case_temp <= 0.0f);
+            }
+            if (c.has_greedy) {
+                case_greedy = c.greedy;
+                if (case_greedy) case_temp = 0.0f;
+            }
+
+            Inkling2SamplingParams case_sp{};
+            case_sp.temperature      = case_greedy ? 0.0f : case_temp;
+            case_sp.top_p            = c.has_top_p ? c.top_p : top_p;
+            case_sp.top_k            = c.has_top_k ? c.top_k : top_k;
+            case_sp.min_p            = c.has_min_p ? c.min_p : min_p;
+            case_sp.presence_penalty = c.has_presence_penalty ? c.presence_penalty : presence_penalty;
+            case_sp.seed             = c.has_seed ? c.seed : rng_seed;
+
+            const bool case_use_dspark = use_dspark && !(c.has_no_dspark && c.no_dspark);
+            const bool case_use_suffix = base_use_suffix && !(c.has_no_suffix && c.no_suffix);
+            const bool case_use_spec   = case_use_dspark || (force_suffix_loop && case_use_suffix);
+            inkling2_engine_set_use_suffix(eng, case_use_suffix);
+
+            /* Full clean state reset before every case */
+            inkling2_engine_reset_session(eng, 0u);
+            inkling2_engine_sync_stream(eng);
+
+            const auto t_wall0 = std::chrono::steady_clock::now();
+            int32_t next_tok = 0;
+            const bool want_first_tok = (!c.prefill_only && case_max_tok > 0u);
+            Inkling2SamplingParams prefill_sp = case_sp;
+            prefill_sp.presence_reset = true;
+            prefill_sp.counter        = 0ull;
+
+            const auto t_pref0 = std::chrono::steady_clock::now();
+            if (!inkling2_engine_prefill_chunk_ex(eng, 0u, c.token_ids.data(), (uint32_t)c.token_ids.size(),
+                                                  want_first_tok, &prefill_sp,
+                                                  want_first_tok ? &next_tok : nullptr,
+                                                  case_use_dspark && want_first_tok)) {
+                inkling2_engine_set_use_suffix(eng, base_use_suffix);
+                std::fprintf(stderr, "Batch case %zu ('%s') prefill failed\n", ci, c.name.c_str());
+                inkling2_engine_free(eng);
+                return 1;
+            }
+            inkling2_engine_sync_stream(eng);
+            const double case_prefill_ms = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - t_pref0).count();
+
+            std::vector<int32_t> generated;
+            if (want_first_tok) generated.push_back(next_tok);
+
+            Inkling2SamplingParams dec_sp = case_sp;
+            dec_sp.presence_reset = false;
+            dec_sp.counter        = 1ull;
+            uint32_t slot0 = 0u;
+            uint32_t decode_steps = 0u;
+
+            const auto t_dec0 = std::chrono::steady_clock::now();
+            if (want_first_tok) {
+                if (case_use_spec) {
+                    if (case_use_suffix) {
+                        inkling2_engine_suffix_reset_slot(eng, 0u);
+                        inkling2_engine_suffix_observe_slot(eng, 0u, 0, c.token_ids.data(), (uint32_t)c.token_ids.size());
+                    }
+                    while (generated.size() < case_max_tok && next_tok != INK2_EOS_ID) {
+                        const uint32_t rem = case_max_tok - (uint32_t)generated.size();
+                        int32_t emit_buf[16] = {};
+                        uint32_t cnt = 0u;
+                        uint64_t sd = 0ull, sa = 0ull;
+                        if (!inkling2_engine_spec_step_slot0(eng, next_tok, rem, emit_buf, &cnt, &sd, &sa, &dec_sp,
+                                                             nullptr, nullptr, case_use_dspark)) {
+                            inkling2_engine_set_use_suffix(eng, base_use_suffix);
+                            std::fprintf(stderr, "Batch case %zu ('%s') spec decode failed\n", ci, c.name.c_str());
+                            inkling2_engine_free(eng);
+                            return 1;
+                        }
+                        bool hit_eos = false;
+                        for (uint32_t k = 0u; k < cnt; ++k) {
+                            generated.push_back(emit_buf[k]);
+                            ++decode_steps;
+                            dec_sp.counter += 1ull;
+                            next_tok = emit_buf[k];
+                            if (next_tok == INK2_EOS_ID) { hit_eos = true; break; }
+                        }
+                        if (hit_eos) break;
+                    }
+                } else {
+                    for (uint32_t step = 1u; step < case_max_tok; ++step) {
+                        if (next_tok == INK2_EOS_ID) break;
+                        int32_t cur = next_tok;
+                        if (!inkling2_engine_decode_slots(eng, 1u, &slot0, &cur, &dec_sp, &next_tok)) {
+                            inkling2_engine_set_use_suffix(eng, base_use_suffix);
+                            std::fprintf(stderr, "Batch case %zu ('%s') decode failed\n", ci, c.name.c_str());
+                            inkling2_engine_free(eng);
+                            return 1;
+                        }
+                        generated.push_back(next_tok);
+                        ++decode_steps;
+                        dec_sp.counter += 1ull;
+                    }
+                }
+                inkling2_engine_sync_stream(eng);
+            }
+            const double case_decode_ms = want_first_tok
+                ? std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_dec0).count()
+                : 0.0;
+
+            if (!c.dump_tokens.empty()) {
+                FILE* tf = std::fopen(c.dump_tokens.c_str(), "w");
+                if (!tf) {
+                    inkling2_engine_set_use_suffix(eng, base_use_suffix);
+                    std::fprintf(stderr, "Failed to open dump_tokens file for case '%s': %s\n",
+                                 c.name.c_str(), c.dump_tokens.c_str());
+                    inkling2_engine_free(eng);
+                    return 1;
+                }
+                for (size_t i = 0u; i < generated.size(); ++i) {
+                    std::fprintf(tf, "%s%d", i ? " " : "", generated[i]);
+                }
+                if (!generated.empty()) std::fprintf(tf, "\n");
+                std::fclose(tf);
+            }
+
+            if (!c.dump_logprobs.empty()) {
+                std::vector<Ink2LogprobStepRecord> lp_steps;
+                if (!generated.empty()) {
+                    std::vector<int32_t> full_seq;
+                    full_seq.reserve(c.token_ids.size() + generated.size() - 1u);
+                    full_seq.insert(full_seq.end(), c.token_ids.begin(), c.token_ids.end());
+                    for (size_t i = 0u; i + 1u < generated.size(); ++i) {
+                        full_seq.push_back(generated[i]);
+                    }
+                    std::vector<uint32_t> lp_eval_pos(generated.size());
+                    const uint32_t base_pos = (uint32_t)(c.token_ids.size() - 1u);
+                    for (size_t i = 0u; i < generated.size(); ++i) {
+                        lp_eval_pos[i] = base_pos + (uint32_t)i;
+                    }
+                    std::vector<float> lp_logits((size_t)generated.size() * INK2_VOCAB_UNPADDED);
+                    if (!inkling2_engine_eval_logits(
+                            eng,
+                            full_seq.data(),
+                            (uint32_t)full_seq.size(),
+                            lp_eval_pos.data(),
+                            (uint32_t)lp_eval_pos.size(),
+                            lp_logits.data(),
+                            nullptr,
+                            false)) {
+                        inkling2_engine_set_use_suffix(eng, base_use_suffix);
+                        std::fprintf(stderr, "Failed to evaluate per-step logits for case '%s'\n", c.name.c_str());
+                        inkling2_engine_free(eng);
+                        return 1;
+                    }
+                    lp_steps.reserve(generated.size());
+                    for (size_t s = 0u; s < generated.size(); ++s) {
+                        const float* row = lp_logits.data() + s * INK2_VOCAB_UNPADDED;
+                        lp_steps.push_back(ink2_compute_step_logprobs(
+                            (uint32_t)s, row, INK2_VOCAB_UNPADDED, generated[s], case_lp_k));
+                    }
+                }
+                const std::string gen_text = tok_loaded ? tok.decode(generated, /*skip_special=*/false) : std::string();
+                if (!ink2_write_logprobs_json(
+                        c.dump_logprobs.c_str(),
+                        "inkling2",
+                        case_lp_k,
+                        c.token_ids,
+                        generated,
+                        gen_text,
+                        lp_steps)) {
+                    inkling2_engine_set_use_suffix(eng, base_use_suffix);
+                    std::fprintf(stderr, "Failed to write dump_logprobs JSON for case '%s' to %s\n",
+                                 c.name.c_str(), c.dump_logprobs.c_str());
+                    inkling2_engine_free(eng);
+                    return 1;
+                }
+            }
+
+            inkling2_engine_set_use_suffix(eng, base_use_suffix);
+            const double wall_ms = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - t_wall0).count();
+
+            sparkles::BatchCaseResult res{};
+            res.name          = c.name;
+            res.prompt_tokens = (uint32_t)c.token_ids.size();
+            res.gen_tokens    = (uint32_t)generated.size();
+            res.prefill_ms    = case_prefill_ms;
+            res.prefill_tok_s = (case_prefill_ms > 0.0)
+                ? (1000.0 * (double)c.token_ids.size() / case_prefill_ms) : 0.0;
+            res.decode_ms     = case_decode_ms;
+            res.decode_tok_s  = (case_decode_ms > 0.0)
+                ? (1000.0 * (double)decode_steps / case_decode_ms) : 0.0;
+            res.wall_ms       = wall_ms;
+            res.tokens        = std::move(generated);
+            std::printf("case[%zu] %s: prompt=%u gen=%u prefill=%.2fms (%.1f tok/s) decode=%.2fms (%.1f tok/s) wall=%.2fms\n",
+                        ci, res.name.c_str(), res.prompt_tokens, res.gen_tokens,
+                        res.prefill_ms, res.prefill_tok_s, res.decode_ms, res.decode_tok_s, res.wall_ms);
+            case_results.push_back(std::move(res));
+        }
+
+        const std::string summary_path = !batch_manifest.summary_out.empty()
+            ? batch_manifest.summary_out : bench_json_path;
+        if (!summary_path.empty()) {
+            if (!sparkles::write_batch_cases_summary_json(summary_path, "inkling2", load_s, case_results)) {
+                std::fprintf(stderr, "Failed to write batch-cases summary JSON to %s\n", summary_path.c_str());
+                inkling2_engine_free(eng);
+                return 1;
+            }
+        }
+        inkling2_engine_free(eng);
+        return 0;
+    }
+
     std::vector<uint32_t> eval_pos = parse_csv_u32(eval_pos_csv);
     int32_t next_tok = 0;
 
@@ -406,6 +691,9 @@ int main(int argc, char** argv) {
     } else {
         Inkling2SamplingParams sp{};
         sp.temperature = greedy ? 0.0f : temperature;
+        sp.top_p = top_p;
+        sp.top_k = top_k;
+        sp.min_p = min_p;
         sp.presence_penalty = presence_penalty;
         sp.presence_reset = true;
         sp.seed = rng_seed;
@@ -423,6 +711,9 @@ int main(int argc, char** argv) {
 
     Inkling2SamplingParams sp{};
     sp.temperature = greedy ? 0.0f : temperature;
+    sp.top_p = top_p;
+    sp.top_k = top_k;
+    sp.min_p = min_p;
     sp.presence_penalty = presence_penalty;
     sp.presence_reset = false;
     sp.seed = rng_seed;

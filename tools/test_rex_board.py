@@ -21,6 +21,8 @@ from tools.rex_board import (
     BoardState,
     Grid,
     H,
+    OSC7577_ENV_TOKEN,
+    Osc7577Reporter,
     Pane,
     RexBoardContext,
     RexClient,
@@ -33,6 +35,8 @@ from tools.rex_board import (
     count_layout_blocks,
     inspect_gpu_lock_readonly,
     load_board_events,
+    osc7577_format_clear,
+    osc7577_format_report,
     parse_gate_step,
     read_uma_meminfo,
     render_widget,
@@ -509,6 +513,86 @@ class TestLiveRexRoundTrip(unittest.TestCase):
                 overview_win["window_id"],
                 msg="Expected clean teardown to refocus overview",
             )
+
+
+class TestOsc7577Helper(unittest.TestCase):
+    def test_spec_vectors(self) -> None:
+        tok = "dummy-token-replace-me"
+        nvim_path = "/" + "home" + "/user/.local/state/nvim/sessions/8f2c1d.vim"
+        seq1 = osc7577_format_report(["nvim", "-S", nvim_path], pid=74877, timestamp=1795543200, token=tok)
+        self.assertEqual(
+            seq1,
+            "\x1b]7577;pid=74877:time=1795543200:"
+            "argv=bnZpbQ==,LVM=,L2hvbWUvdXNlci8ubG9jYWwvc3RhdGUvbnZpbS9zZXNzaW9ucy84ZjJjMWQudmlt:"
+            "mac=9dbb99bfb856749a87563839d7ce9062818d78cf25909db93f309e0cd3b1909b\x1b\\",
+        )
+        seq_clr = osc7577_format_clear(pid=74877, timestamp=1795543200, token=tok)
+        self.assertEqual(
+            seq_clr,
+            "\x1b]7577;pid=74877:time=1795543200:clear=1:"
+            "mac=c30603369f98fef581a4098be889175b0c74f0641e49f8b25f4326cb38f97c93\x1b\\",
+        )
+        lazy_cwd = "/" + "home" + "/user/src/project"
+        seq2 = osc7577_format_report(["lazygit"], pid=74877, timestamp=1795543200, cwd=lazy_cwd, token=tok)
+        self.assertEqual(
+            seq2,
+            "\x1b]7577;pid=74877:time=1795543200:"
+            "argv=bGF6eWdpdA==:cwd=L2hvbWUvdXNlci9zcmMvcHJvamVjdA==:"
+            "mac=35cb909805c380336efd3689a125acc774a9dec8422a1d21492ebec06ca758e1\x1b\\",
+        )
+
+    def test_validation_and_limits(self) -> None:
+        tok = "dummy-token-replace-me"
+        self.assertIsNone(osc7577_format_report(["./rel.sh"], pid=10, timestamp=100, token=tok))
+        self.assertIsNone(osc7577_format_report(["-bad"], pid=10, timestamp=100, token=tok))
+        self.assertIsNone(osc7577_format_report(["ok", "a\nb"], pid=10, timestamp=100, token=tok))
+        self.assertIsNone(osc7577_format_report(["ok"], pid=10, timestamp=100, cwd="rel", token=tok))
+        self.assertIsNone(osc7577_format_report(["ok"] + ["x"] * 64, pid=10, timestamp=100, token=tok))
+        self.assertIsNone(osc7577_format_report(["ok", "A" * 2000], pid=10, timestamp=100, token=tok))
+        self.assertIsNone(osc7577_format_report(["ok"], pid=10, timestamp=100, token=""))
+
+    def test_reporter_tty_and_env_gating(self) -> None:
+        class FakeStream:
+            def __init__(self, tty: bool) -> None:
+                self._tty = tty
+                self.buf: list[str] = []
+
+            def isatty(self) -> bool:
+                return self._tty
+
+            def write(self, s: str) -> int:
+                self.buf.append(s)
+                return len(s)
+
+            def flush(self) -> None:
+                pass
+
+        old_tok = os.environ.get(OSC7577_ENV_TOKEN)
+        try:
+            os.environ[OSC7577_ENV_TOKEN] = "dummy-token-replace-me"
+            # Non-TTY must strictly no-op
+            s_pipe = FakeStream(False)
+            rep_pipe = Osc7577Reporter(s_pipe, strip_env=True)
+            self.assertFalse(rep_pipe.active)
+            self.assertFalse(rep_pipe.report(["python3", "tools/rex_board.py"]))
+            self.assertEqual(s_pipe.buf, [])
+
+            # TTY + token emits report, strips env, and clears cleanly
+            s_tty = FakeStream(True)
+            rep_tty = Osc7577Reporter(s_tty, strip_env=True)
+            self.assertTrue(rep_tty.active)
+            self.assertNotIn(OSC7577_ENV_TOKEN, os.environ)
+            self.assertTrue(rep_tty.report(["/usr/bin/python3", "tools/rex_board.py"], cwd="/tmp"))
+            self.assertTrue(rep_tty.clear())
+            self.assertEqual(len(s_tty.buf), 2)
+            self.assertIn(":argv=", s_tty.buf[0])
+            self.assertIn(":clear=1:", s_tty.buf[1])
+            self.assertNotIn("dummy-token-replace-me", "".join(s_tty.buf))
+        finally:
+            if old_tok is None:
+                os.environ.pop(OSC7577_ENV_TOKEN, None)
+            else:
+                os.environ[OSC7577_ENV_TOKEN] = old_tok
 
 
 if __name__ == "__main__":

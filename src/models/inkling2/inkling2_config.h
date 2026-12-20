@@ -115,6 +115,14 @@ void            inkling2_engine_free(Inkling2Engine* eng);
 
 /* Queries & telemetry */
 double   inkling2_engine_gpu_allocated_gb(const Inkling2Engine* eng);
+bool     inkling2_engine_vmm_active(const Inkling2Engine* eng);
+uint64_t inkling2_engine_vmm_reserved_bytes(const Inkling2Engine* eng);
+uint64_t inkling2_engine_vmm_mapped_bytes(const Inkling2Engine* eng);
+void     inkling2_engine_vmm_stats(const Inkling2Engine* eng,
+                                   bool* out_active,
+                                   uint64_t* out_reserved_bytes,
+                                   uint64_t* out_mapped_bytes);
+bool     inkling2_engine_leviathan_dspark_enabled(const Inkling2Engine* eng);
 uint32_t inkling2_engine_max_batch(const Inkling2Engine* eng);
 uint32_t inkling2_engine_max_ctx(const Inkling2Engine* eng);
 uint32_t inkling2_engine_prefill_chunk_cap(const Inkling2Engine* eng);
@@ -124,8 +132,11 @@ uint32_t inkling2_engine_max_pages_per_seq(const Inkling2Engine* eng);
 bool                inkling2_engine_is_kv_fp8(const Inkling2Engine* eng);
 Inkling2DenseMode   inkling2_engine_dense_mode(const Inkling2Engine* eng);
 const char*         inkling2_dense_mode_name(Inkling2DenseMode mode);
+bool                inkling2_engine_q2_lm_head_enabled(const Inkling2Engine* eng);
+uint64_t            inkling2_engine_q2_lm_head_fallbacks(const Inkling2Engine* eng);
 bool                inkling2_engine_has_dspark(const Inkling2Engine* eng);
 bool                inkling2_engine_use_suffix(const Inkling2Engine* eng);
+void                inkling2_engine_set_use_suffix(Inkling2Engine* eng, bool enabled);
 Inkling2DSparkQuant    inkling2_engine_dspark_quant(const Inkling2Engine* eng);
 bool                   inkling2_engine_dspark_kv_fp8(const Inkling2Engine* eng);
 const char*            inkling2_dspark_quant_name(Inkling2DSparkQuant q);
@@ -212,6 +223,17 @@ bool inkling2_engine_prefill_chunk_multimodal(Inkling2Engine* eng,
                                               int32_t* next_token_out,
                                               bool init_spec_slot0);
 
+bool inkling2_engine_prefill_chunk_logprobs(Inkling2Engine* eng,
+                                            uint32_t sess,
+                                            const int32_t* tokens,
+                                            uint32_t T,
+                                            const int32_t* target_next_tokens,
+                                            float* out_logprobs,
+                                            bool compute_next_token,
+                                            const Inkling2SamplingParams* sampling,
+                                            int32_t* next_token_out,
+                                            float* out_next_token_logprob = nullptr);
+
 bool inkling2_engine_prefill_ragged(Inkling2Engine* eng,
                                     uint32_t n_items,
                                     const Inkling2RaggedChunkItem* items,
@@ -236,7 +258,8 @@ bool inkling2_engine_spec_step_slot0(Inkling2Engine* eng,
                                      const Inkling2SamplingParams* sampling,
                                      double* out_draft_ms = nullptr,
                                      double* out_verify_ms = nullptr,
-                                     bool allow_block_spec = true);
+                                     bool allow_block_spec = true,
+                                     bool ignore_eos = false);
 
 /* Transactional Lossless Multi-Slot Batched DSpark + SuffixIndex (BLOCK_SPEC, B = 1..max_batch).
  * Single-wave B <= 16 x K_ver=8 and single-wave 17 <= B <= 32 x K_ver=4 with on-device greedy accept. */
@@ -251,7 +274,8 @@ bool inkling2_engine_spec_step_batch(Inkling2Engine* eng,
                                      uint64_t* out_drafted,
                                      uint64_t* out_accepted,
                                      bool* out_ran_block_verify,
-                                     const Inkling2SamplingParams* sampling_params);
+                                     const Inkling2SamplingParams* sampling_params,
+                                     const uint8_t* ignore_eos_mask = nullptr);
 
 /* Adaptive batched speculation (B >= 8) state inspection & deterministic testing controls */
 float inkling2_engine_batch_spec_ema_emit(const Inkling2Engine* eng);

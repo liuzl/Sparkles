@@ -143,6 +143,11 @@ void RequestHandle::cancel() {
     cancelled.store(true, std::memory_order_release);
 }
 
+void RequestHandle::complete_on_stop() {
+    completed_by_client.store(true, std::memory_order_release);
+    cancelled.store(true, std::memory_order_release);
+}
+
 namespace {
 
 enum class SlotState {
@@ -528,6 +533,8 @@ struct ActiveRequest {
     uint64_t                       domain_hash       = 0ull; /* First 64 tokens (4 KV pages) */
     uint32_t                       bypass_count      = 0u;
     double                         enqueue_ts        = 0.0;
+    double                         first_token_ts    = 0.0; /* mono_sec() when first decode token emitted */
+    bool                           has_first_token   = false;
 
     /* Resolved effective token sequence (may differ from spec.prompt_tokens on byte/visible suffix hit) */
     std::vector<int32_t>           effective_tokens;
@@ -561,8 +568,9 @@ struct Slot {
     std::string                live_visible;   /* Visible transcript UTF-8 bytes up to pos (if available) */
     std::vector<ImageSpanMeta> live_images;    /* Multimodal image spans evaluated into this slot */
     double                last_active_ts = 0.0;
-    uint64_t              prefix_hash    = 0ull;
-    uint64_t              domain_hash    = 0ull;
+    uint64_t              prefix_hash         = 0ull;
+    uint64_t              domain_hash         = 0ull;
+    uint64_t              last_prompt_ckpt_id = 0ull;
     SteeringParams::PrefillCacheKey live_steer_key{};
 
     /* Speculative drafter state validity & persistent page-table commit state */
@@ -915,6 +923,7 @@ struct SparklesScheduler::Impl {
     uint32_t          rr_prefill_cursor = 0u;
     int32_t           last_prefill_slot = -1;
     uint32_t          prefill_leader_streak = 0u;
+    bool              decoupled_spec_turn = false;
 
     /* Thread-safe submission queue & worker thread */
     std::mutex              q_mu;
@@ -937,14 +946,16 @@ struct SparklesScheduler::Impl {
     std::vector<int32_t>             scratch_out_toks;
     std::vector<int32_t>             scratch_out_toks_8x;
     std::vector<uint32_t>            scratch_out_cnt;
+    std::vector<uint8_t>             scratch_ignore_eos;
     std::vector<uint32_t>            deferred_ckpt_slots;
 
     /* Online adaptive Batched MTP depth controller (active only when caps.mtp_adaptive) */
     BatchMtpAdaptiveState            mtp_adaptive{};
 
     /* Stats */
-    std::mutex     stats_mu;
-    SchedulerStats stats{};
+    std::mutex            stats_mu;
+    SchedulerStats        stats{};
+    std::atomic<uint64_t> requests_completed_total{0ull};
 
     Impl(SparklesBackend* b, const SchedulerConfig& c)
         : backend(b), caps(b->caps()), cfg(c)
@@ -1175,9 +1186,10 @@ struct SparklesScheduler::Impl {
         sl.live_visible.clear();
         sl.live_images.clear();
         sl.pos              = 0u;
-        sl.prefix_hash      = 0ull;
-        sl.domain_hash      = 0ull;
-        sl.live_steer_key   = SteeringParams::PrefillCacheKey{};
+        sl.prefix_hash         = 0ull;
+        sl.domain_hash         = 0ull;
+        sl.last_prompt_ckpt_id = 0ull;
+        sl.live_steer_key      = SteeringParams::PrefillCacheKey{};
         sl.mtp_valid        = false;
         sl.df_valid         = false;
         sl.page_table_dirty = false;
@@ -1540,17 +1552,18 @@ struct SparklesScheduler::Impl {
         return entry;
     }
 
-    /* Insert a Hybrid Checkpoint for slot's current exact state [0..sl.pos-1] */
-    void save_prefix_checkpoint(const Slot& sl,
-                                const std::string& rendered_bytes,
-                                const std::string& visible_bytes,
-                                uint64_t exclude_ckpt_id = 0ull,
-                                bool is_periodic = false,
-                                bool promote_on_dedup = false)
+    /* Insert a Hybrid Checkpoint for slot's current exact state [0..sl.pos-1].
+     * Returns the saved or deduplicated checkpoint ID (0 if not cached). */
+    uint64_t save_prefix_checkpoint(const Slot& sl,
+                                    const std::string& rendered_bytes,
+                                    const std::string& visible_bytes,
+                                    uint64_t exclude_ckpt_id = 0ull,
+                                    bool is_periodic = false,
+                                    bool promote_on_dedup = false)
     {
-        if (!paged_kv || cfg.max_prefix_checkpoints == 0u || sl.pos == 0u) return;
-        if (sl.live_tokens.size() != sl.pos) return;
-        if (cuts_inside_image(sl.live_images, sl.pos)) return;
+        if (!paged_kv || cfg.max_prefix_checkpoints == 0u || sl.pos == 0u) return 0ull;
+        if (sl.live_tokens.size() != sl.pos) return 0ull;
+        if (cuts_inside_image(sl.live_images, sl.pos)) return 0ull;
 
         /* Deduplicate if exact same token sequence, steering cache key, & media spans are already cached */
         for (auto& cp : checkpoints) {
@@ -1562,7 +1575,7 @@ struct SparklesScheduler::Impl {
                 if (!is_periodic) cp->is_periodic = false;
                 if (!rendered_bytes.empty() && cp->rendered_bytes.empty()) cp->rendered_bytes = rendered_bytes;
                 if (!visible_bytes.empty()  && cp->visible_bytes.empty())  cp->visible_bytes  = visible_bytes;
-                return;
+                return cp->id;
             }
         }
 
@@ -1570,8 +1583,8 @@ struct SparklesScheduler::Impl {
         BackendSnapshot snap = nullptr;
         if (caps.uses_state_snapshots) {
             if (free_snapshots.empty()) {
-                if (!evict_one_checkpoint(exclude_ckpt_id)) return;
-                if (free_snapshots.empty()) return;
+                if (!evict_one_checkpoint(exclude_ckpt_id)) return 0ull;
+                if (free_snapshots.empty()) return 0ull;
             }
             snap = free_snapshots.back();
             free_snapshots.pop_back();
@@ -1579,17 +1592,18 @@ struct SparklesScheduler::Impl {
             if (!backend->save_snapshot(sl.slot_id, snap)) {
                 backend->sync_stream();
                 free_snapshots.push_back(snap);
-                return;
+                return 0ull;
             }
         } else {
             if (checkpoints.size() >= cfg.max_prefix_checkpoints) {
-                if (!evict_one_checkpoint(exclude_ckpt_id)) return;
+                if (!evict_one_checkpoint(exclude_ckpt_id)) return 0ull;
             }
         }
 
         const uint32_t n_pages = (sl.pos + page_tokens - 1u) / page_tokens;
         auto entry = std::make_shared<CheckpointEntry>();
-        entry->id             = next_ckpt_id++;
+        const uint64_t saved_id = next_ckpt_id++;
+        entry->id             = saved_id;
         entry->snap           = snap;
         entry->token_len      = sl.pos;
         entry->tokens         = sl.live_tokens;
@@ -1607,6 +1621,7 @@ struct SparklesScheduler::Impl {
         register_radix_checkpoint(entry);
 
         checkpoints.push_back(std::move(entry));
+        return saved_id;
     }
 
     /* Probe HybridPrefixCache (+ KvDiskStore fallback/override) for the best matching checkpoint for req */
@@ -1738,51 +1753,55 @@ struct SparklesScheduler::Impl {
         out_slot_hit = ReuseProbeResult{};
         const double now = mono_sec();
 
-        /* Tier 1 (score > 0): IDLE slot with longest live reusable prefix (0 ms restore!) */
-        const auto req_sk = req.steering.prefill_cache_key();
-        int32_t best_hit_slot = -1;
-        ReuseProbeResult best_hit{};
-        for (uint32_t s = 0u; s < max_batch; ++s) {
-            const Slot& sl = slots[s];
-            if (sl.state != SlotState::IDLE || sl.pos == 0u) continue;
-            if (sl.live_steer_key != req_sk) continue;
-            ReuseProbeResult r = probe_reuse_candidate(
-                req, sl.live_tokens, sl.live_rendered, sl.live_visible, sl.live_images, false);
-            if (r.cached_tokens == 0u) continue;
-            const bool better =
-                (r.cached_tokens > best_hit.cached_tokens) ||
-                (r.cached_tokens == best_hit.cached_tokens && !r.is_visible_hit && best_hit.is_visible_hit);
-            if (better) {
-                best_hit_slot = (int32_t)s;
-                best_hit = r;
-            }
-        }
-        if (best_hit_slot >= 0) {
-            const Slot& sl = slots[(size_t)best_hit_slot];
-            if (best_hit.is_byte_hit || best_hit.is_visible_hit) {
-                out_slot_hit = probe_reuse_candidate(
-                    req, sl.live_tokens, sl.live_rendered, sl.live_visible, sl.live_images, true);
-                if (out_slot_hit.cached_tokens > 0u) return best_hit_slot;
-            } else {
-                out_slot_hit = best_hit;
-                return best_hit_slot;
-            }
-        }
-
-        /* Speculative Slot-0 affinity: when no other request is active and no live
-         * prefix hit matched above, prefer reusing an IDLE slot 0 (which will be cleanly archived
-         * into the prefix cache before reset) over a FREE slot 1..max_batch-1 so solo requests
-         * consistently get NVFP4 DFlash2 + SWITCH / MTP-1 / SuffixIndex! */
-        if (caps.has_speculation && slots[0].state == SlotState::IDLE) {
-            bool any_active = false;
+        /* Prompt-logprob requests MUST perform a cold full-prompt teacher-forced prefill from pos 0
+         * (zero prefix-cache or live-slot reuse), so skip Tier 1 prefix probing & slot-0 spec affinity. */
+        if (!req.return_prompt_logprobs) {
+            /* Tier 1 (score > 0): IDLE slot with longest live reusable prefix (0 ms restore!) */
+            const auto req_sk = req.steering.prefill_cache_key();
+            int32_t best_hit_slot = -1;
+            ReuseProbeResult best_hit{};
             for (uint32_t s = 0u; s < max_batch; ++s) {
-                if (slots[s].state == SlotState::PREFILLING || slots[s].state == SlotState::DECODING) {
-                    any_active = true;
-                    break;
+                const Slot& sl = slots[s];
+                if (sl.state != SlotState::IDLE || sl.pos == 0u) continue;
+                if (sl.live_steer_key != req_sk) continue;
+                ReuseProbeResult r = probe_reuse_candidate(
+                    req, sl.live_tokens, sl.live_rendered, sl.live_visible, sl.live_images, false);
+                if (r.cached_tokens == 0u) continue;
+                const bool better =
+                    (r.cached_tokens > best_hit.cached_tokens) ||
+                    (r.cached_tokens == best_hit.cached_tokens && !r.is_visible_hit && best_hit.is_visible_hit);
+                if (better) {
+                    best_hit_slot = (int32_t)s;
+                    best_hit = r;
                 }
             }
-            if (!any_active) {
-                return 0;
+            if (best_hit_slot >= 0) {
+                const Slot& sl = slots[(size_t)best_hit_slot];
+                if (best_hit.is_byte_hit || best_hit.is_visible_hit) {
+                    out_slot_hit = probe_reuse_candidate(
+                        req, sl.live_tokens, sl.live_rendered, sl.live_visible, sl.live_images, true);
+                    if (out_slot_hit.cached_tokens > 0u) return best_hit_slot;
+                } else {
+                    out_slot_hit = best_hit;
+                    return best_hit_slot;
+                }
+            }
+
+            /* Speculative Slot-0 affinity: when no other request is active and no live
+             * prefix hit matched above, prefer reusing an IDLE slot 0 (which will be cleanly archived
+             * into the prefix cache before reset) over a FREE slot 1..max_batch-1 so solo requests
+             * consistently get NVFP4 DFlash2 + SWITCH / MTP-1 / SuffixIndex! */
+            if (!req.return_gen_logprobs && caps.has_speculation && slots[0].state == SlotState::IDLE) {
+                bool any_active = false;
+                for (uint32_t s = 0u; s < max_batch; ++s) {
+                    if (slots[s].state == SlotState::PREFILLING || slots[s].state == SlotState::DECODING) {
+                        any_active = true;
+                        break;
+                    }
+                }
+                if (!any_active) {
+                    return 0;
+                }
             }
         }
 
@@ -1899,16 +1918,23 @@ struct SparklesScheduler::Impl {
                         if (s_cand < 0) continue;
 
                         int64_t score = -(int64_t)i * 64; /* FIFO tie-breaker */
+                        uint32_t est_cached = 0u;
                         if (rp.cached_tokens > 0u) {
+                            est_cached = rp.cached_tokens;
                             score += 100000 + (int64_t)std::min<uint32_t>(rp.cached_tokens, 65536u);
                         } else if (paged_kv && !checkpoints.empty()) {
                             const uint32_t rpages = count_radix_prefix_pages(
                                 cand.spec.prompt_tokens, cand.spec.images,
                                 cand.spec.steering.prefill_cache_key());
                             if (rpages > 0u) {
-                                score += 50000 + (int64_t)std::min<uint32_t>(rpages * page_tokens, 32768u);
+                                est_cached = rpages * page_tokens;
+                                score += 50000 + (int64_t)std::min<uint32_t>(est_cached, 32768u);
                             }
                         }
+                        /* SRPT preference on remaining uncached prompt length (tie-broken by arrival order) */
+                        const uint32_t cand_len = (uint32_t)cand.spec.prompt_tokens.size();
+                        const uint32_t est_rem  = (cand_len > est_cached) ? (cand_len - est_cached) : 0u;
+                        score -= (int64_t)(std::min<uint32_t>(est_rem, 65536u) / 64u);
                         /* Coalesce with active PREFILLING / DECODING wave sharing prompt prefix/domain */
                         bool dom_match = false, pfx_match = false;
                         for (uint32_t s = 0u; s < max_batch; ++s) {
@@ -1962,16 +1988,20 @@ struct SparklesScheduler::Impl {
             return;
         }
 
-        /* Check if HybridPrefixCache (or KvDiskStore) has an even longer hit than the slot_hit */
+        /* Check if HybridPrefixCache (or KvDiskStore) has an even longer hit than the slot_hit.
+         * Bypass prefix cache AND live-slot reuse completely when prompt logprobs are requested
+         * so every prompt token [1..P-1] is scored from a clean cold prefill starting at pos 0. */
         ReuseProbeResult cp_hit{};
-        std::shared_ptr<CheckpointEntry> best_cp = find_best_checkpoint(sp, cp_hit, slot_hit.cached_tokens);
+        std::shared_ptr<CheckpointEntry> best_cp = sp.return_prompt_logprobs
+            ? nullptr
+            : find_best_checkpoint(sp, cp_hit, slot_hit.cached_tokens);
 
         /* Under speculative serving (greedy OR lossless stochastic DFlash2 / Batched MTP-1), restoring a tiny
          * prefix checkpoint (< 64 tokens, e.g. the 13-token default chat header) that lacks
          * preserved speculative KV state saves < 4 ms of prefill while sacrificing 1.3-3x decode
          * throughput. Skip tiny non-speculative checkpoints when speculation can run instead. */
-        const bool need_df_spec = caps.has_block_spec;
-        const bool need_mtp_spec = caps.has_mtp &&
+        const bool need_df_spec = caps.has_block_spec && !sp.return_prompt_logprobs && !sp.return_gen_logprobs;
+        const bool need_mtp_spec = caps.has_mtp && !sp.return_prompt_logprobs && !sp.return_gen_logprobs &&
                                    (sl.slot_id == 0u || caps.has_batch_mtp);
         const bool cp_has_spec = best_cp && (!caps.uses_state_snapshots || best_cp->snap != nullptr) &&
                                  ((need_df_spec && backend->snapshot_has_block_spec(best_cp->snap)) ||
@@ -1982,6 +2012,7 @@ struct SparklesScheduler::Impl {
         }
 
         const bool use_slot_live =
+            !sp.return_prompt_logprobs &&
             (sl.state == SlotState::IDLE) &&
             (slot_hit.cached_tokens > 0u) &&
             (slot_hit.cached_tokens >= cp_hit.cached_tokens);
@@ -2133,6 +2164,14 @@ struct SparklesScheduler::Impl {
         ar->sampling.presence_reset = true;
         ar->in_tool_call = false;
         ar->in_think     = sp.start_in_think;
+        if (sp.return_prompt_logprobs || sp.return_gen_logprobs) {
+            sl.mtp_valid = false;
+            sl.df_valid  = false;
+        }
+        if (sp.return_prompt_logprobs) {
+            ar->handle->prompt_logprobs.assign(ar->effective_tokens.size(),
+                                               std::numeric_limits<float>::quiet_NaN());
+        }
         ar->handle->prompt_tokens = (uint32_t)ar->effective_tokens.size();
         ar->handle->cached_tokens = ar->cached_tokens;
         ar->handle->visible_hit   = ar->visible_hit;
@@ -2147,9 +2186,10 @@ struct SparklesScheduler::Impl {
             ? ((ar->prefill_offset / cfg.periodic_checkpoint_stride) + 1u) * cfg.periodic_checkpoint_stride
             : 0u;
 
-        sl.prefix_hash    = ar->prefix_hash;
-        sl.domain_hash    = ar->domain_hash;
-        sl.live_steer_key = sp.steering.prefill_cache_key();
+        sl.prefix_hash         = ar->prefix_hash;
+        sl.domain_hash         = ar->domain_hash;
+        sl.last_prompt_ckpt_id = 0ull;
+        sl.live_steer_key      = sp.steering.prefill_cache_key();
         sl.req            = std::move(ar);
         sl.state          = SlotState::PREFILLING;
         sl.last_active_ts = mono_sec();
@@ -2171,7 +2211,7 @@ struct SparklesScheduler::Impl {
         for (size_t i = start; i < n; ++i) {
             const Slot& sl = slots[deferred_ckpt_slots[i]];
             if (sl.state == SlotState::IDLE && sl.pos >= page_tokens) {
-                save_prefix_checkpoint(sl, sl.live_rendered, sl.live_visible);
+                save_prefix_checkpoint(sl, sl.live_rendered, sl.live_visible, sl.last_prompt_ckpt_id);
             }
         }
         deferred_ckpt_slots.clear();
@@ -2212,6 +2252,14 @@ struct SparklesScheduler::Impl {
         }
 
         const bool is_err = (strcmp(finish_reason, "error") == 0);
+        const bool is_completed =
+            (strcmp(finish_reason, "stop") == 0) ||
+            (strcmp(finish_reason, "length") == 0) ||
+            (strcmp(finish_reason, "cancelled") == 0 &&
+             ar.handle->completed_by_client.load(std::memory_order_acquire));
+        if (is_completed) {
+            requests_completed_total.fetch_add(1ull, std::memory_order_relaxed);
+        }
         FastTokenEvent done_fe{};
         done_fe.flags = FastTokenEvent::FLAG_FINISHED |
                         (is_err ? FastTokenEvent::FLAG_ERROR : 0u) |
@@ -2246,7 +2294,7 @@ struct SparklesScheduler::Impl {
                 if (defer_checkpoint) {
                     deferred_ckpt_slots.push_back(sl.slot_id);
                 } else {
-                    save_prefix_checkpoint(sl, sl.live_rendered, sl.live_visible);
+                    save_prefix_checkpoint(sl, sl.live_rendered, sl.live_visible, sl.last_prompt_ckpt_id);
                 }
             }
         } else {
@@ -2261,10 +2309,11 @@ struct SparklesScheduler::Impl {
         const uint32_t total_len = (uint32_t)ar.effective_tokens.size();
         const uint32_t remaining = (total_len > ar.prefill_offset) ? (total_len - ar.prefill_offset) : 0u;
         uint32_t chunk = std::min(remaining, max_chunk);
-        uint32_t save_ckpt_type = 0u; /* 0 = none, 1 = turn anchor, 2 = periodic/pre-tail */
+        uint32_t save_ckpt_type = 0u; /* 0 = none, 1 = turn anchor, 2 = periodic stride, 3 = pre-tail prompt end */
         uint32_t ckpt_idx_hit   = 0u;
 
-        if (paged_kv && cfg.max_prefix_checkpoints > 0u && !ar.visible_hit && chunk > 0u) {
+        if (paged_kv && cfg.max_prefix_checkpoints > 0u && !ar.visible_hit &&
+            !ar.spec.return_prompt_logprobs && chunk > 0u) {
             /* 1. Turn-boundary anchor (<|im_start|>user / assistant) */
             if (ar.next_ckpt_idx < ar.spec.turn_checkpoints.size()) {
                 const uint32_t anchor = ar.spec.turn_checkpoints[ar.next_ckpt_idx];
@@ -2284,18 +2333,23 @@ struct SparklesScheduler::Impl {
                     save_ckpt_type = 2u;
                 }
             }
-            /* 3. Pre-tail 16-aligned checkpoint ONLY for prompts without chat turn anchors
-             * (e.g., raw /v1/completions) and only when both sides stay >= 48 tokens (Tensor-Core path),
-             * never mid-image. */
+            /* 3. Prompt-end replay checkpoint ONLY for prompts without chat turn anchors
+             * (e.g., raw /v1/completions), never mid-image:
+             *   - Long prompts (>= 1024 tokens): exact N-1 checkpoint so immediate replay
+             *     re-prefills only 1 token instead of 48..63 tokens (~3x faster replay TTFT).
+             *   - Short prompts (128..1023 tokens): 16-aligned pre-tail keeping both sides
+             *     >= 48 tokens on the Tensor-Core prefill path. */
             if (save_ckpt_type == 0u && ar.spec.turn_checkpoints.empty() && total_len >= 128u) {
-                uint32_t pre_tail = ((total_len - 48u) / page_tokens) * page_tokens;
+                uint32_t pre_tail = (total_len >= 1024u)
+                    ? (total_len - 1u)
+                    : (((total_len - 48u) / page_tokens) * page_tokens);
                 if (!ar.images.empty()) {
                     pre_tail = snap_pos_past_image(ar.images, pre_tail);
                 }
                 if (pre_tail >= ar.prefill_offset + 48u && pre_tail < total_len &&
-                    pre_tail <= ar.prefill_offset + chunk) {
+                    pre_tail <= ar.prefill_offset + chunk && pre_tail >= page_tokens) {
                     chunk = pre_tail - ar.prefill_offset;
-                    save_ckpt_type = 2u;
+                    save_ckpt_type = 3u;
                 }
             }
         }
@@ -2306,7 +2360,8 @@ struct SparklesScheduler::Impl {
     }
 
     void complete_slot_prefill_chunk(Slot& sl, uint32_t chunk, uint32_t save_ckpt_type,
-                                     uint32_t ckpt_idx_hit, bool is_last, int32_t first_tok, double now)
+                                     uint32_t ckpt_idx_hit, bool is_last, int32_t first_tok, double now,
+                                     float first_tok_lp = 0.0f, bool has_first_tok_lp = false)
     {
         ActiveRequest& ar = *sl.req;
         const uint32_t total_len = (uint32_t)ar.effective_tokens.size();
@@ -2355,10 +2410,17 @@ struct SparklesScheduler::Impl {
                 ar.spec.turn_vis_offsets[ckpt_idx_hit] <= ar.spec.visible_bytes.size()) {
                 vb = ar.spec.visible_bytes.substr(0, ar.spec.turn_vis_offsets[ckpt_idx_hit]);
             }
-            save_prefix_checkpoint(sl, rb, vb, 0ull, false, true /* promote shared turn anchor on concurrent dedup */);
+            sl.last_prompt_ckpt_id = save_prefix_checkpoint(
+                sl, rb, vb, 0ull, false, true /* promote shared turn anchor on concurrent dedup */);
             ar.next_ckpt_idx = ckpt_idx_hit + 1u;
         } else if (save_ckpt_type == 2u) {
             save_prefix_checkpoint(sl, "", "", 0ull, true /* is_periodic -> 2Q probation tier */);
+        } else if (save_ckpt_type == 3u) {
+            /* Pre-tail prompt-end checkpoint for raw/token-ID completions: pin its ID on the slot
+             * so post-decode finish_slot_request archiving never cannibalizes a long (>8K)
+             * prompt-end checkpoint before an immediate replay arrives. */
+            sl.last_prompt_ckpt_id = save_prefix_checkpoint(
+                sl, "", "", 0ull, false /* prompt-end checkpoint */);
         }
 
         /* Always advance next_periodic_pos past sl.pos so periodic checkpointing never stalls
@@ -2389,6 +2451,10 @@ struct SparklesScheduler::Impl {
 
         /* Emit first generated token (note: first_tok has NOT been fed back into model yet!) */
         ar.generated_count = 1u;
+        if (!ar.has_first_token) {
+            ar.has_first_token = true;
+            ar.first_token_ts  = now;
+        }
         ar.generated_tokens.push_back(first_tok);
         ar.cur_token = first_tok;
         observe_phase_token(ar, first_tok);
@@ -2403,6 +2469,8 @@ struct SparklesScheduler::Impl {
             ev.cached_tokens      = ar.cached_tokens;
             ev.completion_tokens  = 1u;
             ev.visible_prefix_hit = ar.visible_hit;
+            ev.token_logprob      = first_tok_lp;
+            ev.has_logprob        = has_first_tok_lp;
             push_event(ar.handle, std::move(ev));
         }
 
@@ -2419,29 +2487,113 @@ struct SparklesScheduler::Impl {
         }
     }
 
-    /* Adaptive Three-Speed Prefill Quantum (Solo / Interactive-Mixed / Long-Context Backlog):
+    /* Adaptive Two-Tier Prefill Quantum (Full TC Chunk vs Small Interactive Suffix):
      * - solo (active_decodes == 0): full-throughput TC prefill chunk (solo_prefill_quantum, e.g. 4096)
-     * - mixed with interactive backlog (< 8K rem): small mixed_prefill_quantum (256) so active ITL stays smooth
-     * - mixed with massive long-context backlog (>= 8K..32K rem, e.g. 128k c8 / 256k c4 under SRPT):
-     *   scales chunk smoothly up toward solo_prefill_quantum so MoE weight reads stay at peak Tensor-Core
-     *   efficiency instead of thrashing tiny 256-token chunks across hundreds of thousands of tokens! */
+     * - mixed with substantial backlog (>= 1024 rem): sustain full TC prefill chunks up to 4096
+     *   (capped by solo_q and engine prefill_chunk_cap, ~0.5-0.8 s per chunk) — eliminating the
+     *   old <8K -> 256 cliff that chopped 8K tails into 32 tiny waves!
+     * - mixed with tiny suffix (< 1024 rem): low-latency mixed_prefill_quantum (default 256 <= 512)
+     *   piggybacked directly with active decoders. */
     uint32_t compute_prefill_budget(uint32_t active_decodes, uint64_t total_prefill_rem) const {
-        const uint32_t solo_q  = std::max(cfg.solo_prefill_quantum, 1024u);
         const uint32_t mixed_q = std::max(cfg.mixed_prefill_quantum, 16u);
+        const uint32_t solo_q  = std::max(cfg.solo_prefill_quantum, mixed_q);
         uint32_t raw_budget = solo_q;
         if (active_decodes > 0u) {
-            uint32_t target_q = mixed_q;
-            if (total_prefill_rem >= 32768ull) {
-                target_q = solo_q;
-            } else if (total_prefill_rem >= 16384ull) {
-                target_q = std::min(solo_q, std::max(mixed_q, 2048u));
-            } else if (total_prefill_rem >= 8192ull) {
-                target_q = std::min(solo_q, std::max(mixed_q, 1024u));
+            if (total_prefill_rem >= 1024ull) {
+                raw_budget = std::min(solo_q, std::max(mixed_q, 4096u));
+            } else {
+                raw_budget = std::min(solo_q, mixed_q);
             }
-            raw_budget = std::min(solo_q, target_q);
         }
         const uint32_t engine_cap = caps.prefill_chunk_cap;
         return (engine_cap > 0u) ? std::min(raw_budget, engine_cap) : raw_budget;
+    }
+
+    /* Check whether active DECODING slots can execute a lossless speculative decode step
+     * (Fast Path A slot0 spec, Fast Path A1.5 batched block/suffix spec, or Fast Path A2 batched MTP). */
+    bool can_run_decoupled_spec_decode(uint32_t n_decoding) const {
+        if (n_decoding == 0u || !caps.has_speculation) return false;
+        if (n_decoding == 1u) {
+            if (slots[0].state == SlotState::DECODING && slots[0].req &&
+                !slots[0].req->handle->cancelled.load(std::memory_order_acquire)) {
+                const Slot& sl = slots[0];
+                const ActiveRequest& ar = *sl.req;
+                const bool can_spec = (sl.mtp_valid || sl.df_valid || caps.has_suffix_spec);
+                if (can_spec && ar.generated_count < ar.spec.max_tokens && sl.pos + 1u < max_ctx) {
+                    return true;
+                }
+            }
+            if (caps.has_batch_block_spec && caps.batch_block_spec_cap >= 1u) {
+                for (uint32_t s = 0u; s < max_batch; ++s) {
+                    const Slot& sl = slots[s];
+                    if (sl.state != SlotState::DECODING || !sl.req ||
+                        sl.req->handle->cancelled.load(std::memory_order_acquire)) {
+                        continue;
+                    }
+                    const ActiveRequest& ar = *sl.req;
+                    if (sl.pos + 2u <= max_ctx && ar.generated_count + 2u <= ar.spec.max_tokens) {
+                        const bool df_ok = caps.has_block_spec && sl.df_valid &&
+                                           backend->block_spec_slot_valid(sl.slot_id);
+                        const bool sf_ok = !df_ok && caps.has_suffix_spec &&
+                                           (!caps.has_batch_mtp || backend->suffix_batch_has_match(1u, &sl.slot_id));
+                        if (df_ok || sf_ok) return true;
+                    }
+                }
+            }
+            return false;
+        }
+        if (caps.has_batch_block_spec && n_decoding <= caps.batch_block_spec_cap) {
+            bool all_ok = true;
+            bool all_df = caps.has_block_spec;
+            bool any_multi = false;
+            uint32_t sids[32]{};
+            uint32_t n_sids = 0u;
+            for (uint32_t s = 0u; s < max_batch; ++s) {
+                const Slot& sl = slots[s];
+                if (sl.state != SlotState::DECODING || !sl.req ||
+                    sl.req->handle->cancelled.load(std::memory_order_acquire)) {
+                    continue;
+                }
+                const ActiveRequest& ar = *sl.req;
+                if (n_sids < 32u) sids[n_sids++] = sl.slot_id;
+                if (sl.pos + 2u > max_ctx || ar.generated_count >= ar.spec.max_tokens) {
+                    all_ok = false;
+                    break;
+                }
+                if (ar.spec.max_tokens - ar.generated_count >= 2u) any_multi = true;
+                if (all_df && (!sl.df_valid || !backend->block_spec_slot_valid(sl.slot_id))) {
+                    all_df = false;
+                }
+            }
+            const bool sf_only = !all_df && caps.has_suffix_spec && n_sids > 0u &&
+                                 (!caps.has_batch_mtp || backend->suffix_batch_has_match(n_sids, sids));
+            if (all_ok && any_multi && n_sids > 0u && (all_df || sf_only)) return true;
+        }
+        if (caps.has_batch_mtp && n_decoding <= caps.batch_mtp_cap) {
+            const uint32_t max_kd = std::max<uint32_t>(1u, caps.batch_mtp_depth);
+            const bool use_adaptive = caps.mtp_adaptive && (max_kd > 1u);
+            bool all_mtp = true;
+            uint32_t live_cnt = 0u;
+            for (uint32_t s = 0u; s < max_batch; ++s) {
+                const Slot& sl = slots[s];
+                if (sl.state != SlotState::DECODING || !sl.req ||
+                    sl.req->handle->cancelled.load(std::memory_order_acquire)) {
+                    continue;
+                }
+                ++live_cnt;
+                const ActiveRequest& ar = *sl.req;
+                const uint32_t headroom = (sl.pos + 1u < max_ctx) ? (max_ctx - sl.pos - 1u) : 0u;
+                if (!sl.mtp_valid || sl.pos == 0u || headroom == 0u ||
+                    (!use_adaptive && headroom < max_kd) ||
+                    ar.generated_count >= ar.spec.max_tokens ||
+                    backend->mtp_slot_pos(sl.slot_id) != sl.pos - 1u) {
+                    all_mtp = false;
+                    break;
+                }
+            }
+            if (all_mtp && live_cnt >= 2u) return true;
+        }
+        return false;
     }
 
     /* Run ONE chunked prefill slice for slot sl (with adaptive solo vs backlog-aware mixed quantum) */
@@ -2479,28 +2631,71 @@ struct SparklesScheduler::Impl {
             sl.df_valid  = false;
         }
         int32_t first_tok = 0;
+        float   first_tok_lp = 0.0f;
+        bool    has_first_tok_lp = false;
         SamplingParams sp_step = ar.sampling;
         if (compute_first) ar.sampling.counter += 1ull;
         apply_slot_steering(sl);
 
-        const uint32_t suffix_poff = ar.prefill_offset - ar.cached_tokens;
-        const bool ok = !ar.suffix_prefill_images.empty()
-            ? backend->prefill_chunk_multimodal(
-                  sl.slot_id,
-                  ar.effective_tokens.data() + ar.prefill_offset,
-                  chunk,
-                  ar.suffix_prefill_images.data(),
-                  (uint32_t)ar.suffix_prefill_images.size(),
-                  suffix_poff,
-                  compute_first, &sp_step,
-                  compute_first ? &first_tok : nullptr,
-                  init_spec)
-            : backend->prefill_chunk(
-                  sl.slot_id,
-                  ar.effective_tokens.data() + ar.prefill_offset,
-                  chunk, compute_first, &sp_step,
-                  compute_first ? &first_tok : nullptr,
-                  init_spec);
+        const bool use_logprob_prefill =
+            ar.spec.return_prompt_logprobs ||
+            (is_last && compute_first && ar.spec.return_gen_logprobs);
+
+        bool ok = false;
+        if (use_logprob_prefill) {
+            if (!caps.has_prompt_logprobs) {
+                finish_slot_request(sl, "error", false);
+                return true;
+            }
+            std::vector<int32_t> target_next(chunk, -1);
+            std::vector<float>   chunk_lps(chunk, std::numeric_limits<float>::quiet_NaN());
+            if (ar.spec.return_prompt_logprobs) {
+                for (uint32_t i = 0u; i < chunk; ++i) {
+                    const uint32_t next_idx = ar.prefill_offset + i + 1u;
+                    if (next_idx < total_len) {
+                        target_next[i] = ar.effective_tokens[next_idx];
+                    }
+                }
+            }
+            has_first_tok_lp = compute_first && ar.spec.return_gen_logprobs;
+            ok = backend->prefill_chunk_logprobs(
+                sl.slot_id,
+                ar.effective_tokens.data() + ar.prefill_offset,
+                chunk,
+                target_next.data(),
+                chunk_lps.data(),
+                compute_first,
+                &sp_step,
+                compute_first ? &first_tok : nullptr,
+                has_first_tok_lp ? &first_tok_lp : nullptr);
+            if (ok && ar.spec.return_prompt_logprobs) {
+                for (uint32_t i = 0u; i < chunk; ++i) {
+                    const uint32_t next_idx = ar.prefill_offset + i + 1u;
+                    if (next_idx < total_len && next_idx < ar.handle->prompt_logprobs.size()) {
+                        ar.handle->prompt_logprobs[next_idx] = chunk_lps[i];
+                    }
+                }
+            }
+        } else {
+            const uint32_t suffix_poff = ar.prefill_offset - ar.cached_tokens;
+            ok = !ar.suffix_prefill_images.empty()
+                ? backend->prefill_chunk_multimodal(
+                      sl.slot_id,
+                      ar.effective_tokens.data() + ar.prefill_offset,
+                      chunk,
+                      ar.suffix_prefill_images.data(),
+                      (uint32_t)ar.suffix_prefill_images.size(),
+                      suffix_poff,
+                      compute_first, &sp_step,
+                      compute_first ? &first_tok : nullptr,
+                      init_spec)
+                : backend->prefill_chunk(
+                      sl.slot_id,
+                      ar.effective_tokens.data() + ar.prefill_offset,
+                      chunk, compute_first, &sp_step,
+                      compute_first ? &first_tok : nullptr,
+                      init_spec);
+        }
 
         if (!ok) {
             backend->sync_stream();
@@ -2508,7 +2703,8 @@ struct SparklesScheduler::Impl {
             return true;
         }
 
-        complete_slot_prefill_chunk(sl, chunk, save_ckpt_type, ckpt_idx_hit, is_last, first_tok, mono_sec());
+        complete_slot_prefill_chunk(sl, chunk, save_ckpt_type, ckpt_idx_hit, is_last, first_tok, mono_sec(),
+                                    first_tok_lp, has_first_tok_lp);
         return true;
     }
 
@@ -2760,14 +2956,9 @@ struct SparklesScheduler::Impl {
             total_prefill_rem += (uint64_t)((uint32_t)ar.effective_tokens.size() - ar.prefill_offset);
         }
         /* Sarathi-style total wave token budget (T_prefill + B_dec <= total_budget):
-         * Caps mixed waves at <= 2048 tokens (<= ~260ms on GB10) so active decoders never stall
-         * for 550ms while preserving ~95% of peak prefill throughput and exact 128-row tile alignment. */
+         * Uses full TC prefill chunks (up to 4096, capped by engine prefill_chunk_cap) while
+         * total_prefill_rem >= 1024 and reserves tiny mixed quanta only when < 1024. */
         uint32_t total_budget = compute_prefill_budget(B_dec, total_prefill_rem);
-        const uint32_t mixed_cap = (total_prefill_rem >= 32768ull)
-            ? std::max(cfg.mixed_prefill_quantum, 2048u)
-            : ((total_prefill_rem >= 8192ull) ? std::max(cfg.mixed_prefill_quantum, 1024u)
-                                              : std::max(cfg.mixed_prefill_quantum, 16u));
-        total_budget = std::min(total_budget, mixed_cap);
         if (caps.prefill_chunk_cap > 0u) {
             total_budget = std::min(total_budget, caps.prefill_chunk_cap);
         }
@@ -3036,7 +3227,7 @@ struct SparklesScheduler::Impl {
     }
 
     /* Run ONE decode step across all active DECODING slots */
-    bool run_decode_step(bool any_prefilling, bool any_waiting) {
+    bool run_decode_step(bool any_prefilling, bool any_waiting, bool allow_slot0_spec = false) {
         auto& active_slots = scratch_active_slots;
         active_slots.clear();
         if (active_slots.capacity() < max_batch) active_slots.reserve(max_batch);
@@ -3054,17 +3245,83 @@ struct SparklesScheduler::Impl {
 
         const uint32_t B = (uint32_t)active_slots.size();
 
+        /* Isolated logprob decode path: any slot requesting per-token generation logprobs runs
+         * single-slot decode_slot_logprob (never speculatively drafted or batched). */
+        int32_t lp_decode_slot = -1;
+        for (uint32_t s : active_slots) {
+            if (slots[s].req && slots[s].req->spec.return_gen_logprobs) {
+                lp_decode_slot = (int32_t)s;
+                break;
+            }
+        }
+        if (lp_decode_slot >= 0) {
+            Slot& sl = slots[(size_t)lp_decode_slot];
+            ActiveRequest& ar = *sl.req;
+            if (!caps.has_prompt_logprobs || !ensure_slot_pages(sl, sl.pos + 1u)) {
+                finish_slot_request(sl, "error", false);
+                return true;
+            }
+            const int32_t in_tok = ar.cur_token;
+            SamplingParams sp_step = ar.sampling;
+            ar.sampling.counter += 1ull;
+            sl.mtp_valid = false;
+            sl.df_valid  = false;
+            apply_slot_steering(sl);
+
+            int32_t nt = 0;
+            float   lp = 0.0f;
+            if (!backend->decode_slot_logprob(sl.slot_id, in_tok, &sp_step, &nt, &lp)) {
+                backend->sync_stream();
+                finish_slot_request(sl, "error", false);
+                return true;
+            }
+            const double now = mono_sec();
+            {
+                std::lock_guard<std::mutex> lk(stats_mu);
+                stats.total_decode_tokens += 1u;
+            }
+            sl.live_tokens.push_back(in_tok);
+            sl.pos = backend->session_pos(sl.slot_id);
+            sl.last_active_ts = now;
+
+            ar.generated_count += 1u;
+            ar.generated_tokens.push_back(nt);
+            ar.cur_token = nt;
+            observe_phase_token(ar, nt);
+
+            const bool is_eos = !ar.spec.ignore_eos && caps.is_eos_token(nt);
+            if (!is_eos) {
+                TokenEvent ev{};
+                ev.token_id           = nt;
+                ev.is_token           = true;
+                ev.prompt_tokens      = (uint32_t)ar.effective_tokens.size();
+                ev.cached_tokens      = ar.cached_tokens;
+                ev.completion_tokens  = ar.generated_count;
+                ev.visible_prefix_hit = ar.visible_hit;
+                ev.token_logprob      = lp;
+                ev.has_logprob        = true;
+                push_event(ar.handle, std::move(ev));
+            }
+            if (is_eos) {
+                finish_slot_request(sl, "stop", true);
+            } else if (ar.generated_count >= ar.spec.max_tokens || sl.pos >= max_ctx) {
+                finish_slot_request(sl, "length", true);
+            }
+            return true;
+        }
+
         /* Fast Path A: Single-user lossless speculative decode on slot 0 (MTP / block spec / SuffixIndex).
          * Supports BOTH greedy (T <= 0) AND exact stochastic rejection sampling (T > 0)! */
-        if (B == 1u && active_slots[0] == 0u && !any_prefilling && !any_waiting &&
+        if (B == 1u && active_slots[0] == 0u &&
+            ((!any_prefilling && !any_waiting) || allow_slot0_spec) &&
             caps.has_speculation) {
             Slot& sl = slots[0];
             ActiveRequest& ar = *sl.req;
             const bool can_spec = (sl.mtp_valid || sl.df_valid || caps.has_suffix_spec);
             if (can_spec && ar.generated_count < ar.spec.max_tokens && sl.pos + 1u < max_ctx) {
                 const uint32_t rem_emit = ar.spec.max_tokens - ar.generated_count;
-                /* Ensure lookahead KV pages for up to max_block_spec_emit / extended suffix burst (<=16) tokens */
-                const uint32_t lookahead = std::min(max_ctx, sl.pos + std::max(16u, caps.max_block_spec_emit));
+                /* Ensure lookahead KV pages for up to max_block_spec_emit / 3-step chained DFlash2 / suffix burst (<=24) tokens */
+                const uint32_t lookahead = std::min(max_ctx, sl.pos + std::max(24u, caps.max_block_spec_emit));
                 if (ensure_slot_pages(sl, lookahead)) {
                     const uint32_t pos_before = sl.pos;
                     std::vector<int32_t> emitted;
@@ -3073,9 +3330,9 @@ struct SparklesScheduler::Impl {
                     const bool ran_df = (sl.df_valid && caps.has_block_spec) ||
                                         (caps.has_suffix_spec && backend->suffix_batch_has_match(1u, &s0));
                     apply_slot_steering(sl);
-                    if (!backend->spec_step_slot0(
+                    if (!backend->spec_step_slot0_ex(
                             ar.cur_token, rem_emit, sl.mtp_valid, sl.df_valid, emitted,
-                            &step_drafted, &step_accepted, &ar.sampling)) {
+                            &step_drafted, &step_accepted, &ar.sampling, ar.spec.ignore_eos)) {
                         backend->sync_stream();
                         finish_slot_request(sl, "error", false);
                         return true;
@@ -3195,34 +3452,37 @@ struct SparklesScheduler::Impl {
                         }
                     }
 
-                    auto& slot_ids    = scratch_slot_ids;
-                    auto& in_toks     = scratch_in_toks;
-                    auto& max_emits   = scratch_max_emits;
-                    auto& sp_arr      = scratch_sp_arr;
-                    auto& out_toks_8x = scratch_out_toks_8x;
-                    auto& out_cnt     = scratch_out_cnt;
+                    auto& slot_ids        = scratch_slot_ids;
+                    auto& in_toks         = scratch_in_toks;
+                    auto& max_emits       = scratch_max_emits;
+                    auto& sp_arr          = scratch_sp_arr;
+                    auto& out_toks_8x     = scratch_out_toks_8x;
+                    auto& out_cnt         = scratch_out_cnt;
+                    auto& ignore_eos_mask = scratch_ignore_eos;
                     slot_ids.resize(B);
                     in_toks.resize(B);
                     max_emits.resize(B);
                     sp_arr.resize(B);
+                    ignore_eos_mask.resize(B);
                     out_toks_8x.assign((size_t)B * BatchSpecResult::MAX_EMIT_PER_SLOT, 0);
                     out_cnt.assign(B, 0u);
                     for (uint32_t i = 0u; i < B; ++i) {
                         Slot& sl = slots[active_slots[i]];
                         ActiveRequest& ar = *sl.req;
-                        slot_ids[i]  = sl.slot_id;
-                        in_toks[i]   = ar.cur_token;
-                        max_emits[i] = ar.spec.max_tokens - ar.generated_count;
-                        sp_arr[i]    = ar.sampling;
+                        slot_ids[i]        = sl.slot_id;
+                        in_toks[i]         = ar.cur_token;
+                        max_emits[i]       = ar.spec.max_tokens - ar.generated_count;
+                        sp_arr[i]          = ar.sampling;
+                        ignore_eos_mask[i] = ar.spec.ignore_eos ? 1u : 0u;
                         apply_slot_steering(sl);
                     }
 
                     BatchSpecResult sres{};
                     sres.out_tokens_stride8 = out_toks_8x.data();
                     sres.out_counts         = out_cnt.data();
-                    if (!backend->spec_step_batch(
+                    if (!backend->spec_step_batch_ex(
                             BatchSpecMode::BLOCK_SPEC, B, slot_ids.data(), in_toks.data(),
-                            max_emits.data(), all_df_ok, sres, sp_arr.data())) {
+                            max_emits.data(), all_df_ok, sres, sp_arr.data(), ignore_eos_mask.data())) {
                         backend->sync_stream();
                         for (uint32_t i = 0u; i < B; ++i) {
                             finish_slot_request(slots[active_slots[i]], "error", false);
@@ -3366,21 +3626,24 @@ struct SparklesScheduler::Impl {
                         }
                     }
 
-                    auto& slot_ids    = scratch_slot_ids;
-                    auto& in_toks     = scratch_in_toks;
-                    auto& sp_arr      = scratch_sp_arr;
-                    auto& out_toks_8x = scratch_out_toks_8x;
-                    auto& out_cnt     = scratch_out_cnt;
+                    auto& slot_ids        = scratch_slot_ids;
+                    auto& in_toks         = scratch_in_toks;
+                    auto& sp_arr          = scratch_sp_arr;
+                    auto& out_toks_8x     = scratch_out_toks_8x;
+                    auto& out_cnt         = scratch_out_cnt;
+                    auto& ignore_eos_mask = scratch_ignore_eos;
                     slot_ids.resize(B);
                     in_toks.resize(B);
                     sp_arr.resize(B);
+                    ignore_eos_mask.resize(B);
                     out_toks_8x.assign((size_t)B * BatchSpecResult::MAX_EMIT_PER_SLOT, 0);
                     out_cnt.assign(B, 0u);
                     for (uint32_t i = 0u; i < B; ++i) {
                         Slot& sl = slots[active_slots[i]];
-                        slot_ids[i] = sl.slot_id;
-                        in_toks[i]  = sl.req->cur_token;
-                        sp_arr[i]   = sl.req->sampling;
+                        slot_ids[i]        = sl.slot_id;
+                        in_toks[i]         = sl.req->cur_token;
+                        sp_arr[i]          = sl.req->sampling;
+                        ignore_eos_mask[i] = sl.req->spec.ignore_eos ? 1u : 0u;
                         apply_slot_steering(sl);
                     }
 
@@ -3389,9 +3652,9 @@ struct SparklesScheduler::Impl {
                     sres.out_counts         = out_cnt.data();
                     sres.req_kd             = caps.mtp_adaptive ? eff_kd : 0u;
                     const double t_mtp0 = use_adaptive ? mono_sec() : 0.0;
-                    if (!backend->spec_step_batch(
+                    if (!backend->spec_step_batch_ex(
                             BatchSpecMode::MTP1, B, slot_ids.data(), in_toks.data(),
-                            nullptr, false, sres, sp_arr.data())) {
+                            nullptr, false, sres, sp_arr.data(), ignore_eos_mask.data())) {
                         backend->sync_stream();
                         for (uint32_t i = 0u; i < B; ++i) {
                             finish_slot_request(slots[active_slots[i]], "error", false);
@@ -3619,9 +3882,28 @@ struct SparklesScheduler::Impl {
 
         uint32_t n_decoding   = 0u;
         uint32_t n_prefilling = 0u;
-        for (const Slot& sl : slots) {
-            if (sl.state == SlotState::DECODING)   ++n_decoding;
-            if (sl.state == SlotState::PREFILLING) ++n_prefilling;
+        int32_t  lp_prefill_slot = -1;
+        bool     any_lp_decode   = false;
+        uint64_t total_prefill_rem = 0ull;
+        for (uint32_t s = 0u; s < max_batch; ++s) {
+            const Slot& sl = slots[s];
+            if (sl.state == SlotState::DECODING) {
+                ++n_decoding;
+                if (sl.req && sl.req->spec.return_gen_logprobs) any_lp_decode = true;
+            }
+            if (sl.state == SlotState::PREFILLING) {
+                ++n_prefilling;
+                if (sl.req) {
+                    const uint32_t tot = (uint32_t)sl.req->effective_tokens.size();
+                    if (tot > sl.req->prefill_offset) {
+                        total_prefill_rem += (uint64_t)(tot - sl.req->prefill_offset);
+                    }
+                    if (lp_prefill_slot < 0 &&
+                        (sl.req->spec.return_prompt_logprobs || sl.req->spec.return_gen_logprobs)) {
+                        lp_prefill_slot = (int32_t)s;
+                    }
+                }
+            }
         }
         bool any_waiting = false;
         {
@@ -3633,20 +3915,47 @@ struct SparklesScheduler::Impl {
 
         bool did_work = false;
 
-        /* 2. Sarathi-style Mixed Prefill + Decode Piggybacking:
-         *    When BOTH prefilling and decoding slots are active, pack all active decode single-token
-         *    rows alongside prefill chunks into ONE ragged super-batch (1x weight read instead of 2x!).
-         *    When n_prefilling == 0, pure graph-captured DFlash2 / MTP-1 / decode fast paths stay 100% untouched! */
-        if (n_decoding > 0u && n_prefilling > 0u) {
-            did_work = run_mixed_prefill_decode_wave(any_waiting) || did_work;
-            admit_waiting_requests();
+        /* 2. Logprob isolation: prompt/gen-logprob prefills NEVER join ragged superbatches or
+         *    mixed piggyback waves; run one isolated chunk via run_prefill_slice(). */
+        if (lp_prefill_slot >= 0) {
+            if (n_decoding > 0u) {
+                did_work = run_decode_step(true, any_waiting) || did_work;
+                admit_waiting_requests();
+            }
+            did_work = run_prefill_slice(slots[(size_t)lp_prefill_slot], n_decoding) || did_work;
+        } else if (n_decoding > 0u && n_prefilling > 0u) {
+            if (any_lp_decode) {
+                did_work = run_decode_step(true, any_waiting) || did_work;
+                admit_waiting_requests();
+                did_work = run_prefill_ragged_wave(n_decoding) || did_work;
+            } else if (total_prefill_rem >= 2048ull && can_run_decoupled_spec_decode(n_decoding)) {
+                /* Decoupled Batched Spec Tick + Full SRPT Prefill Wave:
+                 * Alternate one SRPT prefill chunk (up to 4096 tokens) with one full batched
+                 * speculative decode step (emitting 2..4+ tokens per active decoder) instead of
+                 * trapping active decoders in 1-token AR Sarathi piggybacking across long prefills. */
+                if (decoupled_spec_turn) {
+                    did_work = run_decode_step(true, any_waiting, /*allow_slot0_spec=*/true) || did_work;
+                    admit_waiting_requests();
+                    decoupled_spec_turn = false;
+                } else {
+                    did_work = run_prefill_ragged_wave(n_decoding) || did_work;
+                    admit_waiting_requests();
+                    decoupled_spec_turn = true;
+                }
+            } else {
+                did_work = run_mixed_prefill_decode_wave(any_waiting) || did_work;
+                admit_waiting_requests();
+                decoupled_spec_turn = false;
+            }
         } else if (n_decoding > 0u) {
             did_work = run_decode_step(false, any_waiting) || did_work;
             admit_waiting_requests();
             last_prefill_slot = -1;
             prefill_leader_streak = 0u;
+            decoupled_spec_turn = false;
         } else if (n_prefilling > 0u) {
             did_work = run_prefill_ragged_wave(0u) || did_work;
+            decoupled_spec_turn = true;
         }
 
         update_stats_snapshot();
@@ -3655,10 +3964,42 @@ struct SparklesScheduler::Impl {
 
     void update_stats_snapshot() {
         uint32_t dec = 0u, pref = 0u, idle = 0u;
+        const double now = mono_sec();
+        /* Build per-slot telemetry outside stats_mu into a thread-local scratch vector
+         * (zero steady-state allocations, race-free even if flush_disk_cache/clear_caches
+         * is invoked from another thread), then swap into stats.slots under stats_mu. */
+        thread_local std::vector<SlotSnapshot> slot_scratch;
+        slot_scratch.clear();
         for (const Slot& sl : slots) {
-            if (sl.state == SlotState::DECODING)   ++dec;
-            if (sl.state == SlotState::PREFILLING) ++pref;
-            if (sl.state == SlotState::IDLE)       ++idle;
+            if (sl.state == SlotState::DECODING)        ++dec;
+            else if (sl.state == SlotState::PREFILLING) ++pref;
+            else if (sl.state == SlotState::IDLE)       ++idle;
+            if (sl.state == SlotState::FREE) continue;
+            SlotSnapshot snap{};
+            snap.slot_id  = (int)sl.slot_id;
+            snap.state    = (sl.state == SlotState::PREFILLING) ? 1 :
+                            (sl.state == SlotState::DECODING)   ? 2 :
+                            (sl.state == SlotState::IDLE)       ? 3 : 0;
+            snap.kv_pages = (int)sl.pages.size();
+            if (sl.req) {
+                const ActiveRequest& ar = *sl.req;
+                snap.request_id       = ar.id;
+                snap.prompt_tokens    = (int)ar.effective_tokens.size();
+                snap.prefill_done     = (int)ar.prefill_offset;
+                snap.cached_tokens    = (int)ar.cached_tokens;
+                snap.generated_tokens = (int)ar.generated_count;
+                snap.max_tokens       = (int)ar.spec.max_tokens;
+                const double elapsed_sec = now - ar.enqueue_ts;
+                snap.elapsed_ms = elapsed_sec * 1000.0;
+                if (ar.has_first_token) {
+                    snap.ttft_ms = (ar.first_token_ts - ar.enqueue_ts) * 1000.0;
+                    if (ar.generated_count > 1u) {
+                        snap.decode_tok_s = (double)(ar.generated_count - 1u) /
+                                            std::max(0.001, now - ar.first_token_ts);
+                    }
+                }
+            }
+            slot_scratch.push_back(snap);
         }
         uint32_t prot_ckpts = 0u;
         for (const auto& cp : checkpoints) {
@@ -3673,6 +4014,7 @@ struct SparklesScheduler::Impl {
         stats.kv_pages_used                = page_pool.used_pages;
         stats.prefix_checkpoints           = (uint32_t)checkpoints.size();
         stats.protected_prefix_checkpoints = prot_ckpts;
+        stats.slots.swap(slot_scratch);
     }
 
     bool has_work_unlocked() {
@@ -3799,6 +4141,7 @@ struct SparklesScheduler::Impl {
         radix_root.checkpoint_id = 0ull;
         steered_radix_roots.clear();
         mtp_adaptive.reset();
+        decoupled_spec_turn = false;
         update_stats_snapshot();
     }
 };
@@ -3940,12 +4283,42 @@ void SparklesScheduler::flush_disk_cache() {
     impl_->update_stats_snapshot();
 }
 
-SchedulerStats SparklesScheduler::stats() {
+SchedulerStats SparklesScheduler::stats(bool include_slots) {
     SchedulerStats out{};
     {
         std::lock_guard<std::mutex> lk(impl_->stats_mu);
-        out = impl_->stats;
+        if (include_slots) {
+            out = impl_->stats;
+        } else {
+            const SchedulerStats& src = impl_->stats;
+            out.active_slots                 = src.active_slots;
+            out.decoding_slots               = src.decoding_slots;
+            out.prefilling_slots             = src.prefilling_slots;
+            out.idle_warm_slots              = src.idle_warm_slots;
+            out.kv_pages_total               = src.kv_pages_total;
+            out.kv_pages_used                = src.kv_pages_used;
+            out.prefix_checkpoints           = src.prefix_checkpoints;
+            out.protected_prefix_checkpoints = src.protected_prefix_checkpoints;
+            out.prefix_cache_hits            = src.prefix_cache_hits;
+            out.visible_cache_hits           = src.visible_cache_hits;
+            out.slot_affinity_hits           = src.slot_affinity_hits;
+            out.prefix_coalesce_hits         = src.prefix_coalesce_hits;
+            out.total_cached_tokens          = src.total_cached_tokens;
+            out.total_requests               = src.total_requests;
+            out.total_prefill_tokens         = src.total_prefill_tokens;
+            out.total_decode_tokens          = src.total_decode_tokens;
+            out.spec_dflash2_steps           = src.spec_dflash2_steps;
+            out.spec_batch_mtp_steps         = src.spec_batch_mtp_steps;
+            out.spec_batch_mtp_k1_steps      = src.spec_batch_mtp_k1_steps;
+            out.spec_batch_mtp_k2_steps      = src.spec_batch_mtp_k2_steps;
+            out.spec_batch_mtp_k3_steps      = src.spec_batch_mtp_k3_steps;
+            out.spec_drafted_tokens          = src.spec_drafted_tokens;
+            out.spec_accepted_tokens         = src.spec_accepted_tokens;
+            out.mixed_piggyback_waves        = src.mixed_piggyback_waves;
+            out.mixed_piggyback_decode_tokens = src.mixed_piggyback_decode_tokens;
+        }
     }
+    out.requests_completed_total = impl_->requests_completed_total.load(std::memory_order_relaxed);
     {
         std::lock_guard<std::mutex> lk(impl_->q_mu);
         out.waiting_requests = (uint32_t)impl_->waiting.size();

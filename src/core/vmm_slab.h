@@ -195,12 +195,16 @@ struct VmmSlab {
             return fallback_cuda_malloc(max_bytes);
         }
 
+        const size_t n_chunks = (aligned_reserved + eff_chunk - 1u) / eff_chunk;
         va_             = va;
         ptr_            = reinterpret_cast<void*>(va);
         reserved_bytes_ = aligned_reserved;
+        logical_bytes_  = max_bytes;
         granularity_    = gran;
         chunk_bytes_    = eff_chunk;
         is_vmm_         = true;
+        chunk_mapped_.assign(n_chunks, 0u);
+        contiguous_mapped_bytes_.store(0u, std::memory_order_release);
         mapped_bytes_.store(0u, std::memory_order_release);
 
         if (initial_map_bytes > 0u) {
@@ -215,29 +219,49 @@ struct VmmSlab {
 
     bool ensure_mapped(size_t required_bytes, cudaStream_t zero_stream = nullptr) {
         /* Lock-free O(1) fast path: single atomic acquire load + branch in steady state. */
-        if (required_bytes <= mapped_bytes_.load(std::memory_order_acquire)) {
+        if (required_bytes <= contiguous_mapped_bytes_.load(std::memory_order_acquire)) {
             return true;
         }
-        if (ptr_ == nullptr || required_bytes > reserved_bytes_) {
+        return ensure_range_mapped(0u, required_bytes, zero_stream);
+    }
+
+    bool ensure_range_mapped(size_t byte_offset, size_t byte_len, cudaStream_t zero_stream = nullptr) {
+        if (byte_len == 0u) return true;
+        if (ptr_ == nullptr || byte_offset > reserved_bytes_ || byte_len > reserved_bytes_ - byte_offset) {
             return false;
         }
         if (!is_vmm_) {
             return true;
         }
+        if (byte_offset + byte_len <= contiguous_mapped_bytes_.load(std::memory_order_acquire)) {
+            return true;
+        }
 
         std::lock_guard<std::mutex> lk(mu_);
-        const size_t cur = mapped_bytes_.load(std::memory_order_relaxed);
-        if (required_bytes <= cur) {
+        if (byte_offset + byte_len <= contiguous_mapped_bytes_.load(std::memory_order_relaxed)) {
+            return true;
+        }
+        if (chunk_bytes_ == 0u || chunk_mapped_.empty()) {
+            return false;
+        }
+
+        const size_t first_chunk = byte_offset / chunk_bytes_;
+        const size_t last_chunk  = (byte_offset + byte_len - 1u) / chunk_bytes_;
+        if (last_chunk >= chunk_mapped_.size()) {
+            return false;
+        }
+
+        size_t missing = 0u;
+        for (size_t ci = first_chunk; ci <= last_chunk; ++ci) {
+            if (chunk_mapped_[ci] == 0u) ++missing;
+        }
+        if (missing == 0u) {
             return true;
         }
 
         const detail::VmmDriverApi& api = detail::VmmDriverApi::instance();
         if (!api.loaded) return false;
         if (!detail::vmm_ensure_device_ctx(device_)) return false;
-
-        const size_t aligned_req = detail::vmm_align_up(required_bytes, chunk_bytes_);
-        const size_t target = std::min(aligned_req, reserved_bytes_);
-        if (target <= cur) return true;
 
         CUmemAllocationProp prop{};
         prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
@@ -250,13 +274,13 @@ struct VmmSlab {
         access.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
 
         struct MappedChunk {
+            size_t                       chunk_idx;
             CUmemGenericAllocationHandle handle;
             size_t                       offset;
             size_t                       size;
         };
         std::vector<MappedChunk> new_chunks;
-        const size_t delta = target - cur;
-        new_chunks.reserve((delta + chunk_bytes_ - 1u) / chunk_bytes_);
+        new_chunks.reserve(missing);
 
         auto rollback = [&]() {
             for (auto it = new_chunks.rbegin(); it != new_chunks.rend(); ++it) {
@@ -265,9 +289,10 @@ struct VmmSlab {
             }
         };
 
-        size_t off = cur;
-        while (off < target) {
-            const size_t step = std::min(chunk_bytes_, target - off);
+        for (size_t ci = first_chunk; ci <= last_chunk; ++ci) {
+            if (chunk_mapped_[ci] != 0u) continue;
+            const size_t off  = ci * chunk_bytes_;
+            const size_t step = std::min(chunk_bytes_, reserved_bytes_ - off);
             CUmemGenericAllocationHandle handle = 0;
             if (api.cuMemCreate(&handle, step, &prop, 0) != CUDA_SUCCESS) {
                 rollback();
@@ -284,27 +309,49 @@ struct VmmSlab {
                 rollback();
                 return false;
             }
-            new_chunks.push_back(MappedChunk{handle, off, step});
-            off += step;
+            new_chunks.push_back(MappedChunk{ci, handle, off, step});
         }
 
-        /* Zero newly mapped range so initcheck sees zero uninitialized reads. */
-        uint8_t* dst = static_cast<uint8_t*>(ptr_) + cur;
-        const cudaError_t zerr = (zero_stream != nullptr)
-            ? cudaMemsetAsync(dst, 0, delta, zero_stream)
-            : cudaMemset(dst, 0, delta);
-        if (zerr != cudaSuccess) {
-            rollback();
-            return false;
+        /* Zero newly mapped ranges (coalescing contiguous spans) so initcheck sees zero uninitialized reads. */
+        size_t i = 0u;
+        while (i < new_chunks.size()) {
+            const size_t run_off = new_chunks[i].offset;
+            size_t run_len = new_chunks[i].size;
+            ++i;
+            while (i < new_chunks.size() && new_chunks[i].offset == run_off + run_len) {
+                run_len += new_chunks[i].size;
+                ++i;
+            }
+            uint8_t* dst = static_cast<uint8_t*>(ptr_) + run_off;
+            const cudaError_t zerr = (zero_stream != nullptr)
+                ? cudaMemsetAsync(dst, 0, run_len, zero_stream)
+                : cudaMemset(dst, 0, run_len);
+            if (zerr != cudaSuccess) {
+                rollback();
+                return false;
+            }
         }
 
         handles_.reserve(handles_.size() + new_chunks.size());
         chunk_spans_.reserve(chunk_spans_.size() + new_chunks.size());
+        size_t added_bytes = 0u;
         for (const MappedChunk& c : new_chunks) {
             handles_.push_back(c.handle);
             chunk_spans_.push_back(ChunkSpan{c.offset, c.size});
+            chunk_mapped_[c.chunk_idx] = 1u;
+            added_bytes += c.size;
         }
-        mapped_bytes_.store(target, std::memory_order_release);
+        mapped_bytes_.fetch_add(added_bytes, std::memory_order_release);
+
+        size_t contig = contiguous_mapped_bytes_.load(std::memory_order_relaxed);
+        size_t ci = contig / chunk_bytes_;
+        while (ci < chunk_mapped_.size() && chunk_mapped_[ci] != 0u) {
+            const size_t off  = ci * chunk_bytes_;
+            const size_t step = std::min(chunk_bytes_, reserved_bytes_ - off);
+            contig = off + step;
+            ++ci;
+        }
+        contiguous_mapped_bytes_.store(contig, std::memory_order_release);
         return true;
     }
 
@@ -330,6 +377,7 @@ struct VmmSlab {
         }
         handles_.clear();
         chunk_spans_.clear();
+        chunk_mapped_.clear();
         va_             = 0;
         ptr_            = nullptr;
         reserved_bytes_ = 0u;
@@ -337,6 +385,7 @@ struct VmmSlab {
         chunk_bytes_    = 0u;
         granularity_    = 0u;
         is_vmm_         = false;
+        contiguous_mapped_bytes_.store(0u, std::memory_order_release);
         mapped_bytes_.store(0u, std::memory_order_release);
     }
 
@@ -370,6 +419,8 @@ private:
         chunk_bytes_    = 0u;
         granularity_    = 0u;
         is_vmm_         = false;
+        chunk_mapped_.clear();
+        contiguous_mapped_bytes_.store(max_bytes, std::memory_order_release);
         mapped_bytes_.store(max_bytes, std::memory_order_release);
         return true;
     }
@@ -386,6 +437,8 @@ private:
         is_vmm_         = other.is_vmm_;
         handles_        = std::move(other.handles_);
         chunk_spans_    = std::move(other.chunk_spans_);
+        chunk_mapped_   = std::move(other.chunk_mapped_);
+        contiguous_mapped_bytes_.store(other.contiguous_mapped_bytes_.load(std::memory_order_relaxed), std::memory_order_relaxed);
         mapped_bytes_.store(other.mapped_bytes_.load(std::memory_order_relaxed), std::memory_order_relaxed);
 
         other.va_             = 0;
@@ -397,6 +450,8 @@ private:
         other.is_vmm_         = false;
         other.handles_.clear();
         other.chunk_spans_.clear();
+        other.chunk_mapped_.clear();
+        other.contiguous_mapped_bytes_.store(0u, std::memory_order_relaxed);
         other.mapped_bytes_.store(0u, std::memory_order_relaxed);
     }
 
@@ -407,11 +462,13 @@ private:
     size_t                                    logical_bytes_  = 0u;
     size_t                                    chunk_bytes_    = 0u;
     size_t                                    granularity_    = 0u;
+    std::atomic<size_t>                       contiguous_mapped_bytes_{0u};
     std::atomic<size_t>                       mapped_bytes_{0u};
     int                                       device_         = 0;
     bool                                      is_vmm_         = false;
     std::vector<CUmemGenericAllocationHandle> handles_;
     std::vector<ChunkSpan>                    chunk_spans_;
+    std::vector<uint8_t>                      chunk_mapped_;
 };
 
 } /* namespace sparkles */
