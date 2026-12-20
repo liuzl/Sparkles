@@ -23197,6 +23197,9 @@ bool qwen4_engine_warmup_serving_graphs(Qwen4Engine* eng, double* out_warmup_ms)
         explicit WarmupFlagGuard(Qwen4Engine* eng_) : e(eng_) { e->in_warmup_capture = true; }
         ~WarmupFlagGuard() { e->in_warmup_capture = false; }
     } warmup_guard(eng);
+    // The disk-backed greedy peer admits one job. Leave batched dispatch
+    // available on demand, but do not prebuild its unused verification graphs.
+    const bool greedy_peer = eng->opts.ple_owner && !eng->opts.hidden_out;
     const double t0 = now_sec();
     if (!flush_gdn_pending_mask(eng, ~0ull)) return false;
     CUDA_CHECK(cudaStreamSynchronize(eng->stream));
@@ -23265,7 +23268,7 @@ bool qwen4_engine_warmup_serving_graphs(Qwen4Engine* eng, double* out_warmup_ms)
                 if (!ensure_df_verify_logits_graph_captured(eng, kd, true)) return false;
             }
         }
-        if (eng->batch_df_ready && eng->df_batch_cap >= 1u) {
+        if (!greedy_peer && eng->batch_df_ready && eng->df_batch_cap >= 1u) {
             for (uint32_t b = 1u; b <= eng->df_batch_cap; ++b) {
                 /* Pre-capture greedy zero-sync GPU SWITCH graph (lm_head_q2 + chained kd<=14/9/7 for B=2..4)
                  * AND mixed/stochastic SWITCH graph so both greedy & T>0 C2..C4 hit 0 lazy captures! */
@@ -23324,7 +23327,7 @@ bool qwen4_engine_warmup_serving_graphs(Qwen4Engine* eng, double* out_warmup_ms)
                 }
             }
         }
-        if (eng->batch_df_ready && eng->df_batch_cap >= 1u) {
+        if (!greedy_peer && eng->batch_df_ready && eng->df_batch_cap >= 1u) {
             for (uint32_t b = 1u; b <= eng->df_batch_cap; ++b) {
                 if (!ensure_serving_batch_df_logits_switch_graph_captured(eng, b, false)) return false;
                 if (!eng->serving_batch_df_logits_switch_graph_captured[0u][b]) {
