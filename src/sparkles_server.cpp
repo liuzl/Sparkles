@@ -4077,6 +4077,11 @@ static void handle_tokenize(int fd, const HttpRequest& req, const ServerContext&
         }
     }
 
+    if (ctx.decisions && joint::is_model(body.str_or("model", ""))) {
+        send_error(fd, 400, "Bad Request", "Clef only supports /v1/systemone");
+        return;
+    }
+
     bool add_special_tokens = true;
     if (const JsonValue* asv = body.get("add_special_tokens")) {
         if (!asv->is_null()) {

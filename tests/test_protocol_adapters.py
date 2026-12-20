@@ -491,6 +491,12 @@ def run_tokenize_tests(
             {"messages": msg_basic, "thinking": {"type": "enabled"}, "reasoning_effort": "off"},
         ),
     ]
+    if http_get_json(f"{base}/health").get("clef_ready"):
+        for model in ("clef-2", "clef-2-q4gb10"):
+            bad_cases.extend([
+                (f"{model} prompt", {"model": model, "prompt": "hello"}),
+                (f"{model} messages", {"model": model, "messages": msg_basic}),
+            ])
     for label, bad_payload in bad_cases:
         code, err = http_post_raw(f"{base}/tokenize", bad_payload)
         _assert_openai_error(code, err, 400, f"/tokenize {label}")
