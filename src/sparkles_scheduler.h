@@ -129,6 +129,7 @@ struct RequestSpec {
     std::vector<ImageSpanPayload> images;              /* Multimodal image spans aligned with prompt_tokens */
 
     uint32_t                 max_tokens = 256u;
+    uint32_t                 thinking_budget_tokens = 0u; /* 0 = unlimited; >0 force-closes </think> at budget */
     SamplingParams           sampling{};
     SteeringParams           steering{};
     bool                     start_in_think = false;

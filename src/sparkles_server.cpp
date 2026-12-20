@@ -67,6 +67,16 @@
 #include <unordered_set>
 #include <vector>
 
+#ifndef SPARKLES_VERSION_STR
+#define SPARKLES_VERSION_STR "dev"
+#endif
+#ifndef SPARKLES_COMMIT_STR
+#define SPARKLES_COMMIT_STR "unknown"
+#endif
+#ifndef SPARKLES_CUDA_VERSION_STR
+#define SPARKLES_CUDA_VERSION_STR "unknown"
+#endif
+
 using namespace sparkles;
 
 namespace {
@@ -1763,6 +1773,7 @@ static std::string build_telemetry_json(const ServerContext& ctx, bool include_s
     std::ostringstream oss;
     oss << "{"
         << "\"status\":\"ok\","
+        << "\"version\":" << json_escape(SPARKLES_VERSION_STR) << ","
         << "\"model\":" << json_escape(ctx.model_name) << ","
         << "\"model_arch\":" << json_escape(caps.model_arch) << ","
         << "\"max_batch\":" << caps.max_batch << ","
@@ -2431,7 +2442,9 @@ static bool parse_and_render_chat_messages(const JsonValue& body,
                                            bool allow_add_generation_prompt,
                                            ParsedTools& ptools,
                                            RenderedChat& rendered,
-                                           std::string& err) {
+                                           std::string& err,
+                                           uint32_t* out_thinking_budget_tokens = nullptr) {
+    if (out_thinking_budget_tokens) *out_thinking_budget_tokens = 0u;
     if (!parse_tools_and_choice(body, ptools, err)) {
         return false;
     }
@@ -2609,10 +2622,62 @@ static bool parse_and_render_chat_messages(const JsonValue& body,
             topts.reasoning_effort = re->sval;
         }
     }
+    int thinking_obj_enable = -1;
+    uint32_t thinking_budget_tokens = 0u;
+    if (const JsonValue* thv = body.get("thinking")) {
+        if (!thv->is_null()) {
+            if (!thv->is_object()) {
+                err = "'thinking' must be a JSON object";
+                return false;
+            }
+            const JsonValue* tv = thv->get("type");
+            if (!tv || !tv->is_string()) {
+                err = "'thinking.type' must be a string";
+                return false;
+            }
+            if (tv->sval == "enabled" || tv->sval == "adaptive") {
+                thinking_obj_enable = 1;
+                if (const JsonValue* bv = thv->get("budget_tokens")) {
+                    if (!bv->is_null()) {
+                        int64_t bval = 0;
+                        if (!bv->try_int64(bval) || bval <= 0) {
+                            err = "'thinking.budget_tokens' must be a positive integer";
+                            return false;
+                        }
+                        const int64_t cap = (token_limit_ctx > 0u)
+                            ? (int64_t)token_limit_ctx
+                            : (int64_t)std::numeric_limits<uint32_t>::max();
+                        thinking_budget_tokens = (uint32_t)std::min<int64_t>(bval, cap);
+                    }
+                }
+            } else if (tv->sval == "disabled") {
+                thinking_obj_enable = 0;
+                if (const JsonValue* bv = thv->get("budget_tokens")) {
+                    if (!bv->is_null()) {
+                        err = "'thinking.budget_tokens' cannot be set when 'thinking.type' is 'disabled'";
+                        return false;
+                    }
+                }
+            } else {
+                err = "'thinking.type' must be 'enabled', 'adaptive', or 'disabled'";
+                return false;
+            }
+        }
+    }
+    if (thinking_obj_enable != -1) {
+        if (topts.enable_thinking != -1 && topts.enable_thinking != thinking_obj_enable) {
+            err = "Conflicting 'thinking' and 'enable_thinking' settings";
+            return false;
+        }
+        topts.enable_thinking = thinking_obj_enable;
+    }
+    if (out_thinking_budget_tokens) *out_thinking_budget_tokens = thinking_budget_tokens;
     const bool effort_is_off = (topts.reasoning_effort == "off" || topts.reasoning_effort == "none");
     if ((topts.enable_thinking == 0 && !topts.reasoning_effort.empty() && !effort_is_off) ||
         (topts.enable_thinking == 1 && effort_is_off)) {
-        err = "Conflicting 'enable_thinking' and 'reasoning_effort' settings";
+        err = (thinking_obj_enable != -1)
+            ? "Conflicting 'thinking' and 'reasoning_effort' settings"
+            : "Conflicting 'enable_thinking' and 'reasoning_effort' settings";
         return false;
     }
     if (const JsonValue* pt = body.get("preserve_thinking")) {
@@ -2668,9 +2733,10 @@ static void handle_chat_completions(int fd, const HttpRequest& req, const Server
     ParsedTools ptools{};
     RenderedChat rendered{};
     std::string chat_err;
+    uint32_t thinking_budget_tokens = 0u;
     if (!parse_and_render_chat_messages(body, ctx, max_prompt_bytes, max_ctx,
                                         /*allow_add_generation_prompt=*/false,
-                                        ptools, rendered, chat_err)) {
+                                        ptools, rendered, chat_err, &thinking_budget_tokens)) {
         send_error(fd, 400, "Bad Request", chat_err);
         return;
     }
@@ -2750,11 +2816,12 @@ static void handle_chat_completions(int fd, const HttpRequest& req, const Server
         spec.visible_boundaries.push_back(KeyBoundary{b.key_byte_offset, b.token_offset});
     }
     spec.images            = std::move(rendered.images);
-    spec.max_tokens        = max_tokens;
-    spec.sampling          = sp;
-    spec.steering          = steer_p;
-    spec.start_in_think    = rendered.thinking_prefilled_open;
-    spec.ignore_eos        = body.bool_or("ignore_eos", false);
+    spec.max_tokens             = max_tokens;
+    spec.thinking_budget_tokens = thinking_budget_tokens;
+    spec.sampling               = sp;
+    spec.steering               = steer_p;
+    spec.start_in_think         = rendered.thinking_prefilled_open;
+    spec.ignore_eos             = body.bool_or("ignore_eos", false);
 
     const SparklesTokenizer* tok = ctx.tokenizer;
     const std::string vis_pre_gen = rendered.visible_prefix_before_gen;
@@ -3483,11 +3550,12 @@ static void handle_anthropic_messages(int fd, const HttpRequest& req, const Serv
         spec.visible_boundaries.push_back(KeyBoundary{b.key_byte_offset, b.token_offset});
     }
     spec.images            = std::move(rendered.images);
-    spec.max_tokens        = areq.max_tokens;
-    spec.sampling          = sp;
-    spec.steering          = steer_p;
-    spec.start_in_think    = rendered.thinking_prefilled_open;
-    spec.ignore_eos        = areq.ignore_eos;
+    spec.max_tokens             = areq.max_tokens;
+    spec.thinking_budget_tokens = areq.thinking_budget_tokens;
+    spec.sampling               = sp;
+    spec.steering               = steer_p;
+    spec.start_in_think         = rendered.thinking_prefilled_open;
+    spec.ignore_eos             = areq.ignore_eos;
 
     const SparklesTokenizer* tok = ctx.tokenizer;
     const std::string vis_pre_gen = rendered.visible_prefix_before_gen;
@@ -3730,11 +3798,12 @@ static void handle_openai_responses(int fd, const HttpRequest& req, const Server
         spec.visible_boundaries.push_back(KeyBoundary{b.key_byte_offset, b.token_offset});
     }
     spec.images            = std::move(rendered.images);
-    spec.max_tokens        = rreq.max_output_tokens;
-    spec.sampling          = sp;
-    spec.steering          = steer_p;
-    spec.start_in_think    = rendered.thinking_prefilled_open;
-    spec.ignore_eos        = rreq.ignore_eos;
+    spec.max_tokens             = rreq.max_output_tokens;
+    spec.thinking_budget_tokens = rreq.thinking_budget_tokens;
+    spec.sampling               = sp;
+    spec.steering               = steer_p;
+    spec.start_in_think         = rendered.thinking_prefilled_open;
+    spec.ignore_eos             = rreq.ignore_eos;
 
     const SparklesTokenizer* tok = ctx.tokenizer;
     const std::string vis_pre_gen = rendered.visible_prefix_before_gen;
@@ -4234,11 +4303,22 @@ static void print_usage(const char* prog) {
         "  --steering-add <float>       Server default additive steering scale (default: 0.0)\n"
         "  --steering-tool-safe / --no-steering-tool-safe    Auto-pause inside <tool_call> (default: ON)\n"
         "  --steering-decode-only / --no-steering-decode-only Steer decode/verify only (default: ON)\n"
-        "  --steering-alias <alias:vec:proj:add[:decode_only]>  Expose model alias with preset steering\n",
+        "  --steering-alias <alias:vec:proj:add[:decode_only]>  Expose model alias with preset steering\n"
+        "  -V, --version                Print version, git commit, and CUDA toolchain info and exit\n"
+        "  -h, --help                   Show this help message and exit\n",
         prog, reg.available_arches_csv().c_str(), reg.available_arches_csv().c_str());
     for (const auto& f : reg.all()) {
         f->print_options_help(stderr);
     }
+}
+
+static void print_version() {
+    const auto& reg = BackendRegistry::instance();
+    printf("sparkles_server %s (commit %s, cuda %s, arches: %s)\n",
+           SPARKLES_VERSION_STR,
+           SPARKLES_COMMIT_STR,
+           SPARKLES_CUDA_VERSION_STR,
+           reg.available_arches_csv().c_str());
 }
 
 } /* anonymous namespace */
@@ -4375,6 +4455,9 @@ int main(int argc, char** argv) {
             sa.add_scale   = strtof(parts[3].c_str(), nullptr);
             sa.decode_only = (parts.size() == 5) ? (atoi(parts[4].c_str()) != 0) : false;
             steering_aliases.push_back(std::move(sa));
+        } else if (strcmp(a, "-V") == 0 || strcmp(a, "--version") == 0) {
+            print_version();
+            return 0;
         } else if (strcmp(a, "-h") == 0 || strcmp(a, "--help") == 0) {
             print_usage(argv[0]);
             return 0;

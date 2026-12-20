@@ -551,8 +551,9 @@ struct ActiveRequest {
     uint32_t                       generated_count   = 0u;
     std::vector<int32_t>           generated_tokens;
     SamplingParams                 sampling{};
-    bool                           in_tool_call      = false;
-    bool                           in_think          = false;
+    bool                           in_tool_call         = false;
+    bool                           in_think             = false;
+    uint32_t                       think_tokens_emitted = 0u;
 };
 
 struct Slot {
@@ -1157,6 +1158,38 @@ struct SparklesScheduler::Impl {
         if (cfg.tool_call_close_id >= 0 && tok == cfg.tool_call_close_id) ar.in_tool_call = false;
         if (cfg.think_open_id      >= 0 && tok == cfg.think_open_id)      ar.in_think     = true;
         if (cfg.think_close_id     >= 0 && tok == cfg.think_close_id)     ar.in_think     = false;
+    }
+
+    bool thinking_budget_active(const ActiveRequest& ar) const {
+        return cfg.think_close_id >= 0 &&
+               ar.spec.thinking_budget_tokens > 0u &&
+               ar.in_think;
+    }
+
+    uint32_t thinking_tokens_remaining(const ActiveRequest& ar) const {
+        if (!thinking_budget_active(ar)) return std::numeric_limits<uint32_t>::max();
+        return (ar.think_tokens_emitted < ar.spec.thinking_budget_tokens)
+            ? (ar.spec.thinking_budget_tokens - ar.think_tokens_emitted)
+            : 0u;
+    }
+
+    /* Finalize a generated token before recording into generated_tokens / cur_token / client events.
+     * When allow_override is true (token has NOT been fed into the backend KV cache yet) and the
+     * thinking budget is exhausted, replaces non-EOS tokens with cfg.think_close_id so BOTH the
+     * client stream and the next forward pass (via ar.cur_token) see </think> with 100% KV parity. */
+    int32_t finalize_emitted_token(ActiveRequest& ar, int32_t tok, bool allow_override) const {
+        const bool is_eos = !ar.spec.ignore_eos && caps.is_eos_token(tok);
+        if (allow_override && thinking_budget_active(ar) && !is_eos &&
+            ar.think_tokens_emitted >= ar.spec.thinking_budget_tokens) {
+            tok = cfg.think_close_id;
+        }
+        const bool was_in_think = ar.in_think;
+        observe_phase_token(ar, tok);
+        if (was_in_think && ar.in_think && !is_eos &&
+            ar.think_tokens_emitted < std::numeric_limits<uint32_t>::max()) {
+            ar.think_tokens_emitted += 1u;
+        }
+        return tok;
     }
 
     void apply_slot_steering(const Slot& sl) {
@@ -2455,22 +2488,23 @@ struct SparklesScheduler::Impl {
             ar.has_first_token = true;
             ar.first_token_ts  = now;
         }
-        ar.generated_tokens.push_back(first_tok);
-        ar.cur_token = first_tok;
-        observe_phase_token(ar, first_tok);
+        const int32_t orig_first_tok = first_tok;
+        const int32_t tok = finalize_emitted_token(ar, first_tok, true);
+        ar.generated_tokens.push_back(tok);
+        ar.cur_token = tok;
 
-        const bool is_eos = !ar.spec.ignore_eos && caps.is_eos_token(first_tok);
+        const bool is_eos = !ar.spec.ignore_eos && caps.is_eos_token(tok);
 
         if (!is_eos) {
             TokenEvent ev{};
-            ev.token_id           = first_tok;
+            ev.token_id           = tok;
             ev.is_token           = true;
             ev.prompt_tokens      = total_len;
             ev.cached_tokens      = ar.cached_tokens;
             ev.completion_tokens  = 1u;
             ev.visible_prefix_hit = ar.visible_hit;
             ev.token_logprob      = first_tok_lp;
-            ev.has_logprob        = has_first_tok_lp;
+            ev.has_logprob        = has_first_tok_lp && (tok == orig_first_tok);
             push_event(ar.handle, std::move(ev));
         }
 
@@ -2482,7 +2516,7 @@ struct SparklesScheduler::Impl {
             sl.state = SlotState::DECODING;
             apply_slot_steering(sl);
             if (caps.has_suffix_spec) {
-                backend->suffix_observe_slot(sl.slot_id, (int)sl.pos, &first_tok, 1u);
+                backend->suffix_observe_slot(sl.slot_id, (int)sl.pos, &tok, 1u);
             }
         }
     }
@@ -2519,7 +2553,8 @@ struct SparklesScheduler::Impl {
                 const Slot& sl = slots[0];
                 const ActiveRequest& ar = *sl.req;
                 const bool can_spec = (sl.mtp_valid || sl.df_valid || caps.has_suffix_spec);
-                if (can_spec && ar.generated_count < ar.spec.max_tokens && sl.pos + 1u < max_ctx) {
+                if (can_spec && ar.generated_count < ar.spec.max_tokens && sl.pos + 1u < max_ctx &&
+                    thinking_tokens_remaining(ar) >= 2u) {
                     return true;
                 }
             }
@@ -2531,7 +2566,8 @@ struct SparklesScheduler::Impl {
                         continue;
                     }
                     const ActiveRequest& ar = *sl.req;
-                    if (sl.pos + 2u <= max_ctx && ar.generated_count + 2u <= ar.spec.max_tokens) {
+                    if (sl.pos + 2u <= max_ctx && ar.generated_count + 2u <= ar.spec.max_tokens &&
+                        thinking_tokens_remaining(ar) >= 2u) {
                         const bool df_ok = caps.has_block_spec && sl.df_valid &&
                                            backend->block_spec_slot_valid(sl.slot_id);
                         const bool sf_ok = !df_ok && caps.has_suffix_spec &&
@@ -2546,6 +2582,8 @@ struct SparklesScheduler::Impl {
             bool all_ok = true;
             bool all_df = caps.has_block_spec;
             bool any_multi = false;
+            const uint32_t batch_think_guard = std::max<uint32_t>(
+                BatchSpecResult::MAX_EMIT_PER_SLOT, caps.max_block_spec_emit);
             uint32_t sids[32]{};
             uint32_t n_sids = 0u;
             for (uint32_t s = 0u; s < max_batch; ++s) {
@@ -2556,7 +2594,8 @@ struct SparklesScheduler::Impl {
                 }
                 const ActiveRequest& ar = *sl.req;
                 if (n_sids < 32u) sids[n_sids++] = sl.slot_id;
-                if (sl.pos + 2u > max_ctx || ar.generated_count >= ar.spec.max_tokens) {
+                if (sl.pos + 2u > max_ctx || ar.generated_count >= ar.spec.max_tokens ||
+                    thinking_tokens_remaining(ar) < batch_think_guard) {
                     all_ok = false;
                     break;
                 }
@@ -2586,6 +2625,7 @@ struct SparklesScheduler::Impl {
                 if (!sl.mtp_valid || sl.pos == 0u || headroom == 0u ||
                     (!use_adaptive && headroom < max_kd) ||
                     ar.generated_count >= ar.spec.max_tokens ||
+                    thinking_tokens_remaining(ar) < max_kd + 1u ||
                     backend->mtp_slot_pos(sl.slot_id) != sl.pos - 1u) {
                     all_mtp = false;
                     break;
@@ -3193,11 +3233,10 @@ struct SparklesScheduler::Impl {
                 }
                 sl.last_active_ts = now;
 
-                const int32_t nt = out_toks[W_pref + j];
+                const int32_t nt = finalize_emitted_token(ar, out_toks[W_pref + j], true);
                 ar.generated_count += 1u;
                 ar.generated_tokens.push_back(nt);
                 ar.cur_token = nt;
-                observe_phase_token(ar, nt);
 
                 const bool is_eos = !ar.spec.ignore_eos && caps.is_eos_token(nt);
                 if (!is_eos) {
@@ -3284,10 +3323,11 @@ struct SparklesScheduler::Impl {
             sl.pos = backend->session_pos(sl.slot_id);
             sl.last_active_ts = now;
 
+            const int32_t orig_nt = nt;
+            nt = finalize_emitted_token(ar, nt, true);
             ar.generated_count += 1u;
             ar.generated_tokens.push_back(nt);
             ar.cur_token = nt;
-            observe_phase_token(ar, nt);
 
             const bool is_eos = !ar.spec.ignore_eos && caps.is_eos_token(nt);
             if (!is_eos) {
@@ -3299,7 +3339,7 @@ struct SparklesScheduler::Impl {
                 ev.completion_tokens  = ar.generated_count;
                 ev.visible_prefix_hit = ar.visible_hit;
                 ev.token_logprob      = lp;
-                ev.has_logprob        = true;
+                ev.has_logprob        = (nt == orig_nt);
                 push_event(ar.handle, std::move(ev));
             }
             if (is_eos) {
@@ -3318,8 +3358,10 @@ struct SparklesScheduler::Impl {
             Slot& sl = slots[0];
             ActiveRequest& ar = *sl.req;
             const bool can_spec = (sl.mtp_valid || sl.df_valid || caps.has_suffix_spec);
-            if (can_spec && ar.generated_count < ar.spec.max_tokens && sl.pos + 1u < max_ctx) {
-                const uint32_t rem_emit = ar.spec.max_tokens - ar.generated_count;
+            const uint32_t think_rem = thinking_tokens_remaining(ar);
+            if (can_spec && ar.generated_count < ar.spec.max_tokens && sl.pos + 1u < max_ctx &&
+                think_rem >= 2u) {
+                const uint32_t rem_emit = std::min(ar.spec.max_tokens - ar.generated_count, think_rem);
                 /* Ensure lookahead KV pages for up to max_block_spec_emit / 3-step chained DFlash2 / suffix burst (<=24) tokens */
                 const uint32_t lookahead = std::min(max_ctx, sl.pos + std::max(24u, caps.max_block_spec_emit));
                 if (ensure_slot_pages(sl, lookahead)) {
@@ -3363,12 +3405,12 @@ struct SparklesScheduler::Impl {
 
                     EventWakeup* batch_wake = nullptr;
                     for (size_t i = 0; i < emitted.size(); ++i) {
-                        const int32_t tok = emitted[i];
+                        const bool is_last_emitted = (i + 1 == emitted.size());
+                        const int32_t tok = finalize_emitted_token(ar, emitted[i], is_last_emitted);
                         ar.sampling.counter += 1ull;
                         ar.generated_count += 1u;
                         ar.generated_tokens.push_back(tok);
                         ar.cur_token = tok;
-                        observe_phase_token(ar, tok);
                         const bool is_eos = !ar.spec.ignore_eos && caps.is_eos_token(tok);
                         if (!is_eos) {
                             FastTokenEvent fe{};
@@ -3415,14 +3457,19 @@ struct SparklesScheduler::Impl {
             bool all_slots_ok   = true;
             bool all_df_ok      = caps.has_block_spec;
             bool any_multi_emit = false;
+            const uint32_t min_think_rem_req = (B == 1u)
+                ? 2u
+                : std::max<uint32_t>(BatchSpecResult::MAX_EMIT_PER_SLOT, caps.max_block_spec_emit);
             for (uint32_t i = 0u; i < B; ++i) {
                 const Slot& sl = slots[active_slots[i]];
                 const ActiveRequest& ar = *sl.req;
-                if (sl.pos + 2u > max_ctx || ar.generated_count >= ar.spec.max_tokens) {
+                const uint32_t think_rem = thinking_tokens_remaining(ar);
+                if (sl.pos + 2u > max_ctx || ar.generated_count >= ar.spec.max_tokens ||
+                    think_rem < min_think_rem_req) {
                     all_slots_ok = false;
                     break;
                 }
-                if (ar.spec.max_tokens - ar.generated_count >= 2u) {
+                if (std::min(ar.spec.max_tokens - ar.generated_count, think_rem) >= 2u) {
                     any_multi_emit = true;
                 }
                 if (all_df_ok && (!sl.df_valid || !backend->block_spec_slot_valid(sl.slot_id))) {
@@ -3471,7 +3518,8 @@ struct SparklesScheduler::Impl {
                         ActiveRequest& ar = *sl.req;
                         slot_ids[i]        = sl.slot_id;
                         in_toks[i]         = ar.cur_token;
-                        max_emits[i]       = ar.spec.max_tokens - ar.generated_count;
+                        max_emits[i]       = std::min(ar.spec.max_tokens - ar.generated_count,
+                                                      thinking_tokens_remaining(ar));
                         sp_arr[i]          = ar.sampling;
                         ignore_eos_mask[i] = ar.spec.ignore_eos ? 1u : 0u;
                         apply_slot_steering(sl);
@@ -3529,12 +3577,13 @@ struct SparklesScheduler::Impl {
 
                         bool finished_req = false;
                         for (uint32_t k = 0u; k < cnt; ++k) {
-                            const int32_t tok = out_toks_8x[(size_t)i * BatchSpecResult::MAX_EMIT_PER_SLOT + k];
+                            const bool is_last_emitted = (k + 1u == cnt);
+                            const int32_t tok = finalize_emitted_token(
+                                ar, out_toks_8x[(size_t)i * BatchSpecResult::MAX_EMIT_PER_SLOT + k], is_last_emitted);
                             ar.sampling.counter += 1ull;
                             ar.generated_count += 1u;
                             ar.generated_tokens.push_back(tok);
                             ar.cur_token = tok;
-                            observe_phase_token(ar, tok);
                             const bool is_eos = !ar.spec.ignore_eos && caps.is_eos_token(tok);
                             if (!is_eos) {
                                 FastTokenEvent fe{};
@@ -3587,6 +3636,7 @@ struct SparklesScheduler::Impl {
                 if (!sl.mtp_valid || sl.pos == 0u || headroom == 0u ||
                     (!use_adaptive && headroom < max_kd) ||
                     ar.generated_count >= ar.spec.max_tokens ||
+                    thinking_tokens_remaining(ar) < max_kd + 1u ||
                     backend->mtp_slot_pos(sl.slot_id) != sl.pos - 1u) {
                     all_mtp_ok = false;
                     break;
@@ -3702,12 +3752,12 @@ struct SparklesScheduler::Impl {
 
                         bool finished_req = false;
                         for (uint32_t k = 0u; k < cnt; ++k) {
-                            const int32_t tok = row_toks[k];
+                            const bool is_last_emitted = (k + 1u == cnt);
+                            const int32_t tok = finalize_emitted_token(ar, row_toks[k], is_last_emitted);
                             ar.sampling.counter += 1ull;
                             ar.generated_count += 1u;
                             ar.generated_tokens.push_back(tok);
                             ar.cur_token = tok;
-                            observe_phase_token(ar, tok);
                             const bool is_eos = !ar.spec.ignore_eos && caps.is_eos_token(tok);
                             if (!is_eos) {
                                 if (caps.has_suffix_spec) {
@@ -3834,11 +3884,10 @@ struct SparklesScheduler::Impl {
             }
             sl.last_active_ts = now;
 
-            const int32_t nt = out_toks[i];
+            const int32_t nt = finalize_emitted_token(ar, out_toks[i], true);
             ar.generated_count += 1u;
             ar.generated_tokens.push_back(nt);
             ar.cur_token = nt;
-            observe_phase_token(ar, nt);
 
             const bool is_eos = !ar.spec.ignore_eos && caps.is_eos_token(nt);
             if (!is_eos) {

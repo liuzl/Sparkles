@@ -152,8 +152,16 @@ $(CORE_BUILD)/sparkles_registry.o: src/core/sparkles_registry.cpp $(CORE_HEADERS
 $(BUILD_DIR)/sparkles_scheduler.o: src/sparkles_scheduler.cpp src/sparkles_scheduler.h src/core/sparkles_types.h src/core/sparkles_backend.h src/core/kv_disk_store.h Makefile | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
+SPARKLES_VERSION  ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo "dev")
+SPARKLES_COMMIT   ?= $(shell git rev-parse --short=12 HEAD 2>/dev/null || echo "unknown")
+SPARKLES_CUDA_VER ?= $(shell $(NVCC) --version 2>/dev/null | sed -n 's/.*release \([0-9.]*\).*/\1/p' | head -n 1)
+SPARKLES_VERSION_DEFS := \
+	-DSPARKLES_VERSION_STR="\"$(SPARKLES_VERSION)\"" \
+	-DSPARKLES_COMMIT_STR="\"$(SPARKLES_COMMIT)\"" \
+	-DSPARKLES_CUDA_VERSION_STR="\"$(if $(SPARKLES_CUDA_VER),$(SPARKLES_CUDA_VER),unknown)\""
+
 $(BUILD_DIR)/sparkles_server.o: src/sparkles_server.cpp $(SERVING_HEADERS) $(CLEF_HEADERS) Makefile | $(BUILD_DIR)
-	$(CXX) $(CXXFLAGS) -DSPARKLES_ENABLE_CLEF=$(ENABLE_QWEN4) -c $< -o $@
+	$(CXX) $(CXXFLAGS) $(SPARKLES_VERSION_DEFS) -DSPARKLES_ENABLE_CLEF=$(ENABLE_QWEN4) -c $< -o $@
 
 $(SERVER): $(CLEF_OBJ) $(MODEL_BACKEND_OBJS) $(SERVING_OBJS) $(BUILD_DIR)/sparkles_server.o
 	$(NVCC) $(ARCH_FLAG) $^ -o $@ $(LDFLAGS)

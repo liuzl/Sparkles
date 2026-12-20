@@ -561,6 +561,7 @@ struct AnthropicParsedRequest {
     ToolPolicy               policy;
     bool                     parse_tool_calls = false;
     ChatTemplateOptions      topts{};
+    uint32_t                 thinking_budget_tokens = 0u;
     std::vector<std::string> stop_seqs;
     bool                     stream = false;
     bool                     ignore_eos = false;
@@ -1241,10 +1242,12 @@ static inline bool parse_anthropic_messages_request(const JsonValue& body,
                             err = "'thinking.budget_tokens' must be a positive integer";
                             return false;
                         }
+                        out.thinking_budget_tokens = (uint32_t)std::min<int64_t>(bval, (int64_t)max_ctx);
                     }
                 }
             } else if (tv->sval == "disabled") {
                 out.topts.enable_thinking = 0;
+                out.thinking_budget_tokens = 0u;
             } else {
                 err = "'thinking.type' must be 'enabled', 'adaptive', or 'disabled'";
                 return false;
@@ -1522,6 +1525,7 @@ struct ResponsesParsedRequest {
     ToolPolicy               policy;
     bool                     parse_tool_calls = false;
     ChatTemplateOptions      topts{};
+    uint32_t                 thinking_budget_tokens = 0u;
     std::vector<std::string> stop_seqs;
     bool                     stream = false;
     bool                     ignore_eos = false;
@@ -2065,7 +2069,7 @@ static inline bool parse_openai_responses_request(const JsonValue& body,
     }
     out.max_output_tokens = mot;
 
-    /* reasoning: { effort: "none" | "off" | "low" | "medium" | "high" | "xhigh" } */
+    /* reasoning: { effort: "none" | "off" | "low" | "medium" | "high" | "xhigh", budget_tokens?: N } */
     out.topts.tools_json = out.tools_json;
     if (const JsonValue* rv = body.get("reasoning")) {
         if (!rv->is_null()) {
@@ -2092,6 +2096,21 @@ static inline bool parse_openai_responses_request(const JsonValue& body,
                         err = "'reasoning.effort' must be 'none', 'off', 'low', 'medium', 'high', or 'xhigh'";
                         return false;
                     }
+                }
+            }
+            if (const JsonValue* bv = rv->get("budget_tokens")) {
+                if (!bv->is_null()) {
+                    int64_t bval = 0;
+                    if (!bv->try_int64(bval) || bval <= 0) {
+                        err = "'reasoning.budget_tokens' must be a positive integer";
+                        return false;
+                    }
+                    if (out.topts.enable_thinking == 0) {
+                        err = "Conflicting 'reasoning.effort' and 'reasoning.budget_tokens' settings";
+                        return false;
+                    }
+                    out.topts.enable_thinking = 1;
+                    out.thinking_budget_tokens = (uint32_t)std::min<int64_t>(bval, (int64_t)max_ctx);
                 }
             }
         }

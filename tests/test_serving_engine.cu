@@ -7022,6 +7022,412 @@ static void test_c4_srpt_decoupled_spec_and_exact_n_minus_1_replay() {
            "30B <1K Sarathi piggyback; 30C/30D exact N-1 replay + 58ddf88 pinning parity!)\n");
 }
 
+/* ============================================================================
+ * Test 31: Cross-Backend thinking_budget_tokens Enforcement & KV Parity
+ * ============================================================================ */
+namespace {
+
+class MockThinkingBudgetBackend final : public SparklesBackend {
+public:
+    static constexpr int32_t TOK_THINK_OPEN  = 900;
+    static constexpr int32_t TOK_THINK_CLOSE = 901;
+    static constexpr int32_t TOK_EOS         = 902;
+
+    enum class SpecMode { NONE = 0, SLOT0 = 1, BATCH_BLOCK = 2, BATCH_MTP = 3 };
+
+    explicit MockThinkingBudgetBackend(SpecMode mode = SpecMode::NONE) : mode_(mode) {
+        caps_.model_arch           = "mock_think_budget";
+        caps_.default_model_name   = "Mock-Think-Budget";
+        caps_.max_batch            = 4u;
+        caps_.max_ctx              = 1024u;
+        caps_.vocab_size           = 1024u;
+        caps_.paged_kv             = true;
+        caps_.kv_page_tokens       = 16u;
+        caps_.kv_pool_pages        = 256u;
+        caps_.max_pages_per_seq    = 64u;
+        caps_.uses_state_snapshots = false;
+        caps_.eos_token_ids        = {TOK_EOS};
+        if (mode_ == SpecMode::SLOT0) {
+            caps_.has_speculation = true;
+            caps_.has_block_spec  = true;
+            caps_.max_block_spec_emit = 4u;
+        } else if (mode_ == SpecMode::BATCH_BLOCK) {
+            caps_.has_speculation      = true;
+            caps_.has_block_spec       = true;
+            caps_.has_batch_block_spec = true;
+            caps_.batch_block_spec_cap = 4u;
+            caps_.max_block_spec_emit  = 4u;
+        } else if (mode_ == SpecMode::BATCH_MTP) {
+            caps_.has_speculation = true;
+            caps_.has_mtp         = true;
+            caps_.has_batch_mtp   = true;
+            caps_.batch_mtp_cap   = 4u;
+            caps_.batch_mtp_depth = 2u;
+        }
+        reset_all();
+    }
+
+    void reset_all() {
+        pos_.assign(caps_.max_batch, 0u);
+        kv_tokens_.assign(caps_.max_batch, {});
+        saw_close_in_kv_.assign(caps_.max_batch, false);
+        saw_open_in_kv_.assign(caps_.max_batch, false);
+        think_emitted_.assign(caps_.max_batch, 0u);
+        content_emitted_.assign(caps_.max_batch, 0u);
+        decode_batch_calls = 0u;
+        spec_slot0_calls   = 0u;
+        spec_batch_calls   = 0u;
+    }
+
+    const BackendCapabilities& caps() const override { return caps_; }
+    double gpu_allocated_gb() const override { return 0.0; }
+    void sync_stream() override {}
+
+    void reset_session(uint32_t sess) override {
+        pos_[sess] = 0u;
+        kv_tokens_[sess].clear();
+        saw_close_in_kv_[sess] = false;
+        saw_open_in_kv_[sess]  = false;
+        think_emitted_[sess]   = 0u;
+        content_emitted_[sess] = 0u;
+    }
+
+    uint32_t session_pos(uint32_t sess) const override { return pos_[sess]; }
+    uint32_t mtp_slot_pos(uint32_t sess) const override { return (pos_[sess] > 0u) ? (pos_[sess] - 1u) : 0u; }
+    bool block_spec_slot_valid(uint32_t) const override { return caps_.has_block_spec; }
+    bool set_session_pages(uint32_t, const int32_t*, uint32_t) override { return true; }
+    bool copy_kv_page(int32_t, int32_t) override { return true; }
+
+    bool prefill_chunk(uint32_t sess, const int32_t* tokens, uint32_t T,
+                       bool compute_next_token, const SamplingParams*,
+                       int32_t* next_token_out, bool) override {
+        for (uint32_t i = 0u; i < T; ++i) ingest_token(sess, tokens[i]);
+        if (compute_next_token && next_token_out) {
+            *next_token_out = sample_next(sess);
+        }
+        return true;
+    }
+
+    bool decode_batch(uint32_t B, const uint32_t* slot_ids, const int32_t* input_tokens,
+                      const SamplingParams*, int32_t* next_tokens_out) override {
+        ++decode_batch_calls;
+        for (uint32_t i = 0u; i < B; ++i) {
+            ingest_token(slot_ids[i], input_tokens[i]);
+            next_tokens_out[i] = sample_next(slot_ids[i]);
+        }
+        return true;
+    }
+
+    bool spec_step_slot0_ex(int32_t cur_tok, uint32_t max_emit, bool, bool,
+                            std::vector<int32_t>& emitted_out,
+                            uint64_t* out_drafted, uint64_t* out_accepted,
+                            const SamplingParams*, bool) override {
+        ++spec_slot0_calls;
+        const uint32_t emit_n = std::min<uint32_t>(max_emit, 4u);
+        emitted_out.clear();
+        int32_t tok = cur_tok;
+        for (uint32_t k = 0u; k < emit_n; ++k) {
+            ingest_token(0u, tok);
+            const int32_t nt = sample_next(0u);
+            emitted_out.push_back(nt);
+            tok = nt;
+            if (nt == TOK_EOS) break;
+        }
+        if (out_drafted)  *out_drafted  = (emit_n > 0u) ? (uint64_t)(emit_n - 1u) : 0ull;
+        if (out_accepted) *out_accepted = (emitted_out.size() > 0u) ? (uint64_t)(emitted_out.size() - 1u) : 0ull;
+        return true;
+    }
+
+    bool spec_step_batch_ex(BatchSpecMode mode, uint32_t B, const uint32_t* slot_ids,
+                            const int32_t* input_tokens, const uint32_t* max_emit_per_slot,
+                            bool, BatchSpecResult& result,
+                            const SamplingParams*, const uint8_t*) override {
+        ++spec_batch_calls;
+        result.ran_block_verify = (mode == BatchSpecMode::BLOCK_SPEC);
+        const uint32_t cap = (mode == BatchSpecMode::MTP1) ? (caps_.batch_mtp_depth + 1u) : 4u;
+        for (uint32_t i = 0u; i < B; ++i) {
+            const uint32_t s = slot_ids[i];
+            const uint32_t lim = max_emit_per_slot ? std::min<uint32_t>(max_emit_per_slot[i], cap) : cap;
+            int32_t tok = input_tokens[i];
+            uint32_t cnt = 0u;
+            for (uint32_t k = 0u; k < lim; ++k) {
+                ingest_token(s, tok);
+                const int32_t nt = sample_next(s);
+                result.out_tokens_stride8[(size_t)i * BatchSpecResult::MAX_EMIT_PER_SLOT + k] = nt;
+                ++cnt;
+                tok = nt;
+                if (nt == TOK_EOS) break;
+            }
+            result.out_counts[i] = cnt;
+            result.drafted  += (lim > 0u) ? (uint64_t)(lim - 1u) : 0ull;
+            result.accepted += (cnt > 0u) ? (uint64_t)(cnt - 1u) : 0ull;
+        }
+        return true;
+    }
+
+    const std::vector<int32_t>& slot_kv_tokens(uint32_t sess) const { return kv_tokens_[sess]; }
+
+    uint32_t natural_close_after = 0u; /* >0: naturally emit TOK_THINK_CLOSE after N think tokens */
+    bool     emit_dynamic_open   = false; /* start outside think, emit TOK_THINK_OPEN as first token */
+    uint32_t content_target_len  = 3u;
+    uint32_t decode_batch_calls  = 0u;
+    uint32_t spec_slot0_calls    = 0u;
+    uint32_t spec_batch_calls    = 0u;
+
+private:
+    void ingest_token(uint32_t sess, int32_t tok) {
+        kv_tokens_[sess].push_back(tok);
+        pos_[sess] += 1u;
+        if (tok == TOK_THINK_OPEN)  saw_open_in_kv_[sess]  = true;
+        if (tok == TOK_THINK_CLOSE) saw_close_in_kv_[sess] = true;
+    }
+
+    int32_t sample_next(uint32_t sess) {
+        if (emit_dynamic_open && !saw_open_in_kv_[sess] && !saw_close_in_kv_[sess]) {
+            emit_dynamic_open = false;
+            return TOK_THINK_OPEN;
+        }
+        if (saw_open_in_kv_[sess] && !saw_close_in_kv_[sess]) {
+            if (natural_close_after > 0u && think_emitted_[sess] >= natural_close_after) {
+                return TOK_THINK_CLOSE;
+            }
+            const int32_t tok = 100 + (int32_t)think_emitted_[sess];
+            think_emitted_[sess] += 1u;
+            return tok;
+        }
+        if (content_emitted_[sess] >= content_target_len) {
+            return TOK_EOS;
+        }
+        const int32_t tok = 200 + (int32_t)content_emitted_[sess];
+        content_emitted_[sess] += 1u;
+        return tok;
+    }
+
+    SpecMode                          mode_;
+    BackendCapabilities               caps_{};
+    std::vector<uint32_t>             pos_;
+    std::vector<std::vector<int32_t>> kv_tokens_;
+    std::vector<bool>                 saw_open_in_kv_;
+    std::vector<bool>                 saw_close_in_kv_;
+    std::vector<uint32_t>             think_emitted_;
+    std::vector<uint32_t>             content_emitted_;
+};
+
+} /* namespace */
+
+static void test_thinking_budget_enforcement() {
+    printf("[Test 31] Cross-Backend thinking_budget_tokens Enforcement (AR + Spec + KV Parity)...\n");
+
+    auto make_cfg = [](int32_t close_id = MockThinkingBudgetBackend::TOK_THINK_CLOSE) {
+        SchedulerConfig scfg{};
+        scfg.max_prefix_checkpoints = 4u;
+        scfg.think_open_id          = MockThinkingBudgetBackend::TOK_THINK_OPEN;
+        scfg.think_close_id         = close_id;
+        return scfg;
+    };
+
+    const std::vector<int32_t> think_prompt = {1, 2, 3, MockThinkingBudgetBackend::TOK_THINK_OPEN};
+    const std::vector<int32_t> plain_prompt = {1, 2, 3, 4};
+
+    /* 31A: Pure AR decode, budget = 5, verify exact emitted tokens + KV feed parity + visible-key callback */
+    {
+        MockThinkingBudgetBackend be(MockThinkingBudgetBackend::SpecMode::NONE);
+        SparklesScheduler sched(&be, make_cfg());
+        std::vector<int32_t> callback_gen_toks;
+
+        RequestSpec r{};
+        r.prompt_tokens          = think_prompt;
+        r.max_tokens             = 32u;
+        r.start_in_think         = true;
+        r.thinking_budget_tokens = 5u;
+        r.build_visible_completion = [&](const std::vector<int32_t>& gen, bool) -> std::string {
+            callback_gen_toks = gen;
+            return "vis_ok";
+        };
+
+        auto h = sched.submit(r);
+        while (sched.has_pending_work()) sched.step_once();
+        const std::vector<int32_t> out = collect_tokens(h);
+        const std::vector<int32_t> expected = {
+            100, 101, 102, 103, 104, MockThinkingBudgetBackend::TOK_THINK_CLOSE, 200, 201, 202
+        };
+        assert(out == expected);
+
+        std::vector<int32_t> expected_kv = think_prompt;
+        expected_kv.insert(expected_kv.end(), expected.begin(), expected.end());
+        assert(be.slot_kv_tokens(0u) == expected_kv);
+        /* build_visible_completion receives generated_tokens including forced THINK_CLOSE (+ trailing EOS) */
+        assert(callback_gen_toks.size() == expected.size() + 1u);
+        assert(callback_gen_toks[5] == MockThinkingBudgetBackend::TOK_THINK_CLOSE);
+    }
+
+    /* 31B: Slot-0 speculative decode (BLOCK_SPEC), budget = 7: full spec before/after + exact 1-tok boundary */
+    {
+        MockThinkingBudgetBackend be(MockThinkingBudgetBackend::SpecMode::SLOT0);
+        SparklesScheduler sched(&be, make_cfg());
+
+        RequestSpec r{};
+        r.prompt_tokens          = think_prompt;
+        r.max_tokens             = 32u;
+        r.start_in_think         = true;
+        r.thinking_budget_tokens = 7u;
+
+        auto h = sched.submit(r);
+        while (sched.has_pending_work()) sched.step_once();
+        const std::vector<int32_t> out = collect_tokens(h);
+        const std::vector<int32_t> expected = {
+            100, 101, 102, 103, 104, 105, 106, MockThinkingBudgetBackend::TOK_THINK_CLOSE, 200, 201, 202
+        };
+        assert(out == expected);
+        assert(be.spec_slot0_calls > 0u);
+        assert(be.decode_batch_calls >= 1u);
+
+        std::vector<int32_t> expected_kv = think_prompt;
+        expected_kv.insert(expected_kv.end(), expected.begin(), expected.end());
+        assert(be.slot_kv_tokens(0u) == expected_kv);
+    }
+
+    /* 31C: Concurrent B=2 Batched BLOCK_SPEC & Batched MTP1 with distinct budgets */
+    for (auto smode : {MockThinkingBudgetBackend::SpecMode::BATCH_BLOCK,
+                       MockThinkingBudgetBackend::SpecMode::BATCH_MTP}) {
+        MockThinkingBudgetBackend be(smode);
+        SparklesScheduler sched(&be, make_cfg());
+
+        RequestSpec r0{};
+        r0.prompt_tokens          = {10, 11, MockThinkingBudgetBackend::TOK_THINK_OPEN};
+        r0.max_tokens             = 64u;
+        r0.start_in_think         = true;
+        r0.thinking_budget_tokens = 6u;
+
+        RequestSpec r1{};
+        r1.prompt_tokens          = {20, 21, MockThinkingBudgetBackend::TOK_THINK_OPEN};
+        r1.max_tokens             = 64u;
+        r1.start_in_think         = true;
+        r1.thinking_budget_tokens = 18u;
+
+        auto h0 = sched.submit(r0);
+        auto h1 = sched.submit(r1);
+        while (sched.has_pending_work()) sched.step_once();
+
+        const std::vector<int32_t> o0 = collect_tokens(h0);
+        const std::vector<int32_t> o1 = collect_tokens(h1);
+        assert(o0.size() == 6u + 1u + 3u);
+        assert(o0[6] == MockThinkingBudgetBackend::TOK_THINK_CLOSE);
+        assert(o0[7] == 200 && o0[8] == 201 && o0[9] == 202);
+
+        assert(o1.size() == 18u + 1u + 3u);
+        assert(o1[18] == MockThinkingBudgetBackend::TOK_THINK_CLOSE);
+        assert(o1[19] == 200 && o1[20] == 201 && o1[21] == 202);
+
+        std::vector<int32_t> kv0 = r0.prompt_tokens;
+        kv0.insert(kv0.end(), o0.begin(), o0.end());
+        std::vector<int32_t> kv1 = r1.prompt_tokens;
+        kv1.insert(kv1.end(), o1.begin(), o1.end());
+        assert(be.slot_kv_tokens(0u) == kv0);
+        assert(be.slot_kv_tokens(1u) == kv1);
+    }
+
+    /* 31D: Edge cases (budget==1, budget>=max_tokens, start_in_think==false, close_id<0, natural close, dynamic open) */
+    {
+        /* budget == 1 */
+        MockThinkingBudgetBackend be(MockThinkingBudgetBackend::SpecMode::SLOT0);
+        SparklesScheduler sched(&be, make_cfg());
+        RequestSpec r{};
+        r.prompt_tokens          = think_prompt;
+        r.max_tokens             = 16u;
+        r.start_in_think         = true;
+        r.thinking_budget_tokens = 1u;
+        auto h = sched.submit(r);
+        while (sched.has_pending_work()) sched.step_once();
+        const std::vector<int32_t> expected = {
+            100, MockThinkingBudgetBackend::TOK_THINK_CLOSE, 200, 201, 202
+        };
+        assert(collect_tokens(h) == expected);
+    }
+    {
+        /* budget >= max_tokens */
+        MockThinkingBudgetBackend be(MockThinkingBudgetBackend::SpecMode::NONE);
+        SparklesScheduler sched(&be, make_cfg());
+        RequestSpec r{};
+        r.prompt_tokens          = think_prompt;
+        r.max_tokens             = 4u;
+        r.start_in_think         = true;
+        r.thinking_budget_tokens = 10u;
+        auto h = sched.submit(r);
+        while (sched.has_pending_work()) sched.step_once();
+        const std::vector<int32_t> expected = {100, 101, 102, 103};
+        assert(collect_tokens(h) == expected);
+    }
+    {
+        /* start_in_think == false (no-op) */
+        MockThinkingBudgetBackend be(MockThinkingBudgetBackend::SpecMode::NONE);
+        SparklesScheduler sched(&be, make_cfg());
+        RequestSpec r{};
+        r.prompt_tokens          = plain_prompt;
+        r.max_tokens             = 16u;
+        r.start_in_think         = false;
+        r.thinking_budget_tokens = 2u;
+        auto h = sched.submit(r);
+        while (sched.has_pending_work()) sched.step_once();
+        const std::vector<int32_t> expected = {200, 201, 202};
+        assert(collect_tokens(h) == expected);
+    }
+    {
+        /* cfg.think_close_id < 0 (no-op) */
+        MockThinkingBudgetBackend be(MockThinkingBudgetBackend::SpecMode::NONE);
+        SparklesScheduler sched(&be, make_cfg(-1));
+        RequestSpec r{};
+        r.prompt_tokens          = think_prompt;
+        r.max_tokens             = 5u;
+        r.start_in_think         = true;
+        r.thinking_budget_tokens = 2u;
+        auto h = sched.submit(r);
+        while (sched.has_pending_work()) sched.step_once();
+        const std::vector<int32_t> expected = {100, 101, 102, 103, 104};
+        assert(collect_tokens(h) == expected);
+    }
+    {
+        /* Natural </think> before budget (untouched) */
+        MockThinkingBudgetBackend be(MockThinkingBudgetBackend::SpecMode::SLOT0);
+        be.natural_close_after = 3u;
+        SparklesScheduler sched(&be, make_cfg());
+        RequestSpec r{};
+        r.prompt_tokens          = think_prompt;
+        r.max_tokens             = 16u;
+        r.start_in_think         = true;
+        r.thinking_budget_tokens = 10u;
+        auto h = sched.submit(r);
+        while (sched.has_pending_work()) sched.step_once();
+        const std::vector<int32_t> expected = {
+            100, 101, 102, MockThinkingBudgetBackend::TOK_THINK_CLOSE, 200, 201, 202
+        };
+        assert(collect_tokens(h) == expected);
+    }
+    {
+        /* Dynamic <think> opened mid-generation with budget == 3 */
+        MockThinkingBudgetBackend be(MockThinkingBudgetBackend::SpecMode::NONE);
+        be.emit_dynamic_open = true;
+        SparklesScheduler sched(&be, make_cfg());
+        RequestSpec r{};
+        r.prompt_tokens          = plain_prompt;
+        r.max_tokens             = 16u;
+        r.start_in_think         = false;
+        r.thinking_budget_tokens = 3u;
+        auto h = sched.submit(r);
+        while (sched.has_pending_work()) sched.step_once();
+        const std::vector<int32_t> expected = {
+            MockThinkingBudgetBackend::TOK_THINK_OPEN,
+            100, 101, 102,
+            MockThinkingBudgetBackend::TOK_THINK_CLOSE,
+            200, 201, 202
+        };
+        assert(collect_tokens(h) == expected);
+    }
+
+    printf("  PASS (31A AR + visible-key callback, 31B slot0 spec, 31C B=2 BLOCK_SPEC & MTP1, "
+           "31D edge cases: budget=1, >=max_tokens, !start_in_think, close_id<0, natural close, dynamic open!)\n");
+}
+
 int main(int argc, char** argv) {
     if (argc >= 4 && strcmp(argv[1], "--tok-cli") == 0) {
         return run_tokenizer_cli(argv[2], argv[3]);
@@ -7058,6 +7464,7 @@ int main(int argc, char** argv) {
     test_sprint19_k1_shared_qsa_verify_and_adaptive_unfreezing();
     test_qwen4_transactional_eos_truncation_and_ignore_eos();
     test_c4_srpt_decoupled_spec_and_exact_n_minus_1_replay();
+    test_thinking_budget_enforcement();
     printf("=== ALL SERVING PARITY TESTS PASSED ===\n");
     return 0;
 }

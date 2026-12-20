@@ -433,7 +433,29 @@ def run_tokenize_tests(
             f"(prompt={len(toks_over_p)}, messages={len(toks_over_m)} > max_model_len={expected_max_ctx})"
         )
 
-    # 9. HTTP 400 validation errors
+    # 9. HTTP 400 validation errors (+ thinking object parity on /tokenize & /v1/chat/completions)
+    toks_think_dis = _assert_tokenize_response_schema(
+        http_post_json(f"{base}/tokenize", {"messages": msg_basic, "thinking": {"type": "disabled"}}),
+        expected_max_ctx,
+    )
+    assert toks_think_dis == toks_top_nt, "thinking={type:disabled} != enable_thinking=False"
+    toks_think_en = _assert_tokenize_response_schema(
+        http_post_json(
+            f"{base}/tokenize",
+            {"messages": msg_basic, "thinking": {"type": "enabled", "budget_tokens": 64}},
+        ),
+        expected_max_ctx,
+    )
+    assert len(toks_think_en) > 0
+    toks_think_ad = _assert_tokenize_response_schema(
+        http_post_json(
+            f"{base}/tokenize",
+            {"messages": msg_basic, "thinking": {"type": "adaptive", "budget_tokens": 64}},
+        ),
+        expected_max_ctx,
+    )
+    assert toks_think_ad == toks_think_en, "thinking={type:adaptive} != thinking={type:enabled}"
+
     bad_cases: list[tuple[str, dict]] = [
         ("empty object", {}),
         ("both null", {"prompt": None, "messages": None}),
@@ -450,6 +472,23 @@ def run_tokenize_tests(
         (
             "conflicting thinking settings",
             {"messages": msg_basic, "enable_thinking": True, "reasoning_effort": "off"},
+        ),
+        ("non-object thinking", {"messages": msg_basic, "thinking": "enabled"}),
+        ("invalid thinking.type", {"messages": msg_basic, "thinking": {"type": "bogus"}}),
+        ("zero thinking.budget_tokens", {"messages": msg_basic, "thinking": {"type": "enabled", "budget_tokens": 0}}),
+        ("negative thinking.budget_tokens", {"messages": msg_basic, "thinking": {"type": "enabled", "budget_tokens": -5}}),
+        ("string thinking.budget_tokens", {"messages": msg_basic, "thinking": {"type": "enabled", "budget_tokens": "64"}}),
+        (
+            "budget_tokens on disabled thinking",
+            {"messages": msg_basic, "thinking": {"type": "disabled", "budget_tokens": 32}},
+        ),
+        (
+            "conflicting thinking and enable_thinking",
+            {"messages": msg_basic, "thinking": {"type": "enabled"}, "enable_thinking": False},
+        ),
+        (
+            "conflicting thinking and reasoning_effort off",
+            {"messages": msg_basic, "thinking": {"type": "enabled"}, "reasoning_effort": "off"},
         ),
     ]
     for label, bad_payload in bad_cases:
@@ -596,7 +635,37 @@ def run_tokenize_contract_self_test() -> int:
                 re_val = (ctk or {}).get("reasoning_effort", "")
                 if "reasoning_effort" in body and body["reasoning_effort"] is not None:
                     re_val = body["reasoning_effort"]
-                if et is True and re_val in ("off", "none"):
+                th = body.get("thinking")
+                if th is not None:
+                    if not isinstance(th, dict):
+                        self._send_err(400, "'thinking' must be a JSON object")
+                        return
+                    tt = th.get("type")
+                    if not isinstance(tt, str):
+                        self._send_err(400, "'thinking.type' must be a string")
+                        return
+                    if tt in ("enabled", "adaptive"):
+                        th_en = True
+                        bt = th.get("budget_tokens")
+                        if bt is not None:
+                            if isinstance(bt, bool) or not isinstance(bt, int) or bt <= 0:
+                                self._send_err(400, "'thinking.budget_tokens' must be a positive integer")
+                                return
+                    elif tt == "disabled":
+                        th_en = False
+                        if th.get("budget_tokens") is not None:
+                            self._send_err(400, "'thinking.budget_tokens' cannot be set when 'thinking.type' is 'disabled'")
+                            return
+                    else:
+                        self._send_err(400, "'thinking.type' must be 'enabled', 'adaptive', or 'disabled'")
+                        return
+                    if et is not None and et != th_en:
+                        self._send_err(400, "Conflicting 'thinking' and 'enable_thinking' settings")
+                        return
+                    et = th_en
+                if (et is True and re_val in ("off", "none")) or (
+                    et is False and re_val not in ("", "off", "none")
+                ):
                     self._send_err(400, "Conflicting 'enable_thinking' and 'reasoning_effort' settings")
                     return
                 toks = []
@@ -638,8 +707,22 @@ def run_tokenize_contract_self_test() -> int:
         server.shutdown()
         server.server_close()
         t.join(timeout=5.0)
+    if os.path.isfile(SERVER_BIN) and os.access(SERVER_BIN, os.X_OK):
+        run_version_cli_test()
     print("\nALL CPU-ONLY POST /tokenize CONTRACT SELF-TESTS PASSED!", flush=True)
     return 0
+
+
+def run_version_cli_test() -> None:
+    """Verify sparkles_server --version and -V exit 0 and print version + commit + CUDA info."""
+    print("\n=== CLI Version Flag Test (--version / -V) ===", flush=True)
+    for flag in ("--version", "-V"):
+        res = subprocess.run([SERVER_BIN, flag], capture_output=True, text=True, timeout=10.0)
+        assert res.returncode == 0, f"{SERVER_BIN} {flag} failed (rc={res.returncode}): stderr={res.stderr!r}"
+        line = res.stdout.strip()
+        assert line.startswith("sparkles_server "), f"Unexpected {flag} output: {line!r}"
+        assert "commit " in line and "cuda " in line, f"Missing commit/cuda metadata in {flag}: {line!r}"
+        print(f"  [PASS] {SERVER_BIN} {flag}: {line}", flush=True)
 
 
 def run_synthetic_m5_tokenize_e2e(max_ctx: int = 512) -> int:
@@ -1202,7 +1285,68 @@ def run_anthropic_messages_tests(base: str) -> None:
         {"model": "Qwen4-35B-A3B", "max_tokens": 16, "messages": []},
     )
     assert code2 == 400 and err2.get("type") == "error" and err2["error"]["type"] == "invalid_request_error"
+    code3, err3 = http_post_raw(
+        f"{base}/v1/messages",
+        {
+            "model": "Qwen4-35B-A3B",
+            "max_tokens": 32,
+            "messages": [{"role": "user", "content": "hi"}],
+            "thinking": {"type": "enabled", "budget_tokens": 0},
+        },
+    )
+    assert code3 == 400 and err3.get("type") == "error" and err3["error"]["type"] == "invalid_request_error", (
+        f"Expected 400 for budget_tokens=0, got {code3}: {err3}"
+    )
     print("  [PASS] /v1/messages HTTP 400 Anthropic error format validated")
+
+    # 2g. Strict thinking.budget_tokens enforcement on /v1/messages & /v1/chat/completions
+    r_mb = http_post_json(
+        f"{base}/v1/messages",
+        {
+            "model": "Qwen4-35B-A3B",
+            "max_tokens": 256,
+            "messages": [
+                {
+                    "role": "user",
+                    "content": "Prove that there are infinitely many primes and explain every step in detail.",
+                }
+            ],
+            "temperature": 0.0,
+            "thinking": {"type": "enabled", "budget_tokens": 32},
+        },
+    )
+    mb_think = [b for b in r_mb["content"] if b["type"] == "thinking"]
+    mb_text = [b for b in r_mb["content"] if b["type"] == "text"]
+    assert mb_think and len(mb_think[0]["thinking"]) > 0, f"Expected thinking block: {r_mb}"
+    assert mb_text and len(mb_text[0]["text"].strip()) > 0, (
+        f"Expected non-empty text block after thinking.budget_tokens=32 force-close: {r_mb}"
+    )
+
+    r_cb = http_post_json(
+        f"{base}/v1/chat/completions",
+        {
+            "model": "Qwen4-35B-A3B",
+            "max_completion_tokens": 256,
+            "messages": [
+                {
+                    "role": "user",
+                    "content": "Prove that there are infinitely many primes and explain every step in detail.",
+                }
+            ],
+            "temperature": 0.0,
+            "thinking": {"type": "enabled", "budget_tokens": 32},
+        },
+    )
+    cb_msg = r_cb["choices"][0]["message"]
+    assert cb_msg.get("reasoning_content"), f"Expected reasoning_content: {r_cb}"
+    assert (cb_msg.get("content") or "").strip(), (
+        f"Expected non-empty content after /v1/chat/completions thinking.budget_tokens=32: {r_cb}"
+    )
+    print(
+        f"  [PASS] thinking.budget_tokens=32 enforcement: /v1/messages "
+        f"(think={len(mb_think[0]['thinking'])}ch, text={len(mb_text[0]['text'])}ch) & "
+        f"/v1/chat/completions (think={len(cb_msg['reasoning_content'])}ch, text={len(cb_msg['content'])}ch)"
+    )
 
 
 def run_openai_responses_tests(base: str) -> None:
@@ -1712,10 +1856,12 @@ def run_client_compat_tests(base: str) -> None:
 
 
 def main() -> int:
+    run_version_cli_test()
     # Phase 1: Flagship zero-flag server (DFlash2 + NVFP4 KV + BF16 GDN + SuffixIndex)
     proc = None
     try:
         proc, base, h = launch_server([], "flagship-dflash2")
+        assert isinstance(h.get("version"), str) and len(h["version"]) > 0, f"Missing version in /health: {h}"
         assert h.get("dflash2") is True, f"Expected zero-flag DFlash2 enabled: {h}"
         run_tokenize_tests(base, expected_max_ctx=8192, arch=h.get("model_arch", "qwen4"), verify_completion_parity=True)
         run_completion_logprobs_tests(base)
