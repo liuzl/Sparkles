@@ -3583,14 +3583,13 @@ static uint64_t expert_scale_stride_elems(const WeightTensor& w) {
 }
 
 static int get_prefill_moe_override() {
-    static int cached = -2;
-    if (cached == -2) {
+    static const int cached = [] {
         const char* v = getenv("SPARKLES_PREFILL_MOE");
-        if (v && strcmp(v, "w4a8") == 0) cached = 1;
-        else if (v && strcmp(v, "fp16") == 0) cached = 2;
-        else if (v && strcmp(v, "w4a4") == 0) cached = 3;
-        else cached = 0;
-    }
+        if (v && !strcmp(v, "w4a8")) return 1;
+        if (v && !strcmp(v, "fp16")) return 2;
+        if (v && !strcmp(v, "w4a4")) return 3;
+        return 0;
+    }();
     return cached;
 }
 
@@ -10051,6 +10050,22 @@ Qwen4Engine* qwen4_engine_load(const char* model_path,
                 (unsigned long long)eng->gpu_allocated_bytes);
     if (out_load_s) *out_load_s = now_sec() - t0;
     return loading.release();
+}
+
+// Only immutable weights are borrowed. KV, graphs, streams and the drafter
+// are private to this engine. Its caller must keep the primary alive.
+Qwen4Engine* qwen4_engine_greedy_peer(const Qwen4Engine* owner) {
+    if (!owner || !owner->owns_weights || owner->opts.ple_disk || !owner->ple.ple_is_fp8 ||
+        !owner->opts.paged_kv || !owner->dflash2 || !owner->opts.use_cuda_graph ||
+        owner->opts.max_ctx < 32768u || owner->opts.hidden_out) return nullptr;
+
+    auto opts = owner->opts;
+    opts.max_batch = 2;
+    opts.kv_pool_pages = 4096;
+    opts.max_ctx = 32768;
+    opts.vision_weights_path.clear();
+    return qwen4_engine_create_custom(owner->cfg, opts, owner->embed_tokens, owner->lm_head,
+                                     owner->final_hc, owner->ple, owner->layers, owner->mtp);
 }
 
 Qwen4Engine* qwen4_engine_create_custom(const Qwen4Config& cfg,

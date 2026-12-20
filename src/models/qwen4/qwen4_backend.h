@@ -14,6 +14,8 @@
 #include <memory>
 
 struct Qwen4Engine;
+// The primary must outlive this text-only peer.
+Qwen4Engine* qwen4_engine_greedy_peer(const Qwen4Engine* owner);
 bool qwen4_engine_has_dflash2_tree(const Qwen4Engine* eng);
 
 namespace qwen4 {

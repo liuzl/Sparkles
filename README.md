@@ -104,6 +104,23 @@ and time to first token for repeatability. Cache history, hardware and builds
 can still affect results. Unset the variable or set it to `0` for normal
 continuous batching.
 
+**Experimental second greedy worker.** Set `SPARKLES_GREEDY_PEER=1` together
+with `SPARKLES_STABLE_GREEDY=1` for Qwen4 with resident FP8 PLE, paged KV,
+DFlash2, CUDA graphs and a context of at least 32768. A second engine borrows
+the primary's read-only model weights. It has its own CUDA streams, drafter,
+KV pool and up to eight prefix checkpoints, with disk caching disabled.
+Budget extra GPU memory and benchmark before opting in. Invalid configurations
+fail startup. Omit the peer setting to keep a single scheduler.
+
+When the primary is busy, one additional unsteered text-only greedy request
+(up to 8192 prompt and 4096 requested output tokens) can use the peer.
+Other requests stay on the primary. Queue order is local to each worker.
+The primary serves Clef. Health aggregates active and waiting counts and exposes
+`greedy_peer_requests`, `greedy_peer_active` and `greedy_peer_kv_pages_used`.
+KV capacity and cache counters describe the primary. On an idle isolated
+listener, run `python3 tests/test_greedy_peer.py --port PORT` to check
+overlapping streams against single-request output.
+
 Qwen4 builds also support an optional [native Clef-2 decision endpoint](docs/CLEF2.md).
 It is disabled by default and requires separate Clef-2 weights.
 

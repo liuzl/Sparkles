@@ -93,6 +93,45 @@ struct Chat final : SparklesBackend {
     }
 };
 
+static void check_peer_admission() {
+    Chat primary, extra;
+    SchedulerConfig cfg;
+    cfg.stable_greedy = true;
+    cfg.pin_pcores = false;
+    SparklesScheduler a(&primary, cfg), b(&extra, cfg);
+    GreedyDispatcher dispatch;
+    dispatch.peer = &b;
+    RequestSpec req;
+    req.prompt_tokens = {1, 2, 3};
+    req.max_tokens = 4;
+    auto x = dispatch.submit(a, req);
+    auto y = dispatch.submit(a, req);
+    auto z = dispatch.submit(a, req);
+    assert(a.stats().waiting_requests == 2 && b.stats().waiting_requests == 1);
+    y->cancel();
+    b.step_once();
+    assert(y->done);
+    req.sampling.temperature = 0.7f;
+    auto sampled = dispatch.submit(a, req);
+    req.sampling.top_k = 1;
+    req.max_tokens = 4097;
+    auto large = dispatch.submit(a, req);
+    assert(b.stats().waiting_requests == 0);
+    req.max_tokens = 4;
+    auto next = dispatch.submit(a, req);
+    assert(b.stats().waiting_requests == 1);
+    large->cancel();
+    int limit = 32;
+    while (a.has_pending_work() || b.has_pending_work()) {
+        assert(--limit > 0);
+        a.step_once();
+        b.step_once();
+    }
+    assert(x->done && z->done && sampled->done && large->done && next->done);
+    assert(next->completion_tokens == 4 && sampled->completion_tokens == 4);
+    trace.clear();
+}
+
 static void check_greedy_barrier() {
     Chat chat;
     chat.c.max_batch = 3;
@@ -170,6 +209,7 @@ static void check_webp() {
 int main(int argc, char** argv) {
     check_webp();
     check_greedy_barrier();
+    check_peer_admission();
     assert(argc >= 2 && bpe.load(argv[1]));
     joint::Lane lane(std::make_unique<MockHead>());
     auto make = [&](const std::string& body) {

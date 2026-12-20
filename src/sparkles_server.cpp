@@ -28,6 +28,9 @@
 #include "sparkles_protocol_adapters.h"
 #include "sparkles_scheduler.h"
 #include "clef_lane.h"
+#if SPARKLES_ENABLE_CLEF
+#include "models/qwen4/qwen4_backend.h"
+#endif
 
 #include <arpa/inet.h>
 #include <errno.h>
@@ -165,8 +168,39 @@ private:
 
 class AsyncSseWorker;
 
+// Reserve the peer at submission time. Scheduler stats alone can miss the
+// interval between dequeue and completion of the first prefill slice.
+struct GreedyDispatcher {
+    SparklesScheduler* peer = nullptr;
+    std::mutex mu;
+    std::weak_ptr<RequestHandle> primary_job, peer_job;
+
+    static bool pending(const std::weak_ptr<RequestHandle>& job) {
+        auto h = job.lock();
+        return h && !h->done.load(std::memory_order_acquire);
+    }
+
+    std::shared_ptr<RequestHandle> submit(SparklesScheduler& primary, RequestSpec spec) {
+        const bool eligible = (spec.sampling.temperature <= 0 || spec.sampling.top_k == 1) &&
+            spec.images.empty() && !spec.steering.is_enabled() &&
+            spec.prompt_tokens.size() <= 8192 && spec.max_tokens <= 4096;
+        std::lock_guard<std::mutex> lock(mu);
+        const auto stats = primary.stats();
+        const bool busy = pending(primary_job) || stats.active_slots || stats.waiting_requests;
+        const bool use_peer = eligible && busy && !pending(peer_job);
+        auto h = (use_peer ? peer : &primary)->submit(std::move(spec));
+        if (!h->rejected.load()) (use_peer ? peer_job : primary_job) = h;
+        return h;
+    }
+};
+
 struct ServerContext {
     joint::Lane* decisions = nullptr;
+    GreedyDispatcher* dispatcher = nullptr;
+    std::shared_ptr<RequestHandle> submit(RequestSpec spec) const {
+        if (dispatcher) return dispatcher->submit(*scheduler, std::move(spec));
+        return scheduler->submit(std::move(spec));
+    }
     SparklesBackend*                 backend             = nullptr;
     SparklesScheduler*               scheduler           = nullptr;
     SparklesTokenizer*               tokenizer           = nullptr;
@@ -1399,6 +1433,14 @@ static std::string build_usage_json(uint32_t prompt_toks, uint32_t comp_toks, ui
 static void handle_health(int fd, const ServerContext& ctx) {
     const BackendCapabilities& caps = ctx.backend->caps();
     SchedulerStats st = ctx.scheduler->stats();
+    SchedulerStats peer{};
+    if (ctx.dispatcher) {
+        peer = ctx.dispatcher->peer->stats();
+        st.active_slots += peer.active_slots;
+        st.decoding_slots += peer.decoding_slots;
+        st.prefilling_slots += peer.prefilling_slots;
+        st.waiting_requests += peer.waiting_requests;
+    }
     std::ostringstream oss;
     oss << "{"
         << "\"status\":\"ok\","
@@ -1442,6 +1484,11 @@ static void handle_health(int fd, const ServerContext& ctx) {
         << "\"kv_disk_hits\":" << st.kv_disk_hits << ","
         << "\"kv_disk_spills\":" << st.kv_disk_spills << ","
         << "\"kv_disk_restore_ms_last\":" << st.kv_disk_restore_ms_last << ",";
+    if (ctx.dispatcher) {
+        oss << "\"greedy_peer_active\":" << peer.active_slots << ","
+            << "\"greedy_peer_requests\":" << peer.total_requests << ","
+            << "\"greedy_peer_kv_pages_used\":" << peer.kv_pages_used << ",";
+    }
     for (const HealthField& hf : ctx.backend->extra_health_fields()) {
         oss << json_escape(hf.key) << ":";
         switch (hf.kind) {
@@ -2317,7 +2364,7 @@ static void handle_chat_completions(int fd, const HttpRequest& req, const Server
         spec.wakeup = ctx.sse_worker->wakeup();
     }
 
-    auto handle = ctx.scheduler->submit(std::move(spec));
+    auto handle = ctx.submit(std::move(spec));
 
     /* Check synchronous admission rejection (overloaded / shutting down) via dedicated flag
      * so a fast 1-token successful generation is NEVER consumed or discarded here! */
@@ -2604,7 +2651,7 @@ static void handle_completions(int fd, const HttpRequest& req, const ServerConte
     if (stream && ctx.sse_worker) {
         spec.wakeup = ctx.sse_worker->wakeup();
     }
-    auto handle = ctx.scheduler->submit(std::move(spec));
+    auto handle = ctx.submit(std::move(spec));
 
     if (handle->rejected.load(std::memory_order_acquire)) {
         TokenEvent imm{};
@@ -2888,7 +2935,7 @@ static void handle_anthropic_messages(int fd, const HttpRequest& req, const Serv
         spec.wakeup = ctx.sse_worker->wakeup();
     }
 
-    auto handle = ctx.scheduler->submit(std::move(spec));
+    auto handle = ctx.submit(std::move(spec));
     if (handle->rejected.load(std::memory_order_acquire)) {
         TokenEvent imm{};
         std::string msg = "Server unavailable";
@@ -3133,7 +3180,7 @@ static void handle_openai_responses(int fd, const HttpRequest& req, const Server
         spec.wakeup = ctx.sse_worker->wakeup();
     }
 
-    auto handle = ctx.scheduler->submit(std::move(spec));
+    auto handle = ctx.submit(std::move(spec));
     if (handle->rejected.load(std::memory_order_acquire)) {
         TokenEvent imm{};
         std::string msg = "Server unavailable";
@@ -3833,6 +3880,38 @@ int main(int argc, char** argv) {
         return 1;
 #endif
     }
+    // Destruction order: stop both workers, release peer snapshots and
+    // private GPU state, then release the primary's shared weight storage.
+    std::unique_ptr<SparklesBackend> extra;
+    std::unique_ptr<SparklesScheduler> peer;
+    GreedyDispatcher dispatcher;
+    const char* enable_peer = getenv("SPARKLES_GREEDY_PEER");
+    if (enable_peer && strcmp(enable_peer, "0")) {
+#if SPARKLES_ENABLE_CLEF
+        if (strcmp(enable_peer, "1") || !scfg.stable_greedy || !common.use_cuda_graph) {
+            fprintf(stderr, "SPARKLES_GREEDY_PEER=1 requires stable greedy and CUDA graphs\n");
+            return 1;
+        }
+        extra = make_qwen4_backend(qwen4_engine_greedy_peer(clef_source(backend.get())), true);
+        if (!extra || !extra->warmup_serving_graphs(&warmup_ms)) {
+            fprintf(stderr, "Failed to initialize the Qwen4 greedy peer\n");
+            return 1;
+        }
+        auto pcfg = scfg;
+        pcfg.pin_pcores = false;
+        pcfg.kv_disk_dir.clear();
+        pcfg.max_prefix_checkpoints = std::min(8u, scfg.max_prefix_checkpoints);
+        pcfg.max_waiting_requests = 1;
+        pcfg.auxiliary_step = {};
+        pcfg.auxiliary_pending = {};
+        peer = std::make_unique<SparklesScheduler>(extra.get(), pcfg);
+        dispatcher.peer = peer.get();
+        peer->start();
+#else
+        fprintf(stderr, "The greedy peer requires a Qwen4 build\n");
+        return 1;
+#endif
+    }
     auto scheduler = std::make_unique<SparklesScheduler>(backend.get(), scfg);
     scheduler->start();
 
@@ -3844,6 +3923,7 @@ int main(int argc, char** argv) {
     ctx.backend             = backend.get();
     ctx.decisions           = decisions.get();
     ctx.scheduler           = scheduler.get();
+    ctx.dispatcher          = peer ? &dispatcher : nullptr;
     ctx.tokenizer           = tokenizer.get();
     ctx.tool_cache          = &tool_cache;
     ctx.resp_store          = &resp_store;
@@ -3867,10 +3947,13 @@ int main(int argc, char** argv) {
     if (listen_fd < 0) {
         perror("socket");
         sse_worker.begin_shutdown();
+        if (peer) peer->stop();
         scheduler->stop();
         sse_worker.join();
         scheduler.reset();
         decisions.reset();
+        peer.reset();
+        extra.reset();
         backend.reset();
         return 1;
     }
@@ -3884,10 +3967,13 @@ int main(int argc, char** argv) {
         fprintf(stderr, "[sparkles_server] Invalid bind host: %s\n", host.c_str());
         close(listen_fd);
         sse_worker.begin_shutdown();
+        if (peer) peer->stop();
         scheduler->stop();
         sse_worker.join();
         scheduler.reset();
         decisions.reset();
+        peer.reset();
+        extra.reset();
         backend.reset();
         return 1;
     }
@@ -3895,10 +3981,13 @@ int main(int argc, char** argv) {
         perror("bind");
         close(listen_fd);
         sse_worker.begin_shutdown();
+        if (peer) peer->stop();
         scheduler->stop();
         sse_worker.join();
         scheduler.reset();
         decisions.reset();
+        peer.reset();
+        extra.reset();
         backend.reset();
         return 1;
     }
@@ -3906,10 +3995,13 @@ int main(int argc, char** argv) {
         perror("listen");
         close(listen_fd);
         sse_worker.begin_shutdown();
+        if (peer) peer->stop();
         scheduler->stop();
         sse_worker.join();
         scheduler.reset();
         decisions.reset();
+        peer.reset();
+        extra.reset();
         backend.reset();
         return 1;
     }
@@ -3963,11 +4055,14 @@ int main(int argc, char** argv) {
     close(listen_fd);
     pool.begin_shutdown();
     sse_worker.begin_shutdown();
+    if (peer) peer->stop();
     scheduler->stop();
     pool.join_all();
     sse_worker.join();
     scheduler.reset();
     decisions.reset();
+    peer.reset();
+    extra.reset();
     backend.reset();
     fprintf(stderr, "[sparkles_server] Stopped.\n");
     return 0;
