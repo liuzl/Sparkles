@@ -62,6 +62,11 @@ public:
     bool encode_bounded(std::string_view text, bool allow_special, size_t max_tokens,
                         std::vector<int32_t>& out) const override;
 
+    /* Pure single-threaded unmemoized reference encoders (exposed for bit-exact parity tests). */
+    std::vector<int32_t> encode_single_thread(std::string_view text, bool allow_special = true) const;
+    bool encode_bounded_single_thread(std::string_view text, bool allow_special, size_t max_tokens,
+                                      std::vector<int32_t>& out) const;
+
     /* Decode token ID(s) back to raw UTF-8 bytes */
     std::string decode_token_bytes(int32_t token_id) const override;
     std::string decode(const std::vector<int32_t>& token_ids, bool skip_special = false) const override;
@@ -85,12 +90,18 @@ public:
         const StreamDecoderOptions& opts) const override;
 
 private:
-    bool encode_ordinary_bounded(std::string_view text, size_t max_tokens, std::vector<int32_t>& out) const;
+    bool encode_bounded_impl(std::string_view text, bool allow_special, size_t max_tokens,
+                             bool allow_parallel, bool use_cache, std::vector<int32_t>& out) const;
+    bool encode_ordinary_bounded_impl(std::string_view text, size_t max_tokens,
+                                      bool allow_parallel, bool use_cache,
+                                      std::vector<int32_t>& out) const;
     void bpe_merge_piece(std::string_view piece, std::vector<int32_t>& out) const;
+    void bpe_merge_piece_cached(std::string_view piece, std::vector<int32_t>& out) const;
     int32_t lookup_piece(std::string_view sv) const;
 
     bool loaded_ = false;
     uint32_t num_base_tokens_ = 0u;
+    uint64_t cache_gen_id_    = 0ull;
     int32_t eos_id_         = 248046;
     int32_t pad_id_         = 248044;
     int32_t im_start_id_    = 248045;
@@ -120,6 +131,7 @@ private:
         int32_t     id = 0;
     };
     std::vector<SpecialEntry> specials_by_first_[256];
+    uint8_t                   has_special_first_[256]{};
 };
 
 /* Streaming UTF-8 + <think>...</think> + Qwen4 <tool_call> Partial JSON + Stop-Sequence processor */
@@ -190,9 +202,13 @@ private:
     std::string              tc_error_;
     std::vector<CompletedToolCall> completed_calls_;
 
+    bool in_param_value() const {
+        return tc_state_ == TC_STREAM_STRING_VAL || tc_state_ == TC_BUFFER_TYPED_VAL;
+    }
+
     static std::string extract_valid_utf8(std::string& buf, bool flush_all);
     bool check_and_flush_buffer(std::string& buf, std::string& out, bool flush_all);
-    void advance_tool_parser(Delta& d, bool closing_tag);
+    void advance_tool_parser(Delta& d, bool closing_tag, bool is_eof = false);
     std::string lookup_param_type(const std::string& fn, const std::string& key) const;
     static std::string decode_typed_param_json(const std::string& raw, const std::string& schema_type);
 };

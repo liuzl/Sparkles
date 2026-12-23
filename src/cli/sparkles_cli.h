@@ -162,6 +162,8 @@ typedef struct {
 
     /* Speculative & mixed-batch counters */
     uint64_t spec_dflash2_steps;
+    uint64_t spec_solo_mtp_steps;
+    uint64_t spec_suffix_steps;
     uint64_t spec_batch_mtp_steps;
     uint64_t spec_batch_mtp_k1_steps;
     uint64_t spec_batch_mtp_k2_steps;

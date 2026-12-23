@@ -469,17 +469,208 @@ static void fmt_uptime(char *buf, size_t sz, int64_t sec) {
     }
 }
 
-static void fmt_elapsed(char *buf, size_t sz, double ms) {
+static void fb_cell_right(FrameBuf *fb, const char *s, int col_w) {
+    if (col_w <= 0) {
+        return;
+    }
+    if (!s) {
+        s = "";
+    }
+    size_t slen = strlen(s);
+    if ((int)slen <= col_w) {
+        fb_spaces(fb, col_w - (int)slen);
+        fb_appendn(fb, s, slen);
+    } else if (col_w >= 2) {
+        fb_appendn(fb, s, (size_t)(col_w - 1));
+        fb_putc(fb, '~');
+    } else {
+        fb_putc(fb, s[0]);
+    }
+}
+
+static void fb_cell_left(FrameBuf *fb, const char *s, int col_w) {
+    if (col_w <= 0) {
+        return;
+    }
+    if (!s) {
+        s = "";
+    }
+    size_t slen = strlen(s);
+    if ((int)slen <= col_w) {
+        fb_appendn(fb, s, slen);
+        fb_spaces(fb, col_w - (int)slen);
+    } else if (col_w >= 2) {
+        fb_appendn(fb, s, (size_t)(col_w - 1));
+        fb_putc(fb, '~');
+    } else {
+        fb_putc(fb, s[0]);
+    }
+}
+
+static void fmt_compact_u64(char *buf, size_t sz, uint64_t v, int max_w) {
+    if (!buf || sz == 0) {
+        return;
+    }
+    if (max_w < 1) {
+        max_w = 1;
+    }
+    int n = snprintf(buf, sz, "%llu", (unsigned long long)v);
+    if (n >= 0 && n <= max_w) {
+        return;
+    }
+
+    static const double scales[4] = { 1e3, 1e6, 1e9, 1e12 };
+    static const char   sufs[4]   = { 'K', 'M', 'G', 'T' };
+    double dv = (double)v;
+    int    ui = 0;
+    while (ui < 3 && dv >= scales[ui] * 999.95) {
+        ui++;
+    }
+    double scaled = dv / scales[ui];
+    if (scaled < 100.0) {
+        n = snprintf(buf, sz, "%.1f%c", scaled, sufs[ui]);
+        if (n >= 0 && n <= max_w) {
+            return;
+        }
+    }
+    if (ui < 3 && scaled >= 999.5) {
+        ui++;
+        scaled = dv / scales[ui];
+        if (scaled < 100.0) {
+            n = snprintf(buf, sz, "%.1f%c", scaled, sufs[ui]);
+            if (n >= 0 && n <= max_w) {
+                return;
+            }
+        }
+    }
+    snprintf(buf, sz, "%.0f%c", scaled, sufs[ui]);
+}
+
+static void fmt_half_compact(char *buf, size_t sz, int64_t v, bool allow_dec) {
+    if (v < 0) {
+        v = 0;
+    }
+    if (v < 1000) {
+        snprintf(buf, sz, "%lld", (long long)v);
+        return;
+    }
+    static const double scales[4] = { 1e3, 1e6, 1e9, 1e12 };
+    static const char   sufs[4]   = { 'K', 'M', 'G', 'T' };
+    double dv = (double)v;
+    int    ui = 0;
+    while (ui < 3 && dv >= scales[ui] * 999.5) {
+        ui++;
+    }
+    double scaled = dv / scales[ui];
+    if (allow_dec && scaled < 100.0) {
+        snprintf(buf, sz, "%.1f%c", scaled, sufs[ui]);
+    } else {
+        snprintf(buf, sz, "%.0f%c", scaled, sufs[ui]);
+    }
+}
+
+static void fmt_pair_fit(char *buf, size_t sz, int64_t a, int64_t b, int max_w) {
+    if (!buf || sz == 0) {
+        return;
+    }
+    if (max_w < 1) {
+        max_w = 1;
+    }
+    int n = snprintf(buf, sz, "%lld/%lld", (long long)a, (long long)b);
+    if (n >= 0 && n <= max_w) {
+        return;
+    }
+    char sa[16], sb[16];
+    fmt_half_compact(sa, sizeof(sa), a, true);
+    fmt_half_compact(sb, sizeof(sb), b, true);
+    n = snprintf(buf, sz, "%s/%s", sa, sb);
+    if (n >= 0 && n <= max_w) {
+        return;
+    }
+    fmt_half_compact(sa, sizeof(sa), a, false);
+    fmt_half_compact(sb, sizeof(sb), b, false);
+    snprintf(buf, sz, "%s/%s", sa, sb);
+}
+
+static void fmt_rate_fit(char *buf, size_t sz, double rate, int max_w) {
+    if (!buf || sz == 0) {
+        return;
+    }
+    if (rate < 0.0) {
+        rate = 0.0;
+    }
+    if (max_w < 1) {
+        max_w = 1;
+    }
+    int n = snprintf(buf, sz, "%.1f", rate);
+    if (n >= 0 && n <= max_w) {
+        return;
+    }
+    n = snprintf(buf, sz, "%.0f", rate);
+    if (n >= 0 && n <= max_w) {
+        return;
+    }
+    fmt_compact_u64(buf, sz, (uint64_t)(rate + 0.5), max_w);
+}
+
+static void fmt_duration_fit(char *buf, size_t sz, double ms, int max_w) {
+    if (!buf || sz == 0) {
+        return;
+    }
     if (ms < 0.0) {
         ms = 0.0;
     }
-    if (ms < 1000.0) {
-        snprintf(buf, sz, "%.0fms", ms);
-    } else if (ms < 60000.0) {
-        snprintf(buf, sz, "%.1fs", ms / 1000.0);
-    } else {
-        snprintf(buf, sz, "%.1fm", ms / 60000.0);
+    if (max_w < 1) {
+        max_w = 1;
     }
+    int n;
+    if (ms < 999.5) {
+        n = snprintf(buf, sz, "%.0fms", ms);
+        if (n >= 0 && n <= max_w) {
+            return;
+        }
+    }
+    if (ms < 59950.0) {
+        n = snprintf(buf, sz, "%.1fs", ms / 1000.0);
+        if (n >= 0 && n <= max_w) {
+            return;
+        }
+        n = snprintf(buf, sz, "%.0fs", ms / 1000.0);
+        if (n >= 0 && n <= max_w) {
+            return;
+        }
+    }
+    if (ms < 3597000.0) {
+        n = snprintf(buf, sz, "%.1fm", ms / 60000.0);
+        if (n >= 0 && n <= max_w) {
+            return;
+        }
+        n = snprintf(buf, sz, "%.0fm", ms / 60000.0);
+        if (n >= 0 && n <= max_w) {
+            return;
+        }
+    }
+    double hours = ms / 3600000.0;
+    if (hours < 100.0) {
+        int64_t total_min = (int64_t)(ms / 60000.0 + 0.5);
+        int64_t h = total_min / 60;
+        int64_t m = total_min % 60;
+        n = snprintf(buf, sz, "%lldh%02lldm", (long long)h, (long long)m);
+        if (n >= 0 && n <= max_w) {
+            return;
+        }
+        n = snprintf(buf, sz, "%.1fh", hours);
+        if (n >= 0 && n <= max_w) {
+            return;
+        }
+    }
+    if (hours < 10000.0) {
+        n = snprintf(buf, sz, "%.0fh", hours);
+        if (n >= 0 && n <= max_w) {
+            return;
+        }
+    }
+    snprintf(buf, sz, "%.0fd", hours / 24.0);
 }
 
 /* ========================================================================== */
@@ -1109,77 +1300,89 @@ static void render_throughput_col(LineList *out, const FrameCtx *ctx,
     const SparklesMetricsTracker *tr   = ctx->tr;
 
     if (two_col) {
-        /* 2-column wide layout: full-width sparklines filling left_w */
+        /* 2-column wide layout: fixed-width rate/peak fields so Decode and
+         * Prefill sparklines always start at the exact same column and never
+         * overflow into the vertical divider. */
+        const int rate_w = 8;
+        const int peak_w = 8;
+        const int prefix_w = 10 + peak_w + 2; /* "    peak  " + num + "  " */
+        int spark_w = col_width - prefix_w;
+        if (spark_w < 0) { spark_w = 0; }
+        if (spark_w > SPARKLES_HISTORY_LEN) { spark_w = SPARKLES_HISTORY_LEN; }
+
+        fmt_rate_fit(buf, sizeof(buf), tr ? tr->decode_tok_s_ema : 0.0, rate_w);
         fb_append(&fb, "  ");
         fb_append(&fb, pal->dim);
         fb_append(&fb, "Decode  ");
         fb_append(&fb, pal->reset);
         fb_append(&fb, pal->green);
-        fb_printf(&fb, "%7.1f", tr ? tr->decode_tok_s_ema : 0.0);
+        fb_cell_right(&fb, buf, rate_w);
         fb_append(&fb, pal->reset);
         fb_append(&fb, pal->dim);
         fb_append(&fb, " tok/s");
         if (tr && tr->decode_tok_s > 0.0) {
-            fb_printf(&fb, " (inst %.1f)", tr->decode_tok_s);
+            fmt_rate_fit(buf2, sizeof(buf2), tr->decode_tok_s, rate_w);
+            fb_printf(&fb, " (inst %s)", buf2);
         }
         fb_append(&fb, pal->reset);
         ll_push_fb_line(out, &fb);
 
-        snprintf(buf, sizeof(buf), "%7.1f", tr ? tr->peak_decode_tok_s : 0.0);
-        int prefix_w = 10 + (int)strlen(buf) + 2; /* "    peak  " + num + "  " */
-        int spark_w  = col_width - prefix_w;
-        if (spark_w < 8) { spark_w = 8; }
-        if (spark_w > SPARKLES_HISTORY_LEN) { spark_w = SPARKLES_HISTORY_LEN; }
-
+        fmt_rate_fit(buf, sizeof(buf), tr ? tr->peak_decode_tok_s : 0.0, peak_w);
         fb_append(&fb, pal->dim);
-        fb_printf(&fb, "    peak  %s  ", buf);
+        fb_append(&fb, "    peak  ");
+        fb_cell_right(&fb, buf, peak_w);
+        fb_append(&fb, "  ");
         fb_append(&fb, pal->reset);
         render_sparkline(&fb, tr ? &tr->hist_decode_tps : NULL,
                          g, pal, pal->green, spark_w);
         ll_push_fb_line(out, &fb);
 
+        fmt_rate_fit(buf, sizeof(buf), tr ? tr->prefill_tok_s_ema : 0.0, rate_w);
         fb_append(&fb, "  ");
         fb_append(&fb, pal->dim);
         fb_append(&fb, "Prefill ");
         fb_append(&fb, pal->reset);
         fb_append(&fb, pal->bcyan);
-        fb_printf(&fb, "%7.1f", tr ? tr->prefill_tok_s_ema : 0.0);
+        fb_cell_right(&fb, buf, rate_w);
         fb_append(&fb, pal->reset);
         fb_append(&fb, pal->dim);
         fb_append(&fb, " tok/s");
         if (tr && tr->prefill_tok_s > 0.0) {
-            fb_printf(&fb, " (inst %.1f)", tr->prefill_tok_s);
+            fmt_rate_fit(buf2, sizeof(buf2), tr->prefill_tok_s, rate_w);
+            fb_printf(&fb, " (inst %s)", buf2);
         }
         fb_append(&fb, pal->reset);
         ll_push_fb_line(out, &fb);
 
-        snprintf(buf, sizeof(buf), "%7.1f", tr ? tr->peak_prefill_tok_s : 0.0);
-        prefix_w = 10 + (int)strlen(buf) + 2;
-        spark_w  = col_width - prefix_w;
-        if (spark_w < 8) { spark_w = 8; }
-        if (spark_w > SPARKLES_HISTORY_LEN) { spark_w = SPARKLES_HISTORY_LEN; }
-
+        fmt_rate_fit(buf, sizeof(buf), tr ? tr->peak_prefill_tok_s : 0.0, peak_w);
         fb_append(&fb, pal->dim);
-        fb_printf(&fb, "    peak  %s  ", buf);
+        fb_append(&fb, "    peak  ");
+        fb_cell_right(&fb, buf, peak_w);
+        fb_append(&fb, "  ");
         fb_append(&fb, pal->reset);
         render_sparkline(&fb, tr ? &tr->hist_prefill_tps : NULL,
                          g, pal, pal->bcyan, spark_w);
         ll_push_fb_line(out, &fb);
     } else {
-        /* Compact stacked layout (cols < 96): 1 line per metric, saves 2 rows */
+        /* Compact stacked layout (cols < 96): 1 line per metric, fixed-width
+         * rate & peak columns so both sparklines start at the exact same col. */
+        const int rate_w = 8;
+        const int peak_w = 8;
         char rate_s[32], peak_s[32];
 
-        snprintf(rate_s, sizeof(rate_s), "%7.1f", tr ? tr->decode_tok_s_ema : 0.0);
-        snprintf(peak_s, sizeof(peak_s), "%6.1f", tr ? tr->peak_decode_tok_s : 0.0);
+        fmt_rate_fit(rate_s, sizeof(rate_s), tr ? tr->decode_tok_s_ema : 0.0, rate_w);
+        fmt_rate_fit(peak_s, sizeof(peak_s), tr ? tr->peak_decode_tok_s : 0.0, peak_w);
         fb_append(&fb, "  ");
         fb_append(&fb, pal->dim);
         fb_append(&fb, "Decode  ");
         fb_append(&fb, pal->reset);
         fb_append(&fb, pal->green);
-        fb_append(&fb, rate_s);
+        fb_cell_right(&fb, rate_s, rate_w);
         fb_append(&fb, pal->reset);
         fb_append(&fb, pal->dim);
-        fb_printf(&fb, " tok/s pk %s ", peak_s);
+        fb_append(&fb, " tok/s pk ");
+        fb_cell_right(&fb, peak_s, peak_w);
+        fb_putc(&fb, ' ');
         fb_append(&fb, pal->reset);
         int used_w  = sparkles_tui_visible_width(fb.data, fb.len);
         int spark_w = col_width - used_w;
@@ -1190,17 +1393,19 @@ static void render_throughput_col(LineList *out, const FrameCtx *ctx,
         }
         ll_push_fb_line(out, &fb);
 
-        snprintf(rate_s, sizeof(rate_s), "%7.1f", tr ? tr->prefill_tok_s_ema : 0.0);
-        snprintf(peak_s, sizeof(peak_s), "%6.1f", tr ? tr->peak_prefill_tok_s : 0.0);
+        fmt_rate_fit(rate_s, sizeof(rate_s), tr ? tr->prefill_tok_s_ema : 0.0, rate_w);
+        fmt_rate_fit(peak_s, sizeof(peak_s), tr ? tr->peak_prefill_tok_s : 0.0, peak_w);
         fb_append(&fb, "  ");
         fb_append(&fb, pal->dim);
         fb_append(&fb, "Prefill ");
         fb_append(&fb, pal->reset);
         fb_append(&fb, pal->bcyan);
-        fb_append(&fb, rate_s);
+        fb_cell_right(&fb, rate_s, rate_w);
         fb_append(&fb, pal->reset);
         fb_append(&fb, pal->dim);
-        fb_printf(&fb, " tok/s pk %s ", peak_s);
+        fb_append(&fb, " tok/s pk ");
+        fb_cell_right(&fb, peak_s, peak_w);
+        fb_putc(&fb, ' ');
         fb_append(&fb, pal->reset);
         used_w  = sparkles_tui_visible_width(fb.data, fb.len);
         spark_w = col_width - used_w;
@@ -1296,7 +1501,7 @@ static void render_slots_kv_col(LineList *out, const FrameCtx *ctx,
     snprintf(count_suffix, sizeof(count_suffix), " %d/%d",
              snap->active_slots, max_batch);
     int max_bar_slots = col_width - 10 - (int)strlen(count_suffix);
-    if (max_bar_slots < 8)  { max_bar_slots = 8; }
+    if (max_bar_slots < 0)  { max_bar_slots = 0; }
     if (max_bar_slots > 64) { max_bar_slots = 64; }
     int bar_slots = max_batch < max_bar_slots ? max_batch : max_bar_slots;
 
@@ -1361,7 +1566,7 @@ static void render_slots_kv_col(LineList *out, const FrameCtx *ctx,
         snprintf(kv_suffix, sizeof(kv_suffix), " %5.1f%% %d/%d pg",
                  kv_pct * 100.0, snap->kv_pages_used, snap->kv_pages_total);
         int bar_w = col_width - 5 - (int)strlen(kv_suffix);
-        if (bar_w < 6)  { bar_w = 6; }
+        if (bar_w < 0)  { bar_w = 0; }
         if (bar_w > 80) { bar_w = 80; }
 
         fb_append(&fb, "  ");
@@ -1452,7 +1657,8 @@ static void render_slots_kv_col(LineList *out, const FrameCtx *ctx,
         ll_push_fb_line(out, &fb);
     }
 
-    if (snap->spec_dflash2_steps > 0 || snap->spec_batch_mtp_steps > 0 ||
+    if (snap->spec_dflash2_steps > 0 || snap->spec_solo_mtp_steps > 0 ||
+        snap->spec_suffix_steps > 0 || snap->spec_batch_mtp_steps > 0 ||
         snap->spec_drafted_tokens > 0) {
         fb_append(&fb, "  ");
         fb_append(&fb, pal->dim);
@@ -1464,6 +1670,8 @@ static void render_slots_kv_col(LineList *out, const FrameCtx *ctx,
                 100.0 * (double)snap->spec_accepted_tokens /
                 (double)snap->spec_drafted_tokens;
             uint64_t total_steps = snap->spec_dflash2_steps +
+                                   snap->spec_solo_mtp_steps +
+                                   snap->spec_suffix_steps +
                                    snap->spec_batch_mtp_steps;
             double avg_per_step = total_steps > 0
                                       ? (double)snap->spec_accepted_tokens /
@@ -1481,6 +1689,20 @@ static void render_slots_kv_col(LineList *out, const FrameCtx *ctx,
             fb_append(&fb, "  DFlash2 ");
             fb_append(&fb, pal->reset);
             fmt_count(buf, sizeof(buf), snap->spec_dflash2_steps);
+            fb_append(&fb, buf);
+        }
+        if (snap->spec_solo_mtp_steps > 0) {
+            fb_append(&fb, pal->dim);
+            fb_append(&fb, "  SoloMTP ");
+            fb_append(&fb, pal->reset);
+            fmt_count(buf, sizeof(buf), snap->spec_solo_mtp_steps);
+            fb_append(&fb, buf);
+        }
+        if (snap->spec_suffix_steps > 0) {
+            fb_append(&fb, pal->dim);
+            fb_append(&fb, "  Suffix ");
+            fb_append(&fb, pal->reset);
+            fmt_count(buf, sizeof(buf), snap->spec_suffix_steps);
             fb_append(&fb, buf);
         }
         if (snap->spec_batch_mtp_steps > 0) {
@@ -1706,8 +1928,9 @@ static void render_host_strip_ll(LineList *out, const FrameCtx *ctx) {
         int avail   = ctx->cols - label_w - (has_right ? right_w + 4 : 0);
         int bar_w   = avail;
         if (bar_w > 32) { bar_w = 32; }
-        if (bar_w < 8)  { bar_w = 8; }
-        render_bar(&left, bar_w, pct, g, pal, pct_color(pal, pct));
+        if (bar_w >= 4) {
+            render_bar(&left, bar_w, pct, g, pal, pct_color(pal, pct));
+        }
     }
 
     if (has_host || has_right) {
@@ -1764,26 +1987,26 @@ static void compute_slot_table_layout(SlotTableLayout *lay, int cols,
         lay->w_slot         = 4;
         lay->w_state        = 7;
         lay->w_req          = 8;
-        lay->w_prompt       = 10;
-        lay->w_cached       = 7;
+        lay->w_prompt       = 13; /* fits 128003/128003 verbatim */
+        lay->w_cached       = 7;  /* fits 1048576 verbatim */
         lay->w_cache_pct    = 6;
-        lay->w_gen          = 10;
+        lay->w_gen          = 11; /* fits 16384/16384 verbatim */
         lay->w_kvpg         = 6;
         lay->w_ttft         = 7;
         lay->w_toks         = 7;
         lay->w_elapsed      = 8;
-        /* Fixed cols sum = 80, leading space = 1, 11 gaps */
-        int fixed_no_prog = 1 + 80;
-        lay->gap = 2;
-        int rem  = tw - fixed_no_prog - 11 * lay->gap;
-        if (rem >= 36) {
-            lay->gap = 3;
-            rem = tw - fixed_no_prog - 11 * lay->gap;
-        }
-        if (rem >= 42) {
+        /* Fixed cols sum = 84, leading space = 1, 11 gaps */
+        int fixed_no_prog = 1 + 84;
+        if (tw - fixed_no_prog - 11 * 4 >= 30) {
             lay->gap = 4;
-            rem = tw - fixed_no_prog - 11 * lay->gap;
+        } else if (tw - fixed_no_prog - 11 * 3 >= 24) {
+            lay->gap = 3;
+        } else if (tw - fixed_no_prog - 11 * 2 >= 10) {
+            lay->gap = 2;
+        } else {
+            lay->gap = 1;
         }
+        int rem = tw - fixed_no_prog - 11 * lay->gap;
         lay->w_prog = rem;
         if (lay->w_prog < 10) { lay->w_prog = 10; }
         if (lay->w_prog > 30) { lay->w_prog = 30; }
@@ -1793,32 +2016,48 @@ static void compute_slot_table_layout(SlotTableLayout *lay, int cols,
         lay->show_cache_pct = false;
         lay->show_prog      = false;
         lay->show_kvpg      = true;
-        lay->w_slot         = 4;
-        lay->w_state        = 7;
-        lay->w_req          = 8;
-        lay->w_prompt       = 9;
-        lay->w_cached       = 6;
-        lay->w_gen          = 9;
-        lay->w_kvpg         = 5;
-        lay->w_ttft         = 6;
-        lay->w_toks         = 6;
-        lay->w_elapsed      = 7;
-        /* Fixed cols sum = 67, leading space = 1, 9 gaps */
-        if (tw >= 92) {
-            lay->gap      = 2;
-            lay->w_prompt = 10;
-            lay->w_cached = 7;
-            lay->w_gen    = 10;
-            lay->w_kvpg   = 6;
-            lay->w_ttft   = 7;
-            lay->w_toks   = 7;
+        if (tw >= 100) {
+            /* Fixed cols sum = 78, leading space = 1, 9*2 = 18 -> 97 <= 100 */
+            lay->gap       = 2;
+            lay->w_slot    = 4;
+            lay->w_state   = 7;
+            lay->w_req     = 8;
+            lay->w_prompt  = 13;
+            lay->w_cached  = 7;
+            lay->w_gen     = 11;
+            lay->w_kvpg    = 6;
+            lay->w_ttft    = 7;
+            lay->w_toks    = 7;
             lay->w_elapsed = 8;
-        } else if (tw >= 86) {
-            lay->gap = 2;
+        } else if (tw >= 92) {
+            /* Fixed cols sum = 77, leading space = 1 -> 78 + 9*gap */
+            lay->gap       = (tw >= 96) ? 2 : 1;
+            lay->w_slot    = 4;
+            lay->w_state   = 7;
+            lay->w_req     = 8;
+            lay->w_prompt  = 13;
+            lay->w_cached  = 7;
+            lay->w_gen     = 10;
+            lay->w_kvpg    = 6;
+            lay->w_ttft    = 7;
+            lay->w_toks    = 7;
+            lay->w_elapsed = 8;
         } else {
-            lay->gap = 1;
+            /* Fixed cols sum = 68, leading space = 1 -> 69 + 9*gap (78 @ 80) */
+            lay->gap       = (tw >= 87) ? 2 : 1;
+            lay->w_slot    = 4;
+            lay->w_state   = 7;
+            lay->w_req     = 7;
+            lay->w_prompt  = 11;
+            lay->w_cached  = 6;
+            lay->w_gen     = 9;
+            lay->w_kvpg    = 5;
+            lay->w_ttft    = 6;
+            lay->w_toks    = 6;
+            lay->w_elapsed = 7;
         }
     } else {
+        /* Fixed cols sum = 55, leading space = 1, 7*1 = 7 -> 63 <= 78 */
         lay->tier           = 0;
         lay->show_cached    = false;
         lay->show_cache_pct = false;
@@ -1828,7 +2067,7 @@ static void compute_slot_table_layout(SlotTableLayout *lay, int cols,
         lay->w_slot         = 4;
         lay->w_state        = 7;
         lay->w_req          = 7;
-        lay->w_prompt       = 8;
+        lay->w_prompt       = 9;
         lay->w_gen          = 9;
         lay->w_ttft         = 6;
         lay->w_toks         = 6;
@@ -1973,43 +2212,44 @@ static void render_slots_table_ll(LineList *out, const FrameCtx *ctx,
     SlotTableLayout lay;
     compute_slot_table_layout(&lay, ctx->cols, scrollable);
 
-    /* Column header line */
+    /* Column header line — uses the exact same shared lay.w_* and exact-width
+     * cell emitters as every data row so headers and values never drift. */
     FrameBuf fb;
     fb_init(&fb);
     fb_append(&fb, pal->bold);
     fb_append(&fb, pal->dim);
     fb_putc(&fb, ' ');
-    fb_printf(&fb, "%*s", lay.w_slot, "SLOT");
+    fb_cell_right(&fb, "SLOT", lay.w_slot);
     fb_spaces(&fb, lay.gap);
-    fb_printf(&fb, "%-*s", lay.w_state, "STATE");
+    fb_cell_left(&fb, "STATE", lay.w_state);
     fb_spaces(&fb, lay.gap);
-    fb_printf(&fb, "%*s", lay.w_req, "REQ_ID");
+    fb_cell_right(&fb, "REQ_ID", lay.w_req);
     fb_spaces(&fb, lay.gap);
-    fb_printf(&fb, "%*s", lay.w_prompt, "PROMPT");
+    fb_cell_right(&fb, "PROMPT", lay.w_prompt);
     if (lay.show_cached) {
         fb_spaces(&fb, lay.gap);
-        fb_printf(&fb, "%*s", lay.w_cached, "CACHED");
+        fb_cell_right(&fb, "CACHED", lay.w_cached);
     }
     if (lay.show_cache_pct) {
         fb_spaces(&fb, lay.gap);
-        fb_printf(&fb, "%*s", lay.w_cache_pct, "CACHE%");
+        fb_cell_right(&fb, "CACHE%", lay.w_cache_pct);
     }
     fb_spaces(&fb, lay.gap);
-    fb_printf(&fb, "%*s", lay.w_gen, "GEN/MAX");
+    fb_cell_right(&fb, "GEN/MAX", lay.w_gen);
     if (lay.show_prog) {
         fb_spaces(&fb, lay.gap);
-        fb_printf(&fb, "%-*s", lay.w_prog, "PROGRESS");
+        fb_cell_left(&fb, "PROGRESS", lay.w_prog);
     }
     if (lay.show_kvpg) {
         fb_spaces(&fb, lay.gap);
-        fb_printf(&fb, "%*s", lay.w_kvpg, "KV_PG");
+        fb_cell_right(&fb, "KV_PG", lay.w_kvpg);
     }
     fb_spaces(&fb, lay.gap);
-    fb_printf(&fb, "%*s", lay.w_ttft, "TTFT");
+    fb_cell_right(&fb, "TTFT", lay.w_ttft);
     fb_spaces(&fb, lay.gap);
-    fb_printf(&fb, "%*s", lay.w_toks, "TOK/S");
+    fb_cell_right(&fb, "TOK/S", lay.w_toks);
     fb_spaces(&fb, lay.gap);
-    fb_printf(&fb, "%*s", lay.w_elapsed, "ELAPSED");
+    fb_cell_right(&fb, "ELAPSED", lay.w_elapsed);
     fb_append(&fb, pal->reset);
     ll_push_fb_line(out, &fb);
 
@@ -2030,61 +2270,78 @@ static void render_slots_table_ll(LineList *out, const FrameCtx *ctx,
     for (int i = 0; i < shown; i++) {
         int                     slot_idx = order[start + i];
         const SparklesSlotInfo *slot     = &snap->slots[slot_idx];
+        char                    slot_buf[32];
         char                    elapsed_buf[32];
         char                    ttft_buf[32];
         char                    prompt_buf[32];
+        char                    cached_buf[32];
+        char                    kvpg_buf[32];
         char                    gen_buf[32];
         char                    req_buf[32];
         char                    cache_pct_buf[16];
         char                    toks_buf[32];
 
         fb_putc(&fb, ' ');
-        fb_printf(&fb, "%*d", lay.w_slot, slot->slot_id);
+        if (slot->slot_id >= 0) {
+            fmt_compact_u64(slot_buf, sizeof(slot_buf),
+                            (uint64_t)slot->slot_id, lay.w_slot);
+        } else {
+            snprintf(slot_buf, sizeof(slot_buf), "%d", slot->slot_id);
+        }
+        fb_cell_right(&fb, slot_buf, lay.w_slot);
         fb_spaces(&fb, lay.gap);
 
         switch (slot->state) {
         case SLOT_DECODE:
             fb_append(&fb, pal->green);
-            fb_printf(&fb, "%-*s", lay.w_state, "DECODE");
+            fb_cell_left(&fb, "DECODE", lay.w_state);
             break;
         case SLOT_PREFILL:
             fb_append(&fb, pal->bcyan);
-            fb_printf(&fb, "%-*s", lay.w_state, "PREFILL");
+            fb_cell_left(&fb, "PREFILL", lay.w_state);
             break;
         case SLOT_WARM:
             fb_append(&fb, pal->yellow);
-            fb_printf(&fb, "%-*s", lay.w_state, "WARM");
+            fb_cell_left(&fb, "WARM", lay.w_state);
             break;
         default:
             fb_append(&fb, pal->dim);
-            fb_printf(&fb, "%-*s", lay.w_state, "FREE");
+            fb_cell_left(&fb, "FREE", lay.w_state);
             break;
         }
         fb_append(&fb, pal->reset);
 
         fb_spaces(&fb, lay.gap);
         if (slot->request_id > 0) {
-            snprintf(req_buf, sizeof(req_buf), "%llu",
-                     (unsigned long long)slot->request_id);
-            fb_printf(&fb, "%*s", lay.w_req, req_buf);
+            fmt_compact_u64(req_buf, sizeof(req_buf),
+                            slot->request_id, lay.w_req);
+            fb_cell_right(&fb, req_buf, lay.w_req);
         } else {
             fb_append(&fb, pal->dim);
-            fb_printf(&fb, "%*s", lay.w_req, "-");
+            fb_cell_right(&fb, "-", lay.w_req);
             fb_append(&fb, pal->reset);
         }
 
         fb_spaces(&fb, lay.gap);
         if (slot->state == SLOT_PREFILL && slot->prompt_tokens > 0) {
-            snprintf(prompt_buf, sizeof(prompt_buf), "%d/%d",
-                     slot->prefill_done, slot->prompt_tokens);
+            fmt_pair_fit(prompt_buf, sizeof(prompt_buf),
+                         (int64_t)slot->prefill_done,
+                         (int64_t)slot->prompt_tokens, lay.w_prompt);
         } else {
-            snprintf(prompt_buf, sizeof(prompt_buf), "%d", slot->prompt_tokens);
+            uint64_t pt = slot->prompt_tokens > 0
+                              ? (uint64_t)slot->prompt_tokens
+                              : 0u;
+            fmt_compact_u64(prompt_buf, sizeof(prompt_buf), pt, lay.w_prompt);
         }
-        fb_printf(&fb, "%*s", lay.w_prompt, prompt_buf);
+        fb_cell_right(&fb, prompt_buf, lay.w_prompt);
 
         if (lay.show_cached) {
             fb_spaces(&fb, lay.gap);
-            fb_printf(&fb, "%*d", lay.w_cached, slot->cached_tokens);
+            uint64_t ct = slot->cached_tokens > 0
+                              ? (uint64_t)slot->cached_tokens
+                              : 0u;
+            fmt_compact_u64(cached_buf, sizeof(cached_buf), ct, lay.w_cached);
+            fb_cell_right(&fb, cached_buf, lay.w_cached);
         }
 
         if (lay.show_cache_pct) {
@@ -2092,22 +2349,24 @@ static void render_slots_table_ll(LineList *out, const FrameCtx *ctx,
             if (slot->prompt_tokens > 0 && slot->cached_tokens > 0) {
                 double cp = 100.0 * (double)slot->cached_tokens /
                             (double)slot->prompt_tokens;
+                if (cp < 0.0)   { cp = 0.0; }
                 if (cp > 100.0) { cp = 100.0; }
                 snprintf(cache_pct_buf, sizeof(cache_pct_buf), "%.0f%%", cp);
                 fb_append(&fb, pal->cyan);
-                fb_printf(&fb, "%*s", lay.w_cache_pct, cache_pct_buf);
+                fb_cell_right(&fb, cache_pct_buf, lay.w_cache_pct);
                 fb_append(&fb, pal->reset);
             } else {
                 fb_append(&fb, pal->dim);
-                fb_printf(&fb, "%*s", lay.w_cache_pct, "-");
+                fb_cell_right(&fb, "-", lay.w_cache_pct);
                 fb_append(&fb, pal->reset);
             }
         }
 
         fb_spaces(&fb, lay.gap);
-        snprintf(gen_buf, sizeof(gen_buf), "%d/%d",
-                 slot->generated_tokens, slot->max_tokens);
-        fb_printf(&fb, "%*s", lay.w_gen, gen_buf);
+        fmt_pair_fit(gen_buf, sizeof(gen_buf),
+                     (int64_t)slot->generated_tokens,
+                     (int64_t)slot->max_tokens, lay.w_gen);
+        fb_cell_right(&fb, gen_buf, lay.w_gen);
 
         if (lay.show_prog) {
             fb_spaces(&fb, lay.gap);
@@ -2128,34 +2387,39 @@ static void render_slots_table_ll(LineList *out, const FrameCtx *ctx,
 
         if (lay.show_kvpg) {
             fb_spaces(&fb, lay.gap);
-            fb_printf(&fb, "%*d", lay.w_kvpg, slot->kv_pages);
+            uint64_t kp = slot->kv_pages > 0 ? (uint64_t)slot->kv_pages : 0u;
+            fmt_compact_u64(kvpg_buf, sizeof(kvpg_buf), kp, lay.w_kvpg);
+            fb_cell_right(&fb, kvpg_buf, lay.w_kvpg);
         }
 
         fb_spaces(&fb, lay.gap);
         if (slot->ttft_ms > 0.0) {
-            snprintf(ttft_buf, sizeof(ttft_buf), "%.0fms", slot->ttft_ms);
-            fb_printf(&fb, "%*s", lay.w_ttft, ttft_buf);
+            fmt_duration_fit(ttft_buf, sizeof(ttft_buf),
+                             slot->ttft_ms, lay.w_ttft);
+            fb_cell_right(&fb, ttft_buf, lay.w_ttft);
         } else {
             fb_append(&fb, pal->dim);
-            fb_printf(&fb, "%*s", lay.w_ttft, "-");
+            fb_cell_right(&fb, "-", lay.w_ttft);
             fb_append(&fb, pal->reset);
         }
 
         fb_spaces(&fb, lay.gap);
         if (slot->decode_tok_s > 0.0) {
-            snprintf(toks_buf, sizeof(toks_buf), "%.1f", slot->decode_tok_s);
+            fmt_rate_fit(toks_buf, sizeof(toks_buf),
+                         slot->decode_tok_s, lay.w_toks);
             fb_append(&fb, pal->green);
-            fb_printf(&fb, "%*s", lay.w_toks, toks_buf);
+            fb_cell_right(&fb, toks_buf, lay.w_toks);
             fb_append(&fb, pal->reset);
         } else {
             fb_append(&fb, pal->dim);
-            fb_printf(&fb, "%*s", lay.w_toks, "-");
+            fb_cell_right(&fb, "-", lay.w_toks);
             fb_append(&fb, pal->reset);
         }
 
         fb_spaces(&fb, lay.gap);
-        fmt_elapsed(elapsed_buf, sizeof(elapsed_buf), slot->elapsed_ms);
-        fb_printf(&fb, "%*s", lay.w_elapsed, elapsed_buf);
+        fmt_duration_fit(elapsed_buf, sizeof(elapsed_buf),
+                         slot->elapsed_ms, lay.w_elapsed);
+        fb_cell_right(&fb, elapsed_buf, lay.w_elapsed);
 
         if (scrollable) {
             int row_w = sparkles_tui_visible_width(fb.data, fb.len);
@@ -2329,9 +2593,27 @@ static void render_picker_overlay_ll(LineList *body, LineList *footer,
 
     push_hrule_line(body, ctx);
 
+    const int w_pid   = 7;
+    const int w_ep    = 21;
+    const int w_model = 20;
+    const int w_slots = 7;
+    const int w_kv    = 5;
+    const int gap     = 2;
+
     fb_append(&fb, pal->bold);
     fb_append(&fb, pal->dim);
-    fb_append(&fb, "   PID     ENDPOINT            MODEL                 SLOTS   KV%    STATUS");
+    fb_append(&fb, "   ");
+    fb_cell_right(&fb, "PID", w_pid);
+    fb_spaces(&fb, gap);
+    fb_cell_left(&fb, "ENDPOINT", w_ep);
+    fb_spaces(&fb, gap);
+    fb_cell_left(&fb, "MODEL", w_model);
+    fb_spaces(&fb, gap);
+    fb_cell_right(&fb, "SLOTS", w_slots);
+    fb_spaces(&fb, gap);
+    fb_cell_right(&fb, "KV%", w_kv);
+    fb_spaces(&fb, gap);
+    fb_append(&fb, "STATUS");
     fb_append(&fb, pal->reset);
     ll_push_fb_line(body, &fb);
 
@@ -2352,47 +2634,55 @@ static void render_picker_overlay_ll(LineList *body, LineList *footer,
     for (int i = start; i < end; i++) {
         const SparklesSession *s   = &ctx->all_sessions[i];
         bool                   sel = (i == ctx->picker_sel);
+        char                   pid_buf[32];
+        char                   ep_buf[160];
         char                   kv_buf[16];
-        char                   slots_buf[16];
+        char                   slots_buf[32];
         char                   host_san[128];
         char                   model_san[256];
-        char                   model_trunc[24];
 
         if (sel) { fb_append(&fb, pal->bg_cyan); }
 
         sanitize_copy(host_san, sizeof(host_san), s->host);
         sanitize_copy(model_san, sizeof(model_san), s->model);
 
-        fb_append(&fb, sel ? " > " : "   ");
-        fb_printf(&fb, "%7d", s->pid);
-        fb_printf(&fb, "  %-20s", host_san);
-        fb_printf(&fb, ":%-5d", s->port);
-
-        snprintf(model_trunc, sizeof(model_trunc), "%.20s", model_san);
-        fb_printf(&fb, "  %-20s", model_trunc);
-
-        snprintf(slots_buf, sizeof(slots_buf), "%d/%d",
-                 s->active_slots, s->max_batch);
-        fb_printf(&fb, "  %6s", slots_buf);
+        fmt_compact_u64(pid_buf, sizeof(pid_buf),
+                        s->pid > 0 ? (uint64_t)s->pid : 0u, w_pid);
+        snprintf(ep_buf, sizeof(ep_buf), "%s:%d", host_san, s->port);
+        fmt_pair_fit(slots_buf, sizeof(slots_buf),
+                     (int64_t)s->active_slots, (int64_t)s->max_batch, w_slots);
 
         if (s->kv_pages_total > 0) {
-            snprintf(kv_buf, sizeof(kv_buf), "%.0f%%",
-                     100.0 * (double)s->kv_pages_used /
-                     (double)s->kv_pages_total);
+            double kp = 100.0 * (double)s->kv_pages_used /
+                        (double)s->kv_pages_total;
+            if (kp < 0.0)   { kp = 0.0; }
+            if (kp > 100.0) { kp = 100.0; }
+            snprintf(kv_buf, sizeof(kv_buf), "%.0f%%", kp);
         } else {
             snprintf(kv_buf, sizeof(kv_buf), "-");
         }
-        fb_printf(&fb, "  %5s", kv_buf);
+
+        fb_append(&fb, sel ? " > " : "   ");
+        fb_cell_right(&fb, pid_buf, w_pid);
+        fb_spaces(&fb, gap);
+        fb_cell_left(&fb, ep_buf, w_ep);
+        fb_spaces(&fb, gap);
+        fb_cell_left(&fb, model_san, w_model);
+        fb_spaces(&fb, gap);
+        fb_cell_right(&fb, slots_buf, w_slots);
+        fb_spaces(&fb, gap);
+        fb_cell_right(&fb, kv_buf, w_kv);
+        fb_spaces(&fb, gap);
 
         if (s->reachable) {
             fb_append(&fb, pal->green);
-            fb_printf(&fb, "  %s LIVE", g->dot_live);
+            fb_printf(&fb, "%s LIVE", g->dot_live);
         } else if (s->alive) {
             fb_append(&fb, pal->yellow);
-            fb_printf(&fb, "  %s starting", g->dot_wait);
+            fb_printf(&fb, "%s starting", g->dot_wait);
         } else {
             fb_append(&fb, pal->red);
-            fb_append(&fb, "  dead");
+            fb_append(&fb, "dead");
         }
         fb_append(&fb, pal->reset);
         ll_push_fb_line(body, &fb);

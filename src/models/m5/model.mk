@@ -113,5 +113,5 @@ $(M5_BUILD)/test_m5_parity.o: tests/test_m5_parity.cu $(M5_HOST_HEADERS) $(M5_DI
 $(BUILD_DIR)/test_m5_parity: $(M5_BUILD)/test_m5_parity.o $(M5_ENGINE_OBJS) $(M5_TOKENIZER_OBJS)
 	$(NVCC) $(ARCH_FLAG) $^ -o $@ $(LDFLAGS)
 
-$(BUILD_DIR)/test_m5_host: tests/test_m5_host.cpp $(M5_DIR)/m5_config.cpp $(M5_DIR)/m5_tokenizer.cpp $(M5_DIR)/m5_vision_cpu.cpp $(M5_DIR)/m5_config.h $(M5_DIR)/m5_tokenizer.h $(M5_DIR)/m5_vision.h $(M5_DIR)/m5_safetensors.h | $(BUILD_DIR)
-	$(CXX) $(CXXFLAGS) $(M5_INC) tests/test_m5_host.cpp $(M5_DIR)/m5_config.cpp $(M5_DIR)/m5_tokenizer.cpp $(M5_DIR)/m5_vision_cpu.cpp -o $@
+$(BUILD_DIR)/test_m5_host: tests/test_m5_host.cpp $(M5_DIR)/m5_config.cpp $(M5_DIR)/m5_tokenizer.cpp $(M5_DIR)/m5_vision_cpu.cpp src/core/json_schema_grammar.cpp $(M5_DIR)/m5_config.h $(M5_DIR)/m5_tokenizer.h $(M5_DIR)/m5_vision.h $(M5_DIR)/m5_safetensors.h src/core/json_schema_grammar.h | $(BUILD_DIR)
+	$(CXX) $(CXXFLAGS) $(M5_INC) tests/test_m5_host.cpp $(M5_DIR)/m5_config.cpp $(M5_DIR)/m5_tokenizer.cpp $(M5_DIR)/m5_vision_cpu.cpp src/core/json_schema_grammar.cpp -o $@

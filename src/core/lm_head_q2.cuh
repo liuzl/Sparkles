@@ -819,11 +819,12 @@ __global__ void __launch_bounds__(128) k_q2_screen_gemv_t1(
 
 /* Multi-token (T = 1..32) persistent SM121 FP16 HMMA.16816 Tensor-Core Q2 Screening Kernel.
  * - M_TILES in {1, 2, 4} handles T in [1..8], [9..16], [17..32] respectively.
- * - Streams warp-coalesced Q2 codes (1024B LDG.256) & meta (512B LDG.128) ONCE across all T tokens!
- * - Zero SMEM bank conflicts via XOR swizzle cs = c ^ ((tok & 3) << 2) ^ (c >> 4).
- * - Tracks per-token approx_max in registers and emits only 1 atomicMax per token per CTA! */
+ * - 2-stage SMEM ping-pong for M_TILES<=2 eliminates trailing __syncthreads() (50% fewer barriers!).
+ * - Tight register budget (__launch_bounds__(128, 6/5/4)) matches exact 48-SM full-wave persistent grid
+ *   (288 / 240 / 192 CTAs -> zero Wave-2 serialization!).
+ * - Streams warp-coalesced Q2 codes (1024B LDG.256) & meta (512B LDG.128) with L2::evict_first. */
 template <int M_TILES>
-__global__ void __launch_bounds__(128) k_q2_screen_tc(
+__global__ void __launch_bounds__(128, (M_TILES == 1) ? 6 : ((M_TILES == 2) ? 5 : 4)) k_q2_screen_tc(
     const uint32_t* __restrict__ codes,
     const __half2* __restrict__ meta,
     const __half* __restrict__ x_fp16,
@@ -836,10 +837,11 @@ __global__ void __launch_bounds__(128) k_q2_screen_tc(
     float output_multiplier)
 {
     constexpr int      M_MAX  = M_TILES * 8;
+    constexpr int      STAGES = (M_TILES <= 2) ? 2 : 1;
     constexpr uint32_t K_Q4   = 64u; /* 256 FP16 elements = 64 uint2s */
 
     __shared__ union {
-        uint2 x[M_MAX][K_Q4]; /* M_TILES=1: 4 KiB, M_TILES=2: 8 KiB, M_TILES=4: 16 KiB */
+        uint2 x[STAGES][M_MAX][K_Q4]; /* M_TILES=1: 8 KiB (2-stg), M_TILES=2: 16 KiB (2-stg), M_TILES=4: 16 KiB (1-stg) */
         struct {
             float    wmax[4][M_MAX];
             uint32_t wnan[4][M_MAX];
@@ -854,25 +856,19 @@ __global__ void __launch_bounds__(128) k_q2_screen_tc(
     const uint32_t h_q4     = H >> 2;
     const uint32_t num_rt   = (V + 15u) >> 4;
 
-    float tok_scale0[M_TILES], tok_scale1[M_TILES];
     float local_max0[M_TILES], local_max1[M_TILES];
-    bool  saw_nan0[M_TILES],   saw_nan1[M_TILES];
+    uint32_t saw_nan_mask = 0u; /* bit (2*mt) = tok0 NaN, bit (2*mt+1) = tok1 NaN */
     #pragma unroll
     for (int mt = 0; mt < M_TILES; ++mt) {
-        const uint32_t t0 = (uint32_t)mt * 8u + (t << 1);
-        const uint32_t t1 = t0 + 1u;
-        tok_scale0[mt] = (t0 < T) ? (x_scale[t0] * output_multiplier) : 0.0f;
-        tok_scale1[mt] = (t1 < T) ? (x_scale[t1] * output_multiplier) : 0.0f;
         local_max0[mt] = -FLT_MAX;
         local_max1[mt] = -FLT_MAX;
-        saw_nan0[mt]   = false;
-        saw_nan1[mt]   = false;
     }
 
     const uint2*    x_q4_g   = reinterpret_cast<const uint2*>(x_fp16);
     const uint32_t* meta_u32 = reinterpret_cast<const uint32_t*>(meta);
     const uint64_t  l2_pol   = l2_evict_first_policy();
     const uint32_t  rt_step  = gridDim.x * 4u;
+    uint32_t        stage    = 0u;
 
     for (uint32_t rt_base = blockIdx.x * 4u; rt_base < num_rt; rt_base += rt_step) {
         const uint32_t rt         = rt_base + warp;
@@ -902,16 +898,17 @@ __global__ void __launch_bounds__(128) k_q2_screen_tc(
                 m01 = ld_evict_first_u4(tile_meta + (k0 >> 1) + (lane << 2), l2_pol);
             }
 
-            const uint32_t q0 = k0 >> 2;
+            const uint32_t stg = (STAGES == 2) ? stage : 0u;
+            const uint32_t q0  = k0 >> 2;
             #pragma unroll
             for (uint32_t idx = tid; idx < (uint32_t)M_MAX * K_Q4; idx += 128u) {
                 const uint32_t tok = idx >> 6;
                 const uint32_t c   = idx & 63u;
                 const uint32_t cs  = c ^ ((tok & 3u) << 2) ^ (c >> 4);
                 if (tok < T) {
-                    smem.x[tok][cs] = x_q4_g[(uint64_t)tok * h_q4 + q0 + c];
+                    smem.x[stg][tok][cs] = x_q4_g[(uint64_t)tok * h_q4 + q0 + c];
                 } else {
-                    smem.x[tok][cs] = make_uint2(0u, 0u);
+                    smem.x[stg][tok][cs] = make_uint2(0u, 0u);
                 }
             }
             __syncthreads();
@@ -929,7 +926,7 @@ __global__ void __launch_bounds__(128) k_q2_screen_tc(
                     for (int mt = 0; mt < M_TILES; ++mt) {
                         const uint32_t tok = (uint32_t)mt * 8u + g;
                         const uint32_t cs  = c_idx ^ ((tok & 3u) << 2) ^ t;
-                        const uint2 xv = smem.x[tok][cs];
+                        const uint2 xv = smem.x[stg][tok][cs];
                         mma_m16n8k16_f16_f32(d[mt][0], d[mt][1], d[mt][2], d[mt][3], a0, a1, a2, a3, xv.x, xv.y);
                     }
                 }
@@ -943,7 +940,7 @@ __global__ void __launch_bounds__(128) k_q2_screen_tc(
                     for (int mt = 0; mt < M_TILES; ++mt) {
                         const uint32_t tok = (uint32_t)mt * 8u + g;
                         const uint32_t cs  = c_idx ^ ((tok & 3u) << 2) ^ t;
-                        const uint2 xv = smem.x[tok][cs];
+                        const uint2 xv = smem.x[stg][tok][cs];
                         mma_m16n8k16_f16_f32(d[mt][0], d[mt][1], d[mt][2], d[mt][3], a0, a1, a2, a3, xv.x, xv.y);
                     }
                 }
@@ -959,7 +956,7 @@ __global__ void __launch_bounds__(128) k_q2_screen_tc(
                     for (int mt = 0; mt < M_TILES; ++mt) {
                         const uint32_t tok = (uint32_t)mt * 8u + g;
                         const uint32_t cs  = c_idx ^ ((tok & 3u) << 2) ^ t;
-                        const uint2 xv = smem.x[tok][cs];
+                        const uint2 xv = smem.x[stg][tok][cs];
                         mma_m16n8k16_f16_f32(d[mt][0], d[mt][1], d[mt][2], d[mt][3], a0, a1, a2, a3, xv.x, xv.y);
                     }
                 }
@@ -973,7 +970,7 @@ __global__ void __launch_bounds__(128) k_q2_screen_tc(
                     for (int mt = 0; mt < M_TILES; ++mt) {
                         const uint32_t tok = (uint32_t)mt * 8u + g;
                         const uint32_t cs  = c_idx ^ ((tok & 3u) << 2) ^ t;
-                        const uint2 xv = smem.x[tok][cs];
+                        const uint2 xv = smem.x[stg][tok][cs];
                         mma_m16n8k16_f16_f32(d[mt][0], d[mt][1], d[mt][2], d[mt][3], a0, a1, a2, a3, xv.x, xv.y);
                     }
                 }
@@ -991,7 +988,11 @@ __global__ void __launch_bounds__(128) k_q2_screen_tc(
             run_u32_4steps(c0.z, c1.z, sc0b, mn0b, sc1b, mn1b, 8u);
             run_u32_4steps(c0.w, c1.w, sc0b, mn0b, sc1b, mn1b, 12u);
 
-            __syncthreads();
+            if constexpr (STAGES == 2) {
+                stage ^= 1u;
+            } else {
+                __syncthreads();
+            }
         }
 
         /* Optional 128-feature tail when H % 256 == 128 */
@@ -1003,16 +1004,17 @@ __global__ void __launch_bounds__(128) k_q2_screen_tc(
                 m01 = ld_evict_first_u2(tile_meta + (k0 >> 1) + (lane << 1), l2_pol);
             }
 
-            const uint32_t q0 = k0 >> 2;
+            const uint32_t stg = (STAGES == 2) ? stage : 0u;
+            const uint32_t q0  = k0 >> 2;
             #pragma unroll
             for (uint32_t idx = tid; idx < (uint32_t)M_MAX * 32u; idx += 128u) {
                 const uint32_t tok = idx >> 5;
                 const uint32_t c   = idx & 31u;
                 const uint32_t cs  = c ^ ((tok & 3u) << 2) ^ (c >> 3);
                 if (tok < T) {
-                    smem.x[tok][cs] = x_q4_g[(uint64_t)tok * h_q4 + q0 + c];
+                    smem.x[stg][tok][cs] = x_q4_g[(uint64_t)tok * h_q4 + q0 + c];
                 } else {
-                    smem.x[tok][cs] = make_uint2(0u, 0u);
+                    smem.x[stg][tok][cs] = make_uint2(0u, 0u);
                 }
             }
             __syncthreads();
@@ -1032,7 +1034,7 @@ __global__ void __launch_bounds__(128) k_q2_screen_tc(
                     for (int mt = 0; mt < M_TILES; ++mt) {
                         const uint32_t tok = (uint32_t)mt * 8u + g;
                         const uint32_t cs  = c_idx ^ ((tok & 3u) << 2) ^ t;
-                        const uint2 xv = smem.x[tok][cs];
+                        const uint2 xv = smem.x[stg][tok][cs];
                         mma_m16n8k16_f16_f32(d[mt][0], d[mt][1], d[mt][2], d[mt][3], a0, a1, a2, a3, xv.x, xv.y);
                     }
                 }
@@ -1046,7 +1048,7 @@ __global__ void __launch_bounds__(128) k_q2_screen_tc(
                     for (int mt = 0; mt < M_TILES; ++mt) {
                         const uint32_t tok = (uint32_t)mt * 8u + g;
                         const uint32_t cs  = c_idx ^ ((tok & 3u) << 2) ^ t;
-                        const uint2 xv = smem.x[tok][cs];
+                        const uint2 xv = smem.x[stg][tok][cs];
                         mma_m16n8k16_f16_f32(d[mt][0], d[mt][1], d[mt][2], d[mt][3], a0, a1, a2, a3, xv.x, xv.y);
                     }
                 }
@@ -1062,7 +1064,7 @@ __global__ void __launch_bounds__(128) k_q2_screen_tc(
                     for (int mt = 0; mt < M_TILES; ++mt) {
                         const uint32_t tok = (uint32_t)mt * 8u + g;
                         const uint32_t cs  = c_idx ^ ((tok & 3u) << 2) ^ t;
-                        const uint2 xv = smem.x[tok][cs];
+                        const uint2 xv = smem.x[stg][tok][cs];
                         mma_m16n8k16_f16_f32(d[mt][0], d[mt][1], d[mt][2], d[mt][3], a0, a1, a2, a3, xv.x, xv.y);
                     }
                 }
@@ -1076,7 +1078,7 @@ __global__ void __launch_bounds__(128) k_q2_screen_tc(
                     for (int mt = 0; mt < M_TILES; ++mt) {
                         const uint32_t tok = (uint32_t)mt * 8u + g;
                         const uint32_t cs  = c_idx ^ ((tok & 3u) << 2) ^ t;
-                        const uint2 xv = smem.x[tok][cs];
+                        const uint2 xv = smem.x[stg][tok][cs];
                         mma_m16n8k16_f16_f32(d[mt][0], d[mt][1], d[mt][2], d[mt][3], a0, a1, a2, a3, xv.x, xv.y);
                     }
                 }
@@ -1084,7 +1086,11 @@ __global__ void __launch_bounds__(128) k_q2_screen_tc(
 
             run_tail_u32(c01.x, c01.z, 0u);
             run_tail_u32(c01.y, c01.w, 4u);
-            __syncthreads();
+            if constexpr (STAGES == 2) {
+                stage ^= 1u;
+            } else {
+                __syncthreads();
+            }
         }
 
         /* Write approx_logits[tok, r] and update per-lane register max. */
@@ -1092,19 +1098,21 @@ __global__ void __launch_bounds__(128) k_q2_screen_tc(
         for (int mt = 0; mt < M_TILES; ++mt) {
             const uint32_t t0 = (uint32_t)mt * 8u + (t << 1);
             const uint32_t t1 = t0 + 1u;
-            const float s0 = tok_scale0[mt];
-            const float s1 = tok_scale1[mt];
+            const float s0 = (t0 < T) ? (x_scale[t0] * output_multiplier) : 0.0f;
+            const float s1 = (t1 < T) ? (x_scale[t1] * output_multiplier) : 0.0f;
+            const uint32_t b0 = 1u << (2 * mt);
+            const uint32_t b1 = 1u << (2 * mt + 1);
             if (valid0) {
                 if (t0 < T) {
                     const float v = d[mt][0] * s0;
                     approx_logits[(uint64_t)t0 * V + r0] = v;
-                    if (isnan(v)) saw_nan0[mt] = true;
+                    if (isnan(v)) saw_nan_mask |= b0;
                     else local_max0[mt] = fmaxf(local_max0[mt], v);
                 }
                 if (t1 < T) {
                     const float v = d[mt][1] * s1;
                     approx_logits[(uint64_t)t1 * V + r0] = v;
-                    if (isnan(v)) saw_nan1[mt] = true;
+                    if (isnan(v)) saw_nan_mask |= b1;
                     else local_max1[mt] = fmaxf(local_max1[mt], v);
                 }
             }
@@ -1112,13 +1120,13 @@ __global__ void __launch_bounds__(128) k_q2_screen_tc(
                 if (t0 < T) {
                     const float v = d[mt][2] * s0;
                     approx_logits[(uint64_t)t0 * V + r1] = v;
-                    if (isnan(v)) saw_nan0[mt] = true;
+                    if (isnan(v)) saw_nan_mask |= b0;
                     else local_max0[mt] = fmaxf(local_max0[mt], v);
                 }
                 if (t1 < T) {
                     const float v = d[mt][3] * s1;
                     approx_logits[(uint64_t)t1 * V + r1] = v;
-                    if (isnan(v)) saw_nan1[mt] = true;
+                    if (isnan(v)) saw_nan_mask |= b1;
                     else local_max1[mt] = fmaxf(local_max1[mt], v);
                 }
             }
@@ -1131,8 +1139,8 @@ __global__ void __launch_bounds__(128) k_q2_screen_tc(
     for (int mt = 0; mt < M_TILES; ++mt) {
         float m0 = local_max0[mt];
         float m1 = local_max1[mt];
-        uint32_t n0 = saw_nan0[mt] ? 1u : 0u;
-        uint32_t n1 = saw_nan1[mt] ? 1u : 0u;
+        uint32_t n0 = (saw_nan_mask >> (2 * mt)) & 1u;
+        uint32_t n1 = (saw_nan_mask >> (2 * mt + 1)) & 1u;
         #pragma unroll
         for (int off = 16; off >= 4; off >>= 1) {
             m0 = fmaxf(m0, __shfl_xor_sync(0xffffffffu, m0, off));
@@ -1695,10 +1703,12 @@ inline cudaError_t launch_lm_head_q2_greedy(
     cudaError_t err = cudaGetLastError();
     if (err != cudaSuccess) return err;
 
-    /* Stage 1A: All-Vocab Q2 Screening */
-    const uint32_t row_ctas    = (q2.V + 63u) / 64u;
-    const uint32_t grid_t1     = (row_ctas < 288u) ? row_ctas : 288u;
-    const uint32_t screen_grid = (row_ctas < 192u) ? row_ctas : 192u;
+    /* Stage 1A: All-Vocab Q2 Screening (exact 48-SM full-wave persistent grids: 288 / 240 / 192!) */
+    const uint32_t row_ctas      = (q2.V + 63u) / 64u;
+    const uint32_t grid_t1       = (row_ctas < 288u) ? row_ctas : 288u;
+    const uint32_t screen_grid1  = (row_ctas < 288u) ? row_ctas : 288u; /* 6 CTAs/SM x 48 */
+    const uint32_t screen_grid2  = (row_ctas < 240u) ? row_ctas : 240u; /* 5 CTAs/SM x 48 */
+    const uint32_t screen_grid4  = (row_ctas < 192u) ? row_ctas : 192u; /* 4 CTAs/SM x 48 */
 
     if (T == 1u) {
         const size_t smem_bytes = (size_t)q2.H * sizeof(__half) + (size_t)(q2.H >> 5) * sizeof(float);
@@ -1715,15 +1725,15 @@ inline cudaError_t launch_lm_head_q2_greedy(
             float*         al_sub  = ws.approx_logits + (uint64_t)t_off * q2.V;
             uint32_t*      am_sub  = ws.approx_max_u32 + t_off;
             if (tc <= 8u) {
-                detail::k_q2_screen_tc<1><<<screen_grid, 128, 0, stream>>>(
+                detail::k_q2_screen_tc<1><<<screen_grid1, 128, 0, stream>>>(
                     q2.codes, q2.meta, x_sub, sc_sub, al_sub, am_sub,
                     tc, q2.V, q2.H, params.output_multiplier);
             } else if (tc <= 16u) {
-                detail::k_q2_screen_tc<2><<<screen_grid, 128, 0, stream>>>(
+                detail::k_q2_screen_tc<2><<<screen_grid2, 128, 0, stream>>>(
                     q2.codes, q2.meta, x_sub, sc_sub, al_sub, am_sub,
                     tc, q2.V, q2.H, params.output_multiplier);
             } else {
-                detail::k_q2_screen_tc<4><<<screen_grid, 128, 0, stream>>>(
+                detail::k_q2_screen_tc<4><<<screen_grid4, 128, 0, stream>>>(
                     q2.codes, q2.meta, x_sub, sc_sub, al_sub, am_sub,
                     tc, q2.V, q2.H, params.output_multiplier);
             }

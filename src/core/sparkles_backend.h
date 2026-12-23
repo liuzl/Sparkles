@@ -79,6 +79,9 @@ struct BackendCapabilities {
     /* Teacher-forced prompt logprobs & single-slot decode logprob capability */
     bool                 has_prompt_logprobs  = false;
 
+    /* Token-level constrained decoding vocab bitmask capability */
+    bool                 has_vocab_mask       = false;
+
     /* Recommended default sampling hints (applied only when omitted by caller) */
     float                default_min_p        = 0.0f;
 
@@ -342,6 +345,48 @@ public:
                                    bool prefill_active = false) {
         (void)sess; (void)vector_id; (void)proj_scale; (void)add_scale;
         (void)active; (void)prefill_active;
+    }
+
+    /* ---- 8. Optional Phase-Routed Decode & Spec Boundary Hooks (<think> Top-12 Eq. 4 -> Answer Top-8) ----
+     * Invoked at most once per scheduler tick right before execution:
+     *   - Prompt prefill / prompt logprobs / mixed prefill+decode / gen-logprob decode MUST receive
+     *     in_think = false (preserving 0.0000 Fidelity impact on /v1/completions logprobs & prefill KV).
+     *   - Single-slot decode/spec passes active slot's ar.in_think.
+     *   - Batched decode/spec (B > 1) passes true ONLY when ALL active slots are in_think.
+     *   - spec_stop_token_id >= 0 (e.g. cfg.think_close_id when in_think == true): hints transactional
+     *     speculative backends to truncate GPU acceptance & KV/GDN rollback inclusively at the first
+     *     occurrence of spec_stop_token_id (just like EOS), so the next cycle executes in Top-8 mode. */
+    virtual void set_decode_think_phase(bool in_think, int32_t spec_stop_token_id = -1) {
+        (void)in_think;
+        (void)spec_stop_token_id;
+    }
+
+    /* True ONLY when the backend actively switches routing/compute mode across the </think>
+     * boundary (e.g., Qwen4 SPARKLES_THINK_TOPK_MODE > 0) and therefore requires the scheduler
+     * to truncate & rewind speculative verification spans at </think>. Default false so other
+     * backends (M5, Inkling-2, Glimmer, and default Qwen4) never pay spurious spec rewinds. */
+    virtual bool needs_think_phase_truncation() const { return false; }
+
+    /* Optional transactional slot rewind for speculative acceptance truncation (e.g., </think>
+     * boundary when a backend did not already truncate via spec_stop_token_id). Rewinds slot
+     * `sess` KV/recurrent/spec state back to `target_pos` (target_pos <= session_pos(sess)).
+     * Returns true iff rewound cleanly; default returns false (no-op). */
+    virtual bool rewind_slot_to_pos(uint32_t sess, uint32_t target_pos) {
+        (void)sess;
+        (void)target_pos;
+        return false;
+    }
+
+    /* ---- 9. Optional Token-Level Constrained Decoding Vocab Bitmask ----
+     * Uploads a packed host bitmask (uint32_t[(vocab_size+31)/32], bit v == 1 => token v allowed)
+     * for `sess` to apply in-place on FP32 logits right before sampling.
+     * Passing `mask_words == nullptr` (or `num_words == 0`) clears the active mask for `sess`
+     * with ZERO GPU allocations or overhead on unconstrained requests. */
+    virtual bool set_slot_vocab_mask(uint32_t sess, const uint32_t* mask_words, uint32_t num_words) {
+        (void)sess;
+        (void)mask_words;
+        (void)num_words;
+        return false;
     }
 };
 

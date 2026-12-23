@@ -36,6 +36,9 @@
 
 namespace sparkles {
 
+class JsonSchemaGrammar;
+class VocabTrieIndex;
+
 struct SchedulerConfig {
     std::function<bool(bool)> auxiliary_step; // called on GPU owner, after one generation tick
     std::function<bool()> auxiliary_pending; // lock-free, no GPU calls
@@ -86,6 +89,7 @@ struct FastTokenEvent {
     uint32_t   prompt_tokens     = 0u;
     uint32_t   cached_tokens     = 0u;
     uint32_t   completion_tokens = 0u;
+    uint32_t   reasoning_tokens  = 0u;
     uint8_t    flags             = 0u;
     FinishCode finish_code       = FinishCode::NONE;
 };
@@ -100,6 +104,7 @@ struct TokenEvent {
     uint32_t    prompt_tokens      = 0u;
     uint32_t    cached_tokens      = 0u;
     uint32_t    completion_tokens  = 0u;
+    uint32_t    reasoning_tokens   = 0u;
     bool        visible_prefix_hit = false;
     float       token_logprob      = 0.0f;
     bool        has_logprob        = false;
@@ -133,9 +138,14 @@ struct RequestSpec {
     SamplingParams           sampling{};
     SteeringParams           steering{};
     bool                     start_in_think = false;
+    bool                     allow_think_before_grammar = true;
     bool                     ignore_eos = false;
     bool                     return_prompt_logprobs = false;
     bool                     return_gen_logprobs    = false;
+
+    /* Optional token-level constrained decoding grammar & cached vocab byte-trie (nullptr => unconstrained). */
+    std::shared_ptr<const JsonSchemaGrammar> grammar;
+    std::shared_ptr<const VocabTrieIndex>    vocab_trie;
 
     /* Optional callbacks for uniform raw suffix tokenization & post-turn visible-key construction */
     SuffixTokenizeFn         tokenize_suffix;
@@ -171,6 +181,7 @@ struct RequestHandle {
     uint32_t prompt_tokens     = 0u;
     uint32_t cached_tokens     = 0u;
     uint32_t completion_tokens = 0u;
+    uint32_t reasoning_tokens  = 0u;
     bool     visible_hit       = false;
     std::vector<float> prompt_logprobs; /* Populated before first token/finish when return_prompt_logprobs */
 
@@ -226,6 +237,8 @@ struct SchedulerStats {
     uint64_t total_prefill_tokens = 0u;
     uint64_t total_decode_tokens  = 0u;
     uint64_t spec_dflash2_steps      = 0u;
+    uint64_t spec_solo_mtp_steps     = 0u;
+    uint64_t spec_suffix_steps       = 0u;
     uint64_t spec_batch_mtp_steps    = 0u;
     uint64_t spec_batch_mtp_k1_steps = 0ull;
     uint64_t spec_batch_mtp_k2_steps = 0ull;

@@ -159,3 +159,18 @@ Publish releases from `origin/main` on a strict `Major.Minor.Patch` cadence:
 - **Patch (`vX.Y.Z`).** Standalone CLI, serving or scheduler, protocol, or bugfix releases between waves.
 
 Every release tag must sit on `origin/main` after passing `make test-cpu` (including `make test-cli` and `tests/test_docs_hygiene.py`), `0` compiler warnings, `0` `libcuda.so` `DT_NEEDED` entries, `STACK:0 LOCAL:0`, and `0` local path leaks. Publish each release as both an annotated git tag (`git tag -a vX.Y.Z <sha>`) and a GitHub Release (`gh release create`). When multiple model threads run in parallel, each model thread reports its final `origin/main` commit SHA and certified summary to the central orchestrator instead of creating tags concurrently, so version numbers increment sequentially without tag collisions.
+
+### Pre-tag and SparkModelBench non-regression gates
+
+1. **Pre-Tag Non-Regression Gate (MANDATORY before cutting any `vX.Y.Z` tag):**
+   - Run the model's exact **SparkModelBench-matched launch & `--effort` configuration** (e.g., `--effort low` for M5, canonical zero-flag default for Qwen4/Glimmer) against the previous tagged release baseline BEFORE pushing or tagging:
+     - **Fidelity (BOS-matched):** Both Short and `32K` `ΔNLL <= +0.012` (margin below the `+0.015` `lossy` cliff) and `0` non-finite.
+     - **Decode & Concurrency:** `code`, `prose`, `structured`, and `C1/C2/C4/C8` aggregate throughput must not regress beyond noise (`<= 2%`) vs the previous tagged release.
+     - **Prefill & Replay:** Cold prefill (`8K..128K`) and immediate replay TTFT must not regress vs the previous tagged release.
+   - If ANY metric regresses, **fix BEFORE tagging** — never cut a release tag on an unverified `--effort` mismatch or decode/concurrency regression.
+2. **SparkModelBench PR Submission Gate (MANDATORY before pushing a branch or opening a PR):**
+   - Never push a branch or open a PR against `Enntity/sparkmodelbench` unless ALL of the following pass:
+     1. `badges.lossy is None` and `badges.incomplete is None`,
+     2. `Fidelity == 20.0 / 20.0`,
+     3. **Total SparkIndex strictly beats (or matches with clear raw-metric wins and zero major pillar regressions) our currently live merged Sparkles entry** for that model.
+   - If the run fails any gate, **HOLD the PR locally** (do NOT push or create a PR), archive the receipts for diagnosis, and report the exact regression immediately.

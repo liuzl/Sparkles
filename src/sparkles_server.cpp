@@ -19,6 +19,7 @@
  *   - POST /tokenize             (vLLM-compatible pure-CPU tokenization for raw prompt or chat messages)
  */
 
+#include "core/json_schema_grammar.h"
 #include "core/sparkles_backend.h"
 #include "core/sparkles_cpu_affinity.h"
 #include "core/sparkles_image.h"
@@ -387,7 +388,10 @@ static void append_json_logprob_or_null(std::string& out, float lp) {
     else       out.append("0", 1u);
 }
 
-static void append_usage_json(std::string& out, uint32_t prompt_toks, uint32_t comp_toks, uint32_t cached_toks) {
+static void append_usage_json(std::string& out, uint32_t prompt_toks, uint32_t comp_toks,
+                              uint32_t cached_toks, uint32_t reasoning_toks = 0u,
+                              bool include_completion_details = false) {
+    const uint32_t clamped_reasoning = std::min(reasoning_toks, comp_toks);
     out.append("{\"prompt_tokens\":");
     append_u32(out, prompt_toks);
     out.append(",\"completion_tokens\":");
@@ -396,7 +400,13 @@ static void append_usage_json(std::string& out, uint32_t prompt_toks, uint32_t c
     append_u32(out, prompt_toks + comp_toks);
     out.append(",\"prompt_tokens_details\":{\"cached_tokens\":");
     append_u32(out, cached_toks);
-    out.append("}}");
+    out.append("}");
+    if (include_completion_details) {
+        out.append(",\"completion_tokens_details\":{\"reasoning_tokens\":");
+        append_u32(out, clamped_reasoning);
+        out.append("}");
+    }
+    out.append("}");
 }
 
 static const char* finish_code_to_str(FinishCode c) {
@@ -440,9 +450,10 @@ struct SseConnection {
     std::string                        chunk_prefix;
     proto::AnthropicSseState           anthropic{};
     proto::ResponsesSseState           responses{};
-    uint32_t                           prompt_toks = 0u;
-    uint32_t                           cached_toks = 0u;
-    uint32_t                           comp_toks   = 0u;
+    uint32_t                           prompt_toks    = 0u;
+    uint32_t                           cached_toks    = 0u;
+    uint32_t                           comp_toks      = 0u;
+    uint32_t                           reasoning_toks = 0u;
     std::string                        finish_reason = "stop";
     bool                               had_error = false;
     std::string                        err_msg = "Generation failed";
@@ -614,7 +625,8 @@ private:
                     c.out_buf.append("},\"finish_reason\":");
                     append_json_escaped(c.out_buf, c.finish_reason);
                     c.out_buf.append("}],\"usage\":");
-                    append_usage_json(c.out_buf, c.prompt_toks, c.comp_toks, c.cached_toks);
+                    append_usage_json(c.out_buf, c.prompt_toks, c.comp_toks, c.cached_toks,
+                                      c.reasoning_toks, /*include_completion_details=*/true);
                     c.out_buf.append("}\n\ndata: [DONE]\n\n");
                 }
             } else if (c.proto == SseProtocol::ANTHROPIC_MESSAGES) {
@@ -624,7 +636,8 @@ private:
             } else if (c.proto == SseProtocol::OPENAI_RESPONSES) {
                 c.responses.emit_finalize(
                     c.out_buf, c.decoder->completed_tool_calls(), c.finish_reason,
-                    c.had_error, c.err_msg, c.prompt_toks, c.comp_toks, c.cached_toks);
+                    c.had_error, c.err_msg, c.prompt_toks, c.comp_toks, c.cached_toks,
+                    c.reasoning_toks);
             }
         } else {
             if (c.had_error) {
@@ -734,7 +747,8 @@ private:
                 c.cached_toks = fe.cached_tokens;
 
                 if (fe.flags & FastTokenEvent::FLAG_IS_TOKEN) {
-                    c.comp_toks = fe.completion_tokens;
+                    c.comp_toks      = fe.completion_tokens;
+                    c.reasoning_toks = std::min(fe.reasoning_tokens, c.comp_toks);
                     auto d = c.decoder->push_token(fe.token_id);
                     if (is_chat_like(c.proto)) {
                         if (c.decoder->has_tool_error()) {
@@ -756,7 +770,8 @@ private:
                     }
                 }
                 if (fe.flags & FastTokenEvent::FLAG_FINISHED) {
-                    c.comp_toks = fe.completion_tokens;
+                    c.comp_toks      = fe.completion_tokens;
+                    c.reasoning_toks = std::min(fe.reasoning_tokens, c.comp_toks);
                     c.had_error = (fe.flags & FastTokenEvent::FLAG_ERROR) != 0u;
                     if (!emsg.empty()) c.err_msg = std::move(emsg);
                     c.finish_reason = finish_code_to_str(fe.finish_code);
@@ -1556,12 +1571,15 @@ static bool parse_steering_params(const JsonValue& root, const ServerContext& ct
     return true;
 }
 
-static std::string build_usage_json(uint32_t prompt_toks, uint32_t comp_toks, uint32_t cached_toks) {
+static std::string build_usage_json(uint32_t prompt_toks, uint32_t comp_toks,
+                                    uint32_t cached_toks, uint32_t reasoning_toks = 0u) {
+    const uint32_t clamped_reasoning = std::min(reasoning_toks, comp_toks);
     std::ostringstream oss;
     oss << "{\"prompt_tokens\":" << prompt_toks
         << ",\"completion_tokens\":" << comp_toks
         << ",\"total_tokens\":" << (prompt_toks + comp_toks)
-        << ",\"prompt_tokens_details\":{\"cached_tokens\":" << cached_toks << "}}";
+        << ",\"prompt_tokens_details\":{\"cached_tokens\":" << cached_toks << "}"
+        << ",\"completion_tokens_details\":{\"reasoning_tokens\":" << clamped_reasoning << "}}";
     return oss.str();
 }
 
@@ -1805,6 +1823,8 @@ static std::string build_telemetry_json(const ServerContext& ctx, bool include_s
         << "\"total_prefill_tokens\":" << st.total_prefill_tokens << ","
         << "\"total_decode_tokens\":" << st.total_decode_tokens << ","
         << "\"spec_dflash2_steps\":" << st.spec_dflash2_steps << ","
+        << "\"spec_solo_mtp_steps\":" << st.spec_solo_mtp_steps << ","
+        << "\"spec_suffix_steps\":" << st.spec_suffix_steps << ","
         << "\"spec_batch_mtp_steps\":" << st.spec_batch_mtp_steps << ","
         << "\"spec_batch_mtp_k1_steps\":" << st.spec_batch_mtp_k1_steps << ","
         << "\"spec_batch_mtp_k2_steps\":" << st.spec_batch_mtp_k2_steps << ","
@@ -2210,7 +2230,8 @@ static bool parse_assistant_tool_calls(const JsonValue* tcv,
                                        std::vector<ChatToolCall>& out,
                                        size_t& total_text_bytes,
                                        size_t max_prompt_bytes,
-                                       std::string& err) {
+                                       std::string& err,
+                                       bool preserve_json_strings = false) {
     if (!tcv || tcv->is_null()) return true;
     if (!tcv->is_array()) {
         err = "'tool_calls' must be an array";
@@ -2291,7 +2312,7 @@ static bool parse_assistant_tool_calls(const JsonValue* tcv,
             }
             const size_t val_budget = (max_prompt_bytes - total_text_bytes) - k.size();
             std::string val_s;
-            if (v.is_string()) {
+            if (v.is_string() && !preserve_json_strings) {
                 if (v.sval.size() > val_budget) {
                     err = "Prompt byte length exceeds context limit";
                     return false;
@@ -2443,8 +2464,12 @@ static bool parse_and_render_chat_messages(const JsonValue& body,
                                            ParsedTools& ptools,
                                            RenderedChat& rendered,
                                            std::string& err,
-                                           uint32_t* out_thinking_budget_tokens = nullptr) {
+                                           uint32_t* out_thinking_budget_tokens = nullptr,
+                                           std::shared_ptr<const JsonSchemaGrammar>* out_grammar = nullptr,
+                                           bool* out_allow_think_before_grammar = nullptr) {
     if (out_thinking_budget_tokens) *out_thinking_budget_tokens = 0u;
+    if (out_grammar) out_grammar->reset();
+    if (out_allow_think_before_grammar) *out_allow_think_before_grammar = true;
     if (!parse_tools_and_choice(body, ptools, err)) {
         return false;
     }
@@ -2517,8 +2542,13 @@ static bool parse_and_render_chat_messages(const JsonValue& body,
             }
         }
         if (role == "assistant") {
+            /* Mistral V15 [ARGS] replays JSON objects; preserve JSON string quoting on
+             * ToolReplayCache misses so string values like "123", "true", "false", "null",
+             * "3.14", "{}", "[]" are never unquoted into JSON primitives/containers. */
+            const bool preserve_json_strings = (ctx.backend->caps().model_arch == "m5");
             if (!parse_assistant_tool_calls(mv.get("tool_calls"), ctx.tool_cache, m.tool_calls,
-                                            total_text_bytes, max_prompt_bytes, err)) {
+                                            total_text_bytes, max_prompt_bytes, err,
+                                            preserve_json_strings)) {
                 return false;
             }
         }
@@ -2701,6 +2731,19 @@ static bool parse_and_render_chat_messages(const JsonValue& body,
         }
     }
 
+    const bool explicit_disable_think = (topts.enable_thinking == 0 || effort_is_off);
+    if (out_allow_think_before_grammar) *out_allow_think_before_grammar = !explicit_disable_think;
+
+    std::shared_ptr<const JsonSchemaGrammar> compiled_grammar;
+    if (const JsonValue* rf_v = body.get("response_format")) {
+        if (!parse_and_compile_response_format(
+                rf_v, /*flat_responses_api=*/false,
+                compiled_grammar, topts.response_format_json_schema, err)) {
+            return false;
+        }
+    }
+    if (out_grammar) *out_grammar = std::move(compiled_grammar);
+
     /* Bounded tokenization via Jinja template (when active and text-only) or native model chat encoder */
     rendered = RenderedChat{};
     if (ctx.use_jinja && ctx.jinja_tpl && !any_image) {
@@ -2734,10 +2777,21 @@ static void handle_chat_completions(int fd, const HttpRequest& req, const Server
     RenderedChat rendered{};
     std::string chat_err;
     uint32_t thinking_budget_tokens = 0u;
+    std::shared_ptr<const JsonSchemaGrammar> compiled_grammar;
+    bool allow_think_before_grammar = true;
     if (!parse_and_render_chat_messages(body, ctx, max_prompt_bytes, max_ctx,
                                         /*allow_add_generation_prompt=*/false,
-                                        ptools, rendered, chat_err, &thinking_budget_tokens)) {
+                                        ptools, rendered, chat_err,
+                                        &thinking_budget_tokens,
+                                        &compiled_grammar,
+                                        &allow_think_before_grammar)) {
         send_error(fd, 400, "Bad Request", chat_err);
+        return;
+    }
+    if (compiled_grammar && !ctx.backend->caps().has_vocab_mask) {
+        send_error(fd, 400, "Bad Request",
+                   "Token-level structured outputs ('response_format') are not supported by backend '" +
+                   ctx.backend->caps().model_arch + "'");
         return;
     }
     if (rendered.truncated_by_limit || rendered.token_ids.size() >= max_ctx) {
@@ -2822,6 +2876,11 @@ static void handle_chat_completions(int fd, const HttpRequest& req, const Server
     spec.steering               = steer_p;
     spec.start_in_think         = rendered.thinking_prefilled_open;
     spec.ignore_eos             = body.bool_or("ignore_eos", false);
+    if (compiled_grammar) {
+        spec.grammar                    = std::move(compiled_grammar);
+        spec.vocab_trie                 = VocabTrieIndex::get_or_build(*ctx.tokenizer);
+        spec.allow_think_before_grammar = allow_think_before_grammar;
+    }
 
     const SparklesTokenizer* tok = ctx.tokenizer;
     const std::string vis_pre_gen = rendered.visible_prefix_before_gen;
@@ -2911,9 +2970,10 @@ static void handle_chat_completions(int fd, const HttpRequest& req, const Server
     /* Non-streaming chat completion */
     std::string full_reasoning;
     std::string full_content;
-    uint32_t prompt_toks = (uint32_t)rendered.token_ids.size();
-    uint32_t cached_toks = 0u;
-    uint32_t comp_toks   = 0u;
+    uint32_t prompt_toks    = (uint32_t)rendered.token_ids.size();
+    uint32_t cached_toks    = 0u;
+    uint32_t comp_toks      = 0u;
+    uint32_t reasoning_toks = 0u;
     std::string finish_reason = "stop";
     bool had_error = false;
     bool client_alive = true;
@@ -2936,7 +2996,8 @@ static void handle_chat_completions(int fd, const HttpRequest& req, const Server
         if (ev.prompt_tokens > 0u) prompt_toks = ev.prompt_tokens;
         cached_toks = ev.cached_tokens;
         if (ev.is_token) {
-            comp_toks = ev.completion_tokens;
+            comp_toks      = ev.completion_tokens;
+            reasoning_toks = std::min(ev.reasoning_tokens, comp_toks);
             auto d = decoder.push_token(ev.token_id);
             if (decoder.has_tool_error()) {
                 had_error = true;
@@ -2954,7 +3015,8 @@ static void handle_chat_completions(int fd, const HttpRequest& req, const Server
             }
         }
         if (ev.finished) {
-            comp_toks = ev.completion_tokens;
+            comp_toks      = ev.completion_tokens;
+            reasoning_toks = std::min(ev.reasoning_tokens, comp_toks);
             had_error = ev.error;
             if (!ev.error_message.empty()) err_msg = ev.error_message;
             finish_reason = ev.finish_reason.empty() ? "stop" : ev.finish_reason;
@@ -3021,7 +3083,7 @@ static void handle_chat_completions(int fd, const HttpRequest& req, const Server
         oss << "]";
     }
     oss << "},\"finish_reason\":" << json_escape(finish_reason) << "}]"
-        << ",\"usage\":" << build_usage_json(prompt_toks, comp_toks, cached_toks)
+        << ",\"usage\":" << build_usage_json(prompt_toks, comp_toks, cached_toks, reasoning_toks)
         << "}";
     send_json_response(fd, 200, "OK", oss.str());
 }
@@ -3043,6 +3105,17 @@ static void handle_completions(int fd, const HttpRequest& req, const ServerConte
         return;
     }
 
+    bool add_special_tokens = true;
+    if (const JsonValue* asv = body.get("add_special_tokens")) {
+        if (!asv->is_null()) {
+            if (!asv->is_bool()) {
+                send_error(fd, 400, "Bad Request", "Field 'add_special_tokens' must be a boolean");
+                return;
+            }
+            add_special_tokens = asv->bval;
+        }
+    }
+
     const uint32_t max_ctx = ctx.backend->caps().max_ctx;
     const uint32_t vocab_sz = ctx.tokenizer->vocab_size();
     RequestSpec spec{};
@@ -3053,7 +3126,25 @@ static void handle_completions(int fd, const HttpRequest& req, const ServerConte
             send_error(fd, 400, "Bad Request", "Prompt byte length exceeds context limit");
             return;
         }
-        if (!ctx.tokenizer->encode_bounded(prompt_str, false, (size_t)max_ctx - 1u, spec.prompt_tokens)) {
+        std::string_view encode_sv = prompt_str;
+        /* Mistral 5 (Tekken V15) raw-string /v1/completions parity with vLLM / SparkChonk:
+         * prepend BOS <s> unless add_special_tokens=false or prompt is empty; consume a
+         * single leading literal "<s>" when present to avoid double-BOS. */
+        if (add_special_tokens && !prompt_str.empty() && ctx.backend->caps().model_arch == "m5") {
+            const std::vector<int32_t> bos_toks = ctx.tokenizer->encode("<s>", true);
+            if (bos_toks.size() == 1u && ctx.tokenizer->is_special_token(bos_toks[0])) {
+                if (max_ctx <= 1u) {
+                    send_error(fd, 400, "Bad Request", "Prompt exceeds max_ctx");
+                    return;
+                }
+                spec.prompt_tokens.push_back(bos_toks[0]);
+                if (encode_sv.size() >= 3u && std::memcmp(encode_sv.data(), "<s>", 3u) == 0) {
+                    encode_sv.remove_prefix(3u);
+                }
+            }
+        }
+        if (!encode_sv.empty() &&
+            !ctx.tokenizer->encode_bounded(encode_sv, false, (size_t)max_ctx - 1u, spec.prompt_tokens)) {
             send_error(fd, 400, "Bad Request", "Prompt exceeds max_ctx");
             return;
         }
@@ -3736,6 +3827,12 @@ static void handle_openai_responses(int fd, const HttpRequest& req, const Server
         send_error(fd, 400, "Bad Request", perr);
         return;
     }
+    if (rreq.grammar && !ctx.backend->caps().has_vocab_mask) {
+        send_error(fd, 400, "Bad Request",
+                   "Token-level structured outputs ('text.format') are not supported by backend '" +
+                   ctx.backend->caps().model_arch + "'");
+        return;
+    }
 
     SamplingParams sp{};
     proto::SamplingPresenceFlags sp_flags{};
@@ -3804,6 +3901,11 @@ static void handle_openai_responses(int fd, const HttpRequest& req, const Server
     spec.steering               = steer_p;
     spec.start_in_think         = rendered.thinking_prefilled_open;
     spec.ignore_eos             = rreq.ignore_eos;
+    if (rreq.grammar) {
+        spec.grammar                    = std::move(rreq.grammar);
+        spec.vocab_trie                 = VocabTrieIndex::get_or_build(*ctx.tokenizer);
+        spec.allow_think_before_grammar = rreq.allow_think_before_grammar;
+    }
 
     const SparklesTokenizer* tok = ctx.tokenizer;
     const std::string vis_pre_gen = rendered.visible_prefix_before_gen;
@@ -3878,9 +3980,10 @@ static void handle_openai_responses(int fd, const HttpRequest& req, const Server
 
     std::string full_reasoning;
     std::string full_content;
-    uint32_t prompt_toks = (uint32_t)rendered.token_ids.size();
-    uint32_t cached_toks = 0u;
-    uint32_t comp_toks   = 0u;
+    uint32_t prompt_toks    = (uint32_t)rendered.token_ids.size();
+    uint32_t cached_toks    = 0u;
+    uint32_t comp_toks      = 0u;
+    uint32_t reasoning_toks = 0u;
     std::string finish_reason = "stop";
     bool had_error = false;
     bool client_alive = true;
@@ -3903,7 +4006,8 @@ static void handle_openai_responses(int fd, const HttpRequest& req, const Server
         if (ev.prompt_tokens > 0u) prompt_toks = ev.prompt_tokens;
         cached_toks = ev.cached_tokens;
         if (ev.is_token) {
-            comp_toks = ev.completion_tokens;
+            comp_toks      = ev.completion_tokens;
+            reasoning_toks = std::min(ev.reasoning_tokens, comp_toks);
             auto d = decoder.push_token(ev.token_id);
             if (decoder.has_tool_error()) {
                 had_error = true;
@@ -3921,7 +4025,8 @@ static void handle_openai_responses(int fd, const HttpRequest& req, const Server
             }
         }
         if (ev.finished) {
-            comp_toks = ev.completion_tokens;
+            comp_toks      = ev.completion_tokens;
+            reasoning_toks = std::min(ev.reasoning_tokens, comp_toks);
             had_error = ev.error;
             if (!ev.error_message.empty()) err_msg = ev.error_message;
             finish_reason = ev.finish_reason.empty() ? "stop" : ev.finish_reason;
@@ -3972,7 +4077,7 @@ static void handle_openai_responses(int fd, const HttpRequest& req, const Server
     std::string resp_json = proto::format_openai_responses_response(
         resp_id, rreq.model, created_at, rreq.previous_response_id,
         full_reasoning, full_content, ccalls, finish_reason, false,
-        prompt_toks, comp_toks, cached_toks);
+        prompt_toks, comp_toks, cached_toks, reasoning_toks);
     send_json_response(fd, 200, "OK", resp_json);
 }
 
@@ -4716,6 +4821,14 @@ int main(int argc, char** argv) {
         return 1;
     }
     {
+        if (port == 0) {
+            struct sockaddr_in bound{};
+            socklen_t blen = sizeof(bound);
+            if (getsockname(listen_fd, (struct sockaddr*)&bound, &blen) == 0) {
+                port     = (int)ntohs(bound.sin_port);
+                ctx.port = port;
+            }
+        }
         int lflags = fcntl(listen_fd, F_GETFL, 0);
         if (lflags >= 0) fcntl(listen_fd, F_SETFL, lflags | O_NONBLOCK);
     }

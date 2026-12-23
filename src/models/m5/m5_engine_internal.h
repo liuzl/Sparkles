@@ -25,7 +25,7 @@
 #include <vector>
 
 struct M5ConsensusSuffixMatch {
-    static constexpr int MAX_TOKENS = 8;
+    static constexpr int MAX_TOKENS = 32;
     int32_t tokens[MAX_TOKENS] = {};
     int     count              = 0; /* consensus-approved continuation tokens */
     int     raw_count          = 0; /* total available continuation tokens */
@@ -494,17 +494,40 @@ struct M5LayerWeights {
     const __nv_bfloat16*          shortcut_post_norm_w = nullptr; /* [H] or nullptr */
 };
 
+struct M5Engine;
+
+struct M5Step1ReplayCache {
+    bool           valid            = false;
+    int32_t        token            = 0;
+    uint32_t       pos              = 0u;
+    bool           has_greedy       = false;
+    int32_t        greedy_token     = 0;
+    /* Lazily allocated on first T==1 post-snapshot capture; freed in m5_engine_free_snapshot. */
+    uint8_t*       d_post_gdp_bytes = nullptr;
+    size_t         post_gdp_bytes   = 0u;
+    uint8_t*       d_kv_slice       = nullptr;
+    size_t         kv_slice_bytes   = 0u;
+    __nv_bfloat16* d_final_hidden   = nullptr;
+    uint32_t       hidden_size      = 0u;
+};
+
 struct M5StateSnapshot {
-    uint32_t              num_gdp_layers = 0u;
+    M5Engine*             owner_eng            = nullptr;
+    uint64_t              content_gen          = 0ull;
+    uint32_t              num_gdp_layers       = 0u;
     size_t                conv_bytes_per_layer = 0u;
     size_t                ssm_bytes_per_layer  = 0u;
-    std::vector<uint8_t>  gdp_bytes;
-    bool                  has_mtp = false;
+    size_t                gdp_total_bytes      = 0u;
+    /* Contiguous device allocation for 1-launch GPU gather/scatter (replaces pageable vector). */
+    uint8_t*              d_gdp_bytes          = nullptr;
+    bool                  has_mtp              = false;
     std::vector<uint8_t>  mtp_bytes;
     /* Track 7A: contiguous MTP KV + DSA indexer history for lossless prefix-cache hits */
-    uint32_t              mtp_kv_start = UINT32_MAX;
-    uint32_t              mtp_kv_end   = 0u;
+    uint32_t              mtp_kv_start         = UINT32_MAX;
+    uint32_t              mtp_kv_end           = 0u;
     std::vector<uint8_t>  mtp_kv_bytes;
+    /* Wave 19C: exact-direct N-1 -> N step-1 leaf-hidden / greedy-token replay cache */
+    M5Step1ReplayCache    step1{};
 };
 
 struct M5DecodeGraphSlot {
@@ -516,16 +539,25 @@ struct M5DecodeGraphSlot {
 struct M5DecodeGraphCache {
     static constexpr uint32_t MAX_GRAPH_B        = 64u;
     static constexpr uint32_t MAX_VERIFY_B       = 8u;
-    static constexpr uint32_t MAX_VERIFY_K       = 8u; /* B==1: K in [2..8] (kd=1..7) */
+    static constexpr uint32_t MAX_VERIFY_K       = 8u; /* B==1 MTP: K in [2..8] (kd=1..7) */
     static constexpr uint32_t MAX_VERIFY_BATCH_K = 4u; /* B>=2: K in [2..4] (kd=1..3) */
-    static constexpr uint32_t MAX_VERIFY_T       = 32u; /* max(1 * 8, 8 * 4) = 32 */
+    static constexpr uint32_t MAX_VERIFY_T       = 32u; /* max(1 * 32, 8 * 4) = 32 */
+    static constexpr uint32_t NUM_BIGJUMP_K      = 2u; /* Wave 21A: [0]=K=16, [1]=K=32 (B==1 Q2 greedy) */
     static constexpr uint32_t VERIFY_META_WORDS  = 3u * MAX_VERIFY_T + MAX_VERIFY_B; /* 104 */
+    static constexpr int bigjump_k_index(uint32_t K) noexcept {
+        return (K == 16u) ? 0 : ((K == 32u) ? 1 : -1);
+    }
+    static constexpr uint32_t verify_ckpt_shift(uint32_t B, uint32_t K) noexcept {
+        return (B == 1u && K == 32u) ? 2u : ((B == 1u && K == 16u) ? 1u : 0u);
+    }
     /* [0] = dense (ctx <= index_topk or !sdsa), [1] = sparse (sdsa & ctx > index_topk) */
     M5DecodeGraphSlot decode[2][MAX_GRAPH_B + 1u]{};
     M5DecodeGraphSlot decode_q2[2][MAX_GRAPH_B + 1u]{};
     /* Dynamic-slot Fork-Join MTP verify graphs: B==1 K in [2..8], B in [2..8] K in [2..4] */
     M5DecodeGraphSlot verify[2][MAX_VERIFY_B + 1u][MAX_VERIFY_K + 1u]{};
     M5DecodeGraphSlot verify_q2[2][MAX_VERIFY_B + 1u][MAX_VERIFY_K + 1u]{};
+    /* Wave 21A: Pre-warmed B==1 linear Q2-greedy suffix big-jump verify graphs (K in {16, 32}) */
+    M5DecodeGraphSlot verify_q2_bigjump[2][NUM_BIGJUMP_K]{};
     cudaStream_t      capture_stream = nullptr;
     cudaStream_t      moe_stream     = nullptr;
     cudaEvent_t       ev_fork        = nullptr;
@@ -571,6 +603,11 @@ struct M5DecodeGraphCache {
                     if (verify_q2[m][b][k].graph) { cudaGraphDestroy(verify_q2[m][b][k].graph);     verify_q2[m][b][k].graph = nullptr; }
                     verify_q2[m][b][k].failed = false;
                 }
+            }
+            for (uint32_t bj = 0u; bj < NUM_BIGJUMP_K; ++bj) {
+                if (verify_q2_bigjump[m][bj].exec)  { cudaGraphExecDestroy(verify_q2_bigjump[m][bj].exec);  verify_q2_bigjump[m][bj].exec  = nullptr; }
+                if (verify_q2_bigjump[m][bj].graph) { cudaGraphDestroy(verify_q2_bigjump[m][bj].graph);     verify_q2_bigjump[m][bj].graph = nullptr; }
+                verify_q2_bigjump[m][bj].failed = false;
             }
         }
     }
@@ -793,6 +830,13 @@ struct M5Engine {
     uint32_t*      d_seen_mask      = nullptr; /* [max_batch, seen_mask_words] for presence_penalty */
     uint32_t       seen_mask_words  = 0u;      /* (vocab_size + 31) / 32 */
 
+    /* Lazily allocated ONLY on first constrained-decoding mask upload (0 B VRAM on normal serving). */
+    uint32_t*            d_vocab_masks         = nullptr; /* [max_batch, vocab_mask_words] */
+    uint8_t*             d_vocab_mask_active   = nullptr; /* [max_batch] */
+    uint32_t             vocab_mask_words      = 0u;
+    std::vector<uint8_t> h_vocab_mask_active;             /* [max_batch] */
+    uint32_t             active_vocab_mask_cnt = 0u;
+
     /* Wave 2 & Wave 3 optional modules + Sprint 3 Full-Step Decode CUDA Graphs */
     M5MtpModule*          mtp    = nullptr;
     M5VisionModule*       vision = nullptr;
@@ -804,6 +848,45 @@ struct M5Engine {
     std::vector<uint8_t>  slot_last_logits_stale; /* 1 => refresh d_last_logits from d_slot_hidden on demand */
     std::atomic<uint64_t> q2_calls{0ull};
     std::atomic<uint64_t> q2_fallbacks{0ull};
+
+    /* Wave 19C: Device pointer tables for 1-launch GPU snapshot gather/scatter & KV page/slice ops */
+    uint8_t** d_gdp_conv_ptrs = nullptr; /* [num_gdp_layers] */
+    uint8_t** d_gdp_ssm_ptrs  = nullptr; /* [num_gdp_layers] */
+    uint8_t** d_kv_k_ptrs     = nullptr; /* [num_attn_layers] */
+    uint8_t** d_kv_v_ptrs     = nullptr; /* [num_attn_layers] */
+    uint8_t** d_kv_ks_ptrs    = nullptr; /* [num_attn_layers] if kv_fp8 */
+    uint8_t** d_kv_vs_ptrs    = nullptr; /* [num_attn_layers] if kv_fp8 */
+    uint8_t** d_kv_idx_ptrs   = nullptr; /* [num_attn_layers] if index_topk > 0 */
+    uint8_t** d_kv_idxs_ptrs  = nullptr; /* [num_attn_layers] if index_topk > 0 && idx_fp8 */
+
+    /* Wave 19C: Per-slot exact-direct step-1 replay cache links & live snapshot registry */
+    struct M5SlotSnapLink {
+        M5StateSnapshot* snap        = nullptr;
+        uint64_t         content_gen = 0ull;
+        uint32_t         pos         = 0u;
+    };
+    std::vector<M5SlotSnapLink>   sess_last_saved_snap;
+    std::vector<M5SlotSnapLink>   sess_restored_snap;
+    std::vector<M5StateSnapshot*> live_snapshots;
+    uint64_t                      next_snap_content_gen = 1ull;
+    std::atomic<uint64_t>         exact_replay_hits{0ull};
+    std::atomic<uint64_t>         exact_replay_greedy_skips{0ull};
+    std::atomic<uint64_t>         exact_replay_captures{0ull};
+
+    inline void clear_slot_snap_links(uint32_t sess) noexcept {
+        if (sess < sess_last_saved_snap.size()) sess_last_saved_snap[sess] = M5SlotSnapLink{};
+        if (sess < sess_restored_snap.size())   sess_restored_snap[sess]   = M5SlotSnapLink{};
+    }
+
+    inline void clear_snap_links_for(const M5StateSnapshot* snap) noexcept {
+        if (!snap) return;
+        for (M5SlotSnapLink& lk : sess_last_saved_snap) {
+            if (lk.snap == snap) lk = M5SlotSnapLink{};
+        }
+        for (M5SlotSnapLink& lk : sess_restored_snap) {
+            if (lk.snap == snap) lk = M5SlotSnapLink{};
+        }
+    }
 
     /* Runtime .svec activation steering (zero overhead when unloaded) */
     M5SteerBank                               h_steer_bank{};
@@ -926,7 +1009,9 @@ struct M5Engine {
                      const std::string& prefix,
                      uint32_t expected_rows, uint32_t expected_cols,
                      bool allow_nvfp4_quant,
-                     sparkles::m5::M5LinearWeight& out);
+                     sparkles::m5::M5LinearWeight& out,
+                     bool allow_tier2_mxfp8 = false,
+                     bool dual_prefill_mxfp8 = false);
     bool load_experts(const sparkles::m5::M5SafetensorsReader& r,
                       const std::string& moe_prefix,
                       uint32_t n_exp, uint32_t latent_dim, uint32_t inter_dim,
@@ -1002,6 +1087,43 @@ inline bool m5_sparse_fc2_enabled() {
              std::strcmp(env, "OFF") == 0);
 }
 
+/* Wave 19C: Default-ON Exact-Direct N-1 -> N Step-1 Leaf-Hidden / Greedy-Token Replay Cache toggle.
+ * Set SPARKLES_M5_EXACT_REPLAY=0 for clean A/B benchmarking and bit-exact parity verification. */
+inline bool m5_exact_replay_enabled() {
+    const char* env = std::getenv("SPARKLES_M5_EXACT_REPLAY");
+    if (!env || env[0] == '\0') return true;
+    return !(std::strcmp(env, "0") == 0 || std::strcmp(env, "false") == 0 ||
+             std::strcmp(env, "FALSE") == 0 || std::strcmp(env, "off") == 0 ||
+             std::strcmp(env, "OFF") == 0);
+}
+
+/* Wave 21A: Default-ON Pre-Warmed B==1 K in {16, 32} Linear Q2-Greedy Suffix Big-Jump toggle.
+ * Set SPARKLES_M5_SUFFIX_BIGJUMP=0 to disable big-jump (cap suffix at K<=8) for clean A/B. */
+inline bool m5_suffix_bigjump_enabled() {
+    const char* env = std::getenv("SPARKLES_M5_SUFFIX_BIGJUMP");
+    if (!env || env[0] == '\0') return true;
+    return !(std::strcmp(env, "0") == 0 || std::strcmp(env, "false") == 0 ||
+             std::strcmp(env, "FALSE") == 0 || std::strcmp(env, "off") == 0 ||
+             std::strcmp(env, "OFF") == 0);
+}
+
+inline uint32_t m5_suffix_bigjump_max_k() {
+    if (!m5_suffix_bigjump_enabled()) return 0u;
+    const char* env = std::getenv("SPARKLES_M5_SUFFIX_BIGJUMP_MAX_K");
+    if (!env || env[0] == '\0') return M5_SUFFIX_BIGJUMP_MAX_K;
+    const unsigned long v = std::strtoul(env, nullptr, 10);
+    if (v >= 32ul) return 32u;
+    if (v >= 16ul) return 16u;
+    return 0u;
+}
+
+/* Wave 19C: Coalesced 1-launch GPU GDP snapshot gather/scatter & pointer-table init (in m5_loader.cu). */
+bool m5_ensure_snapshot_ptr_tables(M5Engine* eng);
+void m5_launch_gdp_snapshot_gather(M5Engine* eng, uint32_t sess, uint8_t* d_dst_gdp,
+                                   size_t conv_b, size_t ssm_b, cudaStream_t stream);
+void m5_launch_gdp_snapshot_scatter(M5Engine* eng, uint32_t sess, const uint8_t* d_src_gdp,
+                                    size_t conv_b, size_t ssm_b, cudaStream_t stream);
+
 /* Zero-lcuda VmmSlab demand-paged KV helpers (implemented in m5_loader.cu). */
 bool     m5_vmm_ensure_kv_pages_mapped(M5Engine* eng, uint32_t min_pages, cudaStream_t zero_stream);
 bool     m5_vmm_ensure_session_kv_mapped(M5Engine* eng, uint32_t sess, uint32_t end_pos, cudaStream_t zero_stream);
@@ -1071,6 +1193,24 @@ void launch_sdsa_select_topk_decode_batch_ex(
     const uint32_t* d_slot_ids,
     const uint32_t* d_seq_lens,
     uint32_t B, uint32_t max_pages_per_seq, uint32_t max_ctx,
+    uint32_t page_tokens, uint32_t index_n_heads, uint32_t index_dim, uint32_t top_k,
+    float* d_score_scratch,
+    int32_t* d_topk_indices,
+    int32_t* d_valid_counts,
+    bool idx_fp8,
+    cudaStream_t stream);
+
+/* Wave 20A: Grouped-slot FP8 DSA verify scorer (loads each paged FP8 idx_k tile ONCE per slot b
+ * and scores all K in 2..8 verify query rows in HMMA.16816 registers; 100% lossless Top-K). */
+void launch_sdsa_select_topk_verify_grouped_ex(
+    const __nv_bfloat16* idx_q,
+    const void* idx_k_pool,
+    const float* idx_k_scale_pool,
+    const __nv_bfloat16* idx_w,
+    const int32_t* page_tables,
+    const uint32_t* d_slot_ids,
+    const uint32_t* d_seq_lens,
+    uint32_t B_slots, uint32_t K, uint32_t max_pages_per_seq, uint32_t max_ctx,
     uint32_t page_tokens, uint32_t index_n_heads, uint32_t index_dim, uint32_t top_k,
     float* d_score_scratch,
     int32_t* d_topk_indices,

@@ -224,7 +224,18 @@ static void print_usage(const char* prog) {
         "  --model <path>           Path to Q4GB10 v1 model file (required)\n"
         "  --tokenizer-dir <dir>    Tokenizer directory (optional, for prompt strings / logprob text)\n"
         "  --ple-dir <dir>          HF safetensors directory for external PLE shards\n"
-        "  --ple-fp8-file <path>    Pre-baked PLEFP8 binary file (skips BF16 shards & GPU quant)\n"
+        "  --ple-fp8-file <path>    Pre-baked PLEFP8/PLEQ4LM1 binary file (skips BF16 shards & GPU quant)\n"
+        "  --ple-q4-file <path>     Opt-in 4-bit Lloyd-Max PLEQ4LM1 binary (-9.9 GiB vs FP8; or SPARKLES_PLE_Q4=1)\n"
+        "  --no-ple-q4              Disable PLEQ4LM1 opt-in / fallback discovery\n"
+        "  --moe-int3-file <path>   Dual-resident INT3 g128 MoE gate/up sidecar (MOEI3GU1)\n"
+        "  --no-moe-int3            Disable automatic qwen4_moe_int3_gu.bin discovery\n"
+        "  --moe-int3-down-file <p> Dual-resident INT3 g128 MoE down sidecar (MOEI3DN1)\n"
+        "  --no-moe-int3-down       Disable automatic qwen4_moe_int3_down.bin discovery\n"
+        "  --dense-rht-file <path>  Dual-resident B16-RHT + H2-GPTQ NVFP4 dense sidecar (DENSEW4R1)\n"
+        "  --no-dense-rht           Disable automatic qwen4_dense_rht_nvfp4.bin discovery\n"
+        "  --lm-pca32-file <path>   Opt-in PCA-32 L2 exact-certificate greedy lm_head sidecar\n"
+        "  --think-topk-mode <0..2> <think> MoE Top-12 routing mode (0=off, 1=eq4_12, 2=renorm_12)\n"
+        "  --dspark16-dir <dir>     Enable Q4-DSpark-16 block-16 parallel drafter from checkpoint dir\n"
         "  --ple-disk               Stream FP8 PLE rows on demand from --ple-fp8-file (-20.5 GiB UMA)\n"
         "  --save-ple-fp8 <path>    Convert BF16 PLE shards in --ple-dir once on GPU to PLEFP8 file\n"
         "  --ple-host-mapped        Map PLE table via cudaHostAllocMapped instead of cudaMalloc\n"
@@ -314,6 +325,10 @@ int main(int argc, char** argv) {
     bool mtp_explicit = false;
     bool draft_vocab_explicit = false;
     bool draft_vocab_auto_explicit = false;
+    bool no_ple_q4 = false;
+    bool no_moe_int3 = false;
+    bool no_moe_int3_down = false;
+    bool no_dense_rht = false;
 
     Qwen4RuntimeOptions opts;
 
@@ -332,9 +347,38 @@ int main(int argc, char** argv) {
             tokenizer_dir = need(a);
         } else if (strcmp(a, "--ple-dir") == 0) {
             ple_dir = need(a);
-        } else if (strcmp(a, "--ple-fp8-file") == 0) {
+        } else if (strcmp(a, "--ple-fp8-file") == 0 || strcmp(a, "--ple-file") == 0) {
             opts.ple_fp8_file = need(a);
             opts.ple_fp8 = true;
+        } else if (strcmp(a, "--ple-q4-file") == 0) {
+            opts.ple_q4_file = need(a);
+            opts.ple_fp8 = true;
+            no_ple_q4 = false;
+        } else if (strcmp(a, "--no-ple-q4") == 0) {
+            opts.ple_q4_file.clear();
+            no_ple_q4 = true;
+        } else if (strcmp(a, "--moe-int3-file") == 0) {
+            opts.moe_int3_file = need(a);
+            no_moe_int3 = false;
+        } else if (strcmp(a, "--no-moe-int3") == 0) {
+            opts.moe_int3_file.clear();
+            no_moe_int3 = true;
+        } else if (strcmp(a, "--moe-int3-down-file") == 0) {
+            opts.moe_int3_down_file = need(a);
+            no_moe_int3_down = false;
+        } else if (strcmp(a, "--no-moe-int3-down") == 0) {
+            opts.moe_int3_down_file.clear();
+            no_moe_int3_down = true;
+        } else if (strcmp(a, "--dense-rht-file") == 0) {
+            opts.dense_rht_file = need(a);
+            no_dense_rht = false;
+        } else if (strcmp(a, "--no-dense-rht") == 0) {
+            opts.dense_rht_file.clear();
+            no_dense_rht = true;
+        } else if (strcmp(a, "--lm-pca32-file") == 0) {
+            opts.lm_pca32_file = need(a);
+        } else if (strcmp(a, "--think-topk-mode") == 0) {
+            opts.think_topk_mode = (int)strtol(need(a), nullptr, 10);
         } else if (strcmp(a, "--ple-disk") == 0) {
             opts.ple_disk = true;
             opts.ple_fp8 = true;
@@ -416,8 +460,10 @@ int main(int argc, char** argv) {
         } else if (strcmp(a, "--no-draft-vocab-auto") == 0) {
             opts.draft_vocab_auto = false;
             draft_vocab_auto_explicit = true;
-        } else if (strcmp(a, "--dflash2") == 0) {
+        } else if (strcmp(a, "--dflash2") == 0 || strcmp(a, "--dflash2-dir") == 0) {
             opts.dflash2_dir = need(a);
+        } else if (strcmp(a, "--dspark16-dir") == 0) {
+            opts.dspark16_dir = need(a);
         } else if (strcmp(a, "--dflash2-fp8") == 0) {
             opts.dflash2_fp8 = true;
         } else if (strcmp(a, "--dflash2-nvfp4") == 0) {
@@ -526,6 +572,51 @@ int main(int argc, char** argv) {
         fprintf(stderr, "Error: --model is required\n");
         print_usage(argv[0]);
         return 1;
+    }
+
+    /* Env-gated companion sidecar auto-discovery next to --model for CLI parity */
+    {
+        auto env_on = [](const char* k, bool def) -> bool {
+            const char* v = std::getenv(k);
+            if (!v || !*v) return def;
+            return !(v[0] == '0' && v[1] == '\0');
+        };
+        auto file_exists = [](const std::string& p) -> bool {
+            FILE* f = fopen(p.c_str(), "rb");
+            if (!f) return false;
+            fclose(f);
+            return true;
+        };
+        const size_t sl = model_path.find_last_of('/');
+        const std::string mdir = (sl == std::string::npos) ? std::string(".") : model_path.substr(0, sl);
+        if (!no_ple_q4 && !opts.ple_disk && opts.ple_q4_file.empty() && opts.ple_fp8_file.empty() &&
+            ple_dir.empty()) {
+            const std::string p_q4  = mdir + "/qwen4_ple_q4.bin";
+            const std::string p_fp8 = mdir + "/qwen4_ple_fp8.bin";
+            if (env_on("SPARKLES_PLE_Q4", false) && file_exists(p_q4)) {
+                opts.ple_q4_file = p_q4;
+                opts.ple_fp8 = true;
+            } else if (!file_exists(p_fp8) && file_exists(p_q4)) {
+                opts.ple_q4_file = p_q4;
+                opts.ple_fp8 = true;
+            }
+        }
+        if (!no_moe_int3 && opts.moe_int3_file.empty() && env_on("SPARKLES_MOE_INT3", true)) {
+            const std::string p = mdir + "/qwen4_moe_int3_gu.bin";
+            if (file_exists(p)) opts.moe_int3_file = p;
+        }
+        if (!no_moe_int3_down && opts.moe_int3_down_file.empty() && env_on("SPARKLES_MOE_INT3_DOWN", true)) {
+            const std::string p = mdir + "/qwen4_moe_int3_down.bin";
+            if (file_exists(p)) opts.moe_int3_down_file = p;
+        }
+        if (!no_dense_rht && opts.dense_rht_file.empty() && env_on("SPARKLES_DENSE_RHT", true)) {
+            const std::string p = mdir + "/qwen4_dense_rht_nvfp4.bin";
+            if (file_exists(p)) opts.dense_rht_file = p;
+        }
+        if (opts.lm_pca32_file.empty() && env_on("SPARKLES_LM_HEAD_PCA32", false)) {
+            const std::string p = mdir + "/qwen4_lm_pca32.bin";
+            if (file_exists(p)) opts.lm_pca32_file = p;
+        }
     }
 
     std::vector<int32_t> prompt_tokens;

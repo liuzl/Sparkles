@@ -57,6 +57,7 @@ CORE_HEADERS := \
 	src/core/sparkles_backend.h \
 	src/core/sparkles_tokenizer.h \
 	src/core/sparkles_registry.h \
+	src/core/json_schema_grammar.h \
 	src/core/kv_disk_store.h
 
 # Serving shell headers — strictly model-agnostic (ZERO model-specific includes allowed!)
@@ -69,7 +70,7 @@ SERVING_HEADERS := \
 	src/sparkles_protocol_adapters.h
 
 CLEF_HEADERS := src/core/sparkles_image.h src/clef_lane.h src/clef_schema.h src/clef_head.h
-CORE_OBJS    := $(CORE_BUILD)/sparkles_registry.o
+CORE_OBJS    := $(CORE_BUILD)/sparkles_registry.o $(CORE_BUILD)/json_schema_grammar.o
 SERVING_OBJS := $(BUILD_DIR)/sparkles_scheduler.o $(BUILD_DIR)/cli_osc7577.o $(CORE_OBJS)
 
 .PHONY: all server serve clean test test-serving test-cpu test-lm-head-q2 test-nvfp4-prefill test-vectors test-vectors-qwen4 test-vectors-inkling2 test-vectors-m5 test-vectors-glimmer test-quality-smoke test-quality-hard test-inkling2 test-m5 test-glimmer test-vision test-opencode-stress test-opencode-stress-quick test-opencode-stress-rex test-opencode-stress-quick-rex test-opencode-stress-selftest rex-showcase cli top test-cli
@@ -148,8 +149,11 @@ test-cli: $(CLI_TEST_BIN) $(CLI)
 $(CORE_BUILD)/sparkles_registry.o: src/core/sparkles_registry.cpp $(CORE_HEADERS) $(MODEL_REGISTRY_DEPS) Makefile | $(CORE_BUILD)
 	$(CXX) $(CXXFLAGS) $(MODEL_REGISTRY_DEFS) -c $< -o $@
 
+$(CORE_BUILD)/json_schema_grammar.o: src/core/json_schema_grammar.cpp src/core/json_schema_grammar.h src/core/sparkles_tokenizer.h src/sparkles_json.h Makefile | $(CORE_BUILD)
+	$(CXX) $(CXXFLAGS) -c $< -o $@
+
 # Compiled with ONLY -Isrc (no -Isrc/models/*) to enforce model-agnostic serving shell isolation!
-$(BUILD_DIR)/sparkles_scheduler.o: src/sparkles_scheduler.cpp src/sparkles_scheduler.h src/core/sparkles_types.h src/core/sparkles_backend.h src/core/kv_disk_store.h Makefile | $(BUILD_DIR)
+$(BUILD_DIR)/sparkles_scheduler.o: src/sparkles_scheduler.cpp src/sparkles_scheduler.h src/core/sparkles_types.h src/core/sparkles_backend.h src/core/json_schema_grammar.h src/core/kv_disk_store.h Makefile | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
 SPARKLES_VERSION  ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo "dev")
@@ -187,6 +191,9 @@ $(VISION_TEST_BIN): $(BUILD_DIR)/test_qwen4_vision.o $(QWEN4_ENGINE_OBJS) $(QWEN
 $(IMAGE_TEST_BIN): tests/test_sparkles_image.cpp src/core/sparkles_image.h $(CORE_HEADERS) Makefile | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) $< -o $@ -ldl
 
+$(BUILD_DIR)/test_json_schema_grammar: tests/test_json_schema_grammar.cpp $(CORE_BUILD)/json_schema_grammar.o src/core/json_schema_grammar.h src/core/sparkles_tokenizer.h src/sparkles_json.h src/models/m5/m5_tokenizer.cpp src/models/m5/m5_tokenizer.h src/models/m5/m5_unicode_tables.h Makefile | $(BUILD_DIR)
+	$(CXX) $(CXXFLAGS) -Isrc/models/m5 tests/test_json_schema_grammar.cpp $(CORE_BUILD)/json_schema_grammar.o src/models/m5/m5_tokenizer.cpp -o $@
+
 $(BUILD_DIR)/quant_helper: tools/quant_helper.cu src/models/qwen4/q4gb10_format.h Makefile | $(BUILD_DIR)
 	$(NVCC) $(NVCCFLAGS) $< -o $@ $(LDFLAGS)
 
@@ -222,8 +229,12 @@ test-lm-head-q2: $(BUILD_DIR)/test_lm_head_q2
 test-nvfp4-prefill: $(BUILD_DIR)/test_sm121_nvfp4_prefill
 	./$(BUILD_DIR)/test_sm121_nvfp4_prefill
 
-test-cpu: $(IMAGE_TEST_BIN) $(if $(filter 1,$(ENABLE_M5)),$(BUILD_DIR)/test_m5_host) $(if $(filter 1,$(ENABLE_GLIMMER)),$(BUILD_DIR)/test_glimmer_host) test-opencode-stress-selftest test-cli
+test-cpu: $(IMAGE_TEST_BIN) $(BUILD_DIR)/test_json_schema_grammar $(if $(filter 1,$(ENABLE_QWEN4)),$(BUILD_DIR)/test_qwen4_bpe) $(if $(filter 1,$(ENABLE_M5)),$(BUILD_DIR)/test_m5_host) $(if $(filter 1,$(ENABLE_GLIMMER)),$(BUILD_DIR)/test_glimmer_host) test-opencode-stress-selftest test-cli
 	./$(IMAGE_TEST_BIN)
+	./$(BUILD_DIR)/test_json_schema_grammar
+ifeq ($(ENABLE_QWEN4),1)
+	./$(BUILD_DIR)/test_qwen4_bpe
+endif
 ifeq ($(ENABLE_M5),1)
 	./$(BUILD_DIR)/test_m5_host
 endif

@@ -238,7 +238,8 @@ public:
             if (const StTensorInfo* t = find_exact("mm_embeddings." + rest)) return t;
             if (const StTensorInfo* t = find_exact("vision_language_adapter." + rest)) return t;
             if (const StTensorInfo* t = find_exact("model.vision_language_adapter." + rest)) return t;
-            if (const StTensorInfo* t = find_exact(rest)) return t;
+            // Bare norm.weight belongs to the language model.
+            if (rest != "norm.weight") return find_exact(rest);
         }
         return nullptr;
     }

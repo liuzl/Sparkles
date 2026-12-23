@@ -13,10 +13,17 @@
 #include <sys/stat.h>
 
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <climits>
+#include <condition_variable>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <functional>
+#include <mutex>
 #include <sstream>
+#include <thread>
 
 namespace sparkles {
 namespace {
@@ -299,22 +306,6 @@ void append_framed_segment(std::string& dst, char tag, std::string_view payload)
     dst.push_back(';');
 }
 
-/* Normalize a single tool-call argument value for Mistral V15 [ARGS] JSON replay.
- * - Valid RFC 8259 JSON values (objects, arrays, numbers, booleans, null, or already-quoted
- *   JSON string literals) are canonicalized with Python json.dumps(..., ensure_ascii=False)
- *   spacing (", " / ": "), full control-character escaping (\b,\f,\n,\r,\t,\u00xx), and
- *   unescaped non-ASCII UTF-8.
- * - Malformed, truncated, or bare unquoted non-JSON strings (including raw string values
- *   populated by OpenAI/Anthropic protocol adapters) are safely quoted via json_escape()
- *   so [ARGS] never emits broken unescaped JSON. */
-std::string format_m5_tool_arg_value_json(std::string_view raw_val) {
-    JsonValue parsed;
-    if (JsonParser::parse(raw_val, parsed)) {
-        return parsed.to_json(/*python_spacing=*/true);
-    }
-    return json_escape(raw_val);
-}
-
 /* Format a raw cached/override [ARGS] payload for Mistral V15 tool-call replay.
  * - If raw_override is already valid RFC 8259 JSON (e.g. from ToolReplayCache), preserve it
  *   verbatim to keep exact token-level KV prefix-cache alignment.
@@ -577,6 +568,47 @@ void detect_pattern_flags(const std::string& pat, bool& right_group_digits, bool
  * M5 Streaming UTF-8 / [THINK] / [TOOL_CALLS] Decoder
  * ============================================================================ */
 
+/* Lightweight incremental JSON string/escape/brace-depth tracker for guarding
+ * literal control tokens ([THINK], [/THINK], [TOOL_CALLS], [ARGS], etc.) inside
+ * open JSON string arguments without O(N^2) rescanning. */
+struct M5JsonScanState {
+    bool    in_string   = false;
+    bool    esc         = false;
+    int32_t brace_depth = 0;
+
+    void reset() {
+        in_string   = false;
+        esc         = false;
+        brace_depth = 0;
+    }
+
+    void feed(std::string_view bytes) {
+        for (char c : bytes) {
+            if (in_string) {
+                if (esc) {
+                    esc = false;
+                } else if (c == '\\') {
+                    esc = true;
+                } else if (c == '"') {
+                    in_string = false;
+                }
+            } else {
+                if (c == '"') {
+                    in_string = true;
+                } else if (c == '{') {
+                    ++brace_depth;
+                } else if (c == '}' && brace_depth > 0) {
+                    --brace_depth;
+                }
+            }
+        }
+    }
+
+    bool inside_object_string() const {
+        return in_string && brace_depth > 0;
+    }
+};
+
 class M5StreamDecoder final : public SparklesStreamDecoder {
 public:
     M5StreamDecoder(const M5Tokenizer* tok, const StreamDecoderOptions& opts)
@@ -586,6 +618,32 @@ public:
         StreamDelta d{};
         if (hit_stop_) {
             d.hit_stop = true;
+            return d;
+        }
+
+        /* While inside an unclosed JSON string within an open JSON object argument,
+         * treat non-EOS structural/control tokens (e.g. literal [THINK], [/THINK],
+         * [TOOL_CALLS], [ARGS], [CALL_ID] inside code/test payloads — note Tekken v15
+         * may mark [THINK]/[/THINK] with is_control=false) as literal JSON string text
+         * instead of prematurely finalizing or splitting the tool call. */
+        const bool is_structural_tok =
+            tok_->is_control_token(token_id) ||
+            token_id == tok_->id_begin_think ||
+            token_id == tok_->id_end_think   ||
+            token_id == tok_->id_tool_calls  ||
+            token_id == tok_->id_args        ||
+            token_id == tok_->id_call_id;
+        if (in_open_json_string() && is_structural_tok &&
+            token_id != tok_->id_eos && token_id != tok_->id_bos && token_id != tok_->id_pad) {
+            const std::string lit = json_escape_inner(tok_->decode_token_bytes(token_id));
+            tool_raw_buf_ += lit;
+            if (tool_stage_ == ToolStage::ARGS) {
+                tool_args_buf_ += lit;
+                args_json_scan_.feed(lit);
+            } else {
+                tool_name_buf_ += lit;
+                name_json_scan_.feed(lit);
+            }
             return d;
         }
 
@@ -661,10 +719,12 @@ public:
             tool_raw_buf_ += bytes;
             if (tool_stage_ == ToolStage::ARGS) {
                 tool_args_buf_ += bytes;
+                args_json_scan_.feed(bytes);
             } else if (tool_stage_ == ToolStage::CALL_ID) {
                 tool_call_id_buf_ += bytes;
             } else {
                 tool_name_buf_ += bytes;
+                name_json_scan_.feed(bytes);
             }
             return d;
         }
@@ -756,12 +816,21 @@ private:
                tool_stage_ != ToolStage::NAME;
     }
 
+    bool in_open_json_string() const {
+        if (!in_tool_calls_) return false;
+        if (tool_stage_ == ToolStage::ARGS) return args_json_scan_.inside_object_string();
+        if (tool_stage_ == ToolStage::NAME) return name_json_scan_.inside_object_string();
+        return false;
+    }
+
     void reset_tool_buffers() {
         tool_stage_ = ToolStage::NAME;
         tool_name_buf_.clear();
         tool_call_id_buf_.clear();
         tool_args_buf_.clear();
         tool_raw_buf_.clear();
+        args_json_scan_.reset();
+        name_json_scan_.reset();
     }
 
     void emit_fallback_content(StreamDelta& d, std::string_view raw) {
@@ -901,10 +970,250 @@ private:
     std::string                     tool_args_buf_;
     std::string                     tool_raw_buf_;
     std::string                     tool_error_;
+    M5JsonScanState                 args_json_scan_{};
+    M5JsonScanState                 name_json_scan_{};
     std::vector<CompletedToolCall>  completed_calls_;
 };
 
+/* ============================================================================
+ * Fast BPE Hashing, Per-Thread L2-Resident Memoization, & Parallel Thread Pool
+ * ============================================================================ */
+
+std::atomic<uint64_t> g_m5_tok_gen_counter{1ull};
+
+inline uint64_t hash_sv64(const char* data, size_t len) noexcept {
+    uint64_t h = 14695981039346656037ull ^ (uint64_t)len;
+    size_t i = 0u;
+    while (i + 8u <= len) {
+        uint64_t w = 0ull;
+        std::memcpy(&w, data + i, 8u);
+        h ^= w;
+        h *= 0x9e3779b185ebca87ull;
+        h ^= h >> 33;
+        i += 8u;
+    }
+    if (i < len) {
+        uint64_t tail = 0ull;
+        std::memcpy(&tail, data + i, len - i);
+        h ^= tail;
+        h *= 0x9e3779b185ebca87ull;
+        h ^= h >> 33;
+    }
+    h *= 0xff51afd7ed558ccdull;
+    h ^= h >> 33;
+    return h;
+}
+
+inline uint32_t hash_sv32(const char* data, size_t len) noexcept {
+    const uint64_t h = hash_sv64(data, len);
+    const uint32_t h32 = (uint32_t)(h ^ (h >> 32));
+    return h32 ? h32 : 1u;
+}
+
+/* Exactly 128 bytes per slot (2 cache lines): 4096 slots = 512 KiB per worker thread
+ * (fits cleanly inside each Cortex-X925 core's private L2 cache with zero contention). */
+struct alignas(64) BpePieceCacheEntry {
+    uint64_t gen_id  = 0ull;
+    uint64_t hash64  = 0ull;
+    uint8_t  key_len = 0u;
+    uint8_t  n_toks  = 0u;
+    char     key[46]{};
+    int32_t  toks[16]{};
+};
+
+struct BpePieceCache {
+    static constexpr size_t NUM_SLOTS  = 4096u;
+    static constexpr size_t MASK       = NUM_SLOTS - 1u;
+    static constexpr size_t MAX_KEY    = 46u;
+    static constexpr size_t MAX_TOKS   = 16u;
+    std::array<BpePieceCacheEntry, NUM_SLOTS> slots{};
+};
+
+inline BpePieceCache& tls_bpe_cache() {
+    thread_local std::unique_ptr<BpePieceCache> cache;
+    if (!cache) cache = std::make_unique<BpePieceCache>();
+    return *cache;
+}
+
+/* Proven regex-safe split predicate for _NEMOTRON4_PATTERN & classic Tekken/o200k:
+ * When text[pos - 1] == '\n' and text[pos] is an ASCII graphic non-slash byte
+ * ([0x21..0x7E] \ {'/'}), NO match from any of the 7 pre-tokenizer branches starting
+ * before pos can cross pos, and '\n' can never serve as an optional prefix for a match
+ * starting at pos - 1. Guaranteed 100% bit-exact boundary. */
+inline bool is_proven_nl_split(const char* s, size_t pos) noexcept {
+    if (s[pos - 1u] != '\n') return false;
+    const unsigned char c = (unsigned char)s[pos];
+    return c >= 0x21u && c <= 0x7Eu && c != '/';
+}
+
+inline bool m5_parallel_bpe_enabled() noexcept {
+    const char* env = std::getenv("SPARKLES_M5_PARALLEL_BPE");
+    if (!env || env[0] == '\0') return true;
+    return !(std::strcmp(env, "0") == 0 || std::strcmp(env, "false") == 0 ||
+             std::strcmp(env, "FALSE") == 0 || std::strcmp(env, "off") == 0 ||
+             std::strcmp(env, "OFF") == 0);
+}
+
+class BpeThreadPool {
+public:
+    static BpeThreadPool& instance() {
+        static BpeThreadPool pool;
+        return pool;
+    }
+
+    uint32_t num_lanes() const noexcept { return num_lanes_; }
+
+    /* Execute fn(lane_idx) for lane_idx in [0, n_tasks). Caller runs lane 0; persistent
+     * worker threads run lanes [1, n_tasks). If another request concurrently owns the pool,
+     * executes inline on the caller thread without blocking or spawning extra threads. */
+    void run_parallel(uint32_t n_tasks, const std::function<void(uint32_t)>& fn) {
+        if (n_tasks <= 1u || num_lanes_ <= 1u) {
+            for (uint32_t i = 0u; i < n_tasks; ++i) fn(i);
+            return;
+        }
+        if (busy_.exchange(true, std::memory_order_acquire)) {
+            for (uint32_t i = 0u; i < n_tasks; ++i) fn(i);
+            return;
+        }
+        ensure_workers_started();
+
+        const uint32_t active_workers = std::min<uint32_t>(n_tasks - 1u, (uint32_t)workers_.size());
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            task_fn_     = &fn;
+            n_tasks_     = n_tasks;
+            remaining_.store(active_workers, std::memory_order_relaxed);
+            ++epoch_;
+        }
+        cv_.notify_all();
+
+        /* Caller thread runs lane 0 (plus any overflow if n_tasks > workers_.size() + 1). */
+        fn(0u);
+        for (uint32_t t = active_workers + 1u; t < n_tasks; ++t) {
+            fn(t);
+        }
+
+        /* Brief spin before sleeping on done_cv_ for sub-50us wake latency on GB10. */
+        int spin = 0;
+        while (remaining_.load(std::memory_order_acquire) != 0u) {
+            if (++spin < 2000) {
+                std::this_thread::yield();
+            } else {
+                std::unique_lock<std::mutex> lk(done_mu_);
+                done_cv_.wait(lk, [&]() { return remaining_.load(std::memory_order_acquire) == 0u; });
+                break;
+            }
+        }
+
+        task_fn_ = nullptr;
+        busy_.store(false, std::memory_order_release);
+    }
+
+private:
+    BpeThreadPool() {
+        const uint32_t hw = std::thread::hardware_concurrency();
+        num_lanes_ = std::min<uint32_t>(8u, std::max<uint32_t>(1u, hw));
+    }
+
+    ~BpeThreadPool() {
+        if (started_.load(std::memory_order_acquire)) {
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                stop_ = true;
+                ++epoch_;
+            }
+            cv_.notify_all();
+            for (std::thread& t : workers_) {
+                if (t.joinable()) t.join();
+            }
+        }
+    }
+
+    void ensure_workers_started() {
+        if (started_.load(std::memory_order_acquire)) return;
+        std::lock_guard<std::mutex> lk(init_mu_);
+        if (started_.load(std::memory_order_relaxed)) return;
+        const uint32_t n_workers = (num_lanes_ > 1u) ? (num_lanes_ - 1u) : 0u;
+        workers_.reserve(n_workers);
+        for (uint32_t w = 0u; w < n_workers; ++w) {
+            const uint32_t lane = w + 1u;
+            workers_.emplace_back([this, lane]() { worker_loop(lane); });
+        }
+        started_.store(true, std::memory_order_release);
+    }
+
+    void worker_loop(uint32_t lane) {
+        uint64_t seen_epoch = 0ull;
+        for (;;) {
+            const std::function<void(uint32_t)>* fn = nullptr;
+            uint32_t n_tasks = 0u;
+            {
+                std::unique_lock<std::mutex> lk(mu_);
+                cv_.wait(lk, [&]() { return stop_ || epoch_ != seen_epoch; });
+                if (stop_) return;
+                seen_epoch = epoch_;
+                fn         = task_fn_;
+                n_tasks    = n_tasks_;
+            }
+            if (fn && lane < n_tasks) {
+                (*fn)(lane);
+                if (remaining_.fetch_sub(1u, std::memory_order_acq_rel) == 1u) {
+                    std::lock_guard<std::mutex> dlk(done_mu_);
+                    done_cv_.notify_one();
+                }
+            }
+        }
+    }
+
+    uint32_t                               num_lanes_ = 1u;
+    std::atomic<bool>                      busy_{false};
+    std::atomic<bool>                      started_{false};
+    std::mutex                             init_mu_;
+    std::mutex                             mu_;
+    std::condition_variable                cv_;
+    std::mutex                             done_mu_;
+    std::condition_variable                done_cv_;
+    std::atomic<uint32_t>                  remaining_{0u};
+    uint64_t                               epoch_     = 0ull;
+    bool                                   stop_      = false;
+    const std::function<void(uint32_t)>*   task_fn_   = nullptr;
+    uint32_t                               n_tasks_   = 0u;
+    std::vector<std::thread>               workers_;
+};
+
 } /* anonymous namespace */
+
+/* Normalize a single tool-call argument value for Mistral V15 [ARGS] JSON replay.
+ * - Exact RFC 8259 JSON values without leading/trailing whitespace (already-quoted JSON
+ *   string literals such as "\"123\""/"\"true\""/"\"{}\"", objects, arrays, numbers,
+ *   booleans, null) are canonicalized with Python json.dumps(..., ensure_ascii=False)
+ *   spacing (", " / ": "), full control-character escaping (\b,\f,\n,\r,\t,\u00xx), and
+ *   unescaped non-ASCII UTF-8.
+ * - Whitespace-padded strings (e.g. " 123 ", "\ntrue\n", " {} ") are never trimmed or
+ *   coerced into JSON primitives; they stay safely JSON-quoted via json_escape().
+ * - Malformed, truncated, or bare unquoted non-JSON strings are safely quoted via
+ *   json_escape() so [ARGS] never emits broken unescaped JSON. */
+std::string format_m5_tool_arg_value_json(std::string_view raw_val) {
+    auto is_json_ws = [](unsigned char c) {
+        return c == ' ' || c == '\t' || c == '\r' || c == '\n';
+    };
+    if (!raw_val.empty() &&
+        !is_json_ws((unsigned char)raw_val.front()) &&
+        !is_json_ws((unsigned char)raw_val.back())) {
+        JsonValue parsed;
+        if (JsonParser::parse(raw_val, parsed)) {
+            return parsed.to_json(/*python_spacing=*/true);
+        }
+    }
+    return json_escape(raw_val);
+}
+
+std::string format_m5_tool_arg_value_json(std::string_view raw_val, bool force_string) {
+    if (force_string) {
+        return json_escape(raw_val);
+    }
+    return format_m5_tool_arg_value_json(raw_val);
+}
 
 /* ============================================================================
  * M5Tokenizer Implementation
@@ -960,6 +1269,7 @@ bool M5Tokenizer::load_tekken_json(const std::string& path) {
     allow_contractions_ = false;
     default_reasoning_effort_.clear();
     reasoning_effort_accepts_none_ = false;
+    has_model_settings_json_schema_ = false;
     allowed_reasoning_efforts_.clear();
     uint32_t default_vocab_size = 0u;
     std::vector<uint8_t> has_explicit_special;
@@ -1070,6 +1380,11 @@ bool M5Tokenizer::load_tekken_json(const std::string& path) {
                                 cur.consume(',');
                             }
                         }
+                    } else if (mk == "json_schema") {
+                        if (!cur.consume_null()) {
+                            if (!cur.skip_value()) return false;
+                            has_model_settings_json_schema_ = true;
+                        }
                     } else {
                         if (!cur.skip_value()) return false;
                     }
@@ -1146,6 +1461,7 @@ bool M5Tokenizer::load_tekken_json(const std::string& path) {
 
     is_tekken_ = true;
     loaded_    = (vocab_size_ > 0u);
+    if (loaded_) build_fast_tables();
     return loaded_;
 }
 
@@ -1164,6 +1480,7 @@ bool M5Tokenizer::load_hf_tokenizer_json(const std::string& path) {
     allow_contractions_ = false;
     default_reasoning_effort_.clear();
     reasoning_effort_accepts_none_ = false;
+    has_model_settings_json_schema_ = false;
     allowed_reasoning_efforts_.clear();
 
     JsonCursor cur{raw, 0u};
@@ -1284,6 +1601,7 @@ bool M5Tokenizer::load_hf_tokenizer_json(const std::string& path) {
               });
     is_tekken_ = false;
     loaded_    = (vocab_size_ > 0u);
+    if (loaded_) build_fast_tables();
     return loaded_;
 }
 
@@ -1315,49 +1633,178 @@ std::string M5Tokenizer::summary_info() const {
            ", img=" + std::to_string(id_img);
 }
 
-void M5Tokenizer::encode_bpe_chunk(std::string_view chunk, std::vector<int32_t>& out) const {
-    if (chunk.empty()) return;
-
-    /* Fast path: exact match in vocabulary */
-    {
-        auto it = bytes_to_rank_.find(std::string(chunk));
-        if (it != bytes_to_rank_.end()) {
-            out.push_back((int32_t)(num_special_tokens_ + it->second));
-            return;
+void M5Tokenizer::build_fast_tables() {
+    cache_gen_id_ = g_m5_tok_gen_counter.fetch_add(1ull, std::memory_order_relaxed);
+    std::memset(special_first_byte_, 0, sizeof(special_first_byte_));
+    for (const auto& sp : special_sorted_) {
+        if (!sp.first.empty()) {
+            special_first_byte_[(uint8_t)sp.first[0]] = 1u;
         }
     }
 
-    /* Standard lowest-rank adjacent pair BPE merge (Tiktoken/Tekken exact algorithm). */
-    std::vector<size_t> parts;
-    parts.reserve(chunk.size() + 1u);
-    for (size_t i = 0u; i <= chunk.size(); ++i) parts.push_back(i);
+    flat_rank_slots_.clear();
+    flat_key_arena_.clear();
+    flat_rank_mask_ = 0u;
+    if (bytes_to_rank_.empty()) return;
 
-    std::string pair_buf;
-    while (parts.size() > 2u) {
+    size_t cap = 1024u;
+    while (cap < bytes_to_rank_.size() * 2u) cap <<= 1;
+    flat_rank_slots_.assign(cap, FlatRankSlot{0u, 0u, 0u, 0u});
+    flat_rank_mask_ = (uint32_t)(cap - 1u);
+
+    size_t arena_bytes = 0u;
+    for (const auto& kv : bytes_to_rank_) {
+        arena_bytes += kv.first.size();
+    }
+    flat_key_arena_.reserve(arena_bytes);
+
+    for (const auto& kv : bytes_to_rank_) {
+        if (kv.first.empty()) continue;
+        const uint32_t off = (uint32_t)flat_key_arena_.size();
+        const uint32_t len = (uint32_t)kv.first.size();
+        flat_key_arena_.append(kv.first.data(), kv.first.size());
+        const uint32_t h32 = hash_sv32(kv.first.data(), kv.first.size());
+        uint32_t slot = h32 & flat_rank_mask_;
+        while (flat_rank_slots_[slot].key_len != 0u) {
+            slot = (slot + 1u) & flat_rank_mask_;
+        }
+        flat_rank_slots_[slot] = FlatRankSlot{off, len, kv.second, h32};
+    }
+}
+
+bool M5Tokenizer::lookup_rank_sv(std::string_view sv, uint32_t& out_rank) const noexcept {
+    if (sv.empty() || flat_rank_slots_.empty()) return false;
+    const uint32_t h32  = hash_sv32(sv.data(), sv.size());
+    const uint32_t len  = (uint32_t)sv.size();
+    const char*    arena = flat_key_arena_.data();
+    uint32_t slot = h32 & flat_rank_mask_;
+    for (;;) {
+        const FlatRankSlot& s = flat_rank_slots_[slot];
+        if (s.key_len == 0u) return false;
+        if (s.hash32 == h32 && s.key_len == len &&
+            std::memcmp(arena + s.key_off, sv.data(), len) == 0) {
+            out_rank = s.rank;
+            return true;
+        }
+        slot = (slot + 1u) & flat_rank_mask_;
+    }
+}
+
+void M5Tokenizer::encode_bpe_chunk(std::string_view chunk, std::vector<int32_t>& out) const {
+    if (chunk.empty()) return;
+
+    /* Fast path: exact match in vocabulary (zero allocation!) */
+    uint32_t exact_rank = 0u;
+    if (lookup_rank_sv(chunk, exact_rank)) {
+        out.push_back((int32_t)(num_special_tokens_ + exact_rank));
+        return;
+    }
+    if (chunk.size() == 1u) {
+        const unsigned char b = (unsigned char)chunk[0];
+        out.push_back(byte_token_id_[b] >= 0 ? byte_token_id_[b] : id_unk);
+        return;
+    }
+
+    /* Incremental lowest-rank adjacent pair BPE merge (Tiktoken/Tekken exact algorithm):
+     * caches adjacent pair ranks and updates only the 2 newly formed neighbors after
+     * each merge, using zero-allocation stack storage for chunks <= 128 bytes. */
+    const size_t n = chunk.size();
+    constexpr size_t kStackMax = 128u;
+    uint32_t stack_parts[kStackMax + 1u];
+    uint32_t stack_ranks[kStackMax];
+    std::vector<uint32_t> heap_parts;
+    std::vector<uint32_t> heap_ranks;
+
+    uint32_t* parts = stack_parts;
+    uint32_t* ranks = stack_ranks;
+    if (n > kStackMax) {
+        heap_parts.resize(n + 1u);
+        heap_ranks.resize(n);
+        parts = heap_parts.data();
+        ranks = heap_ranks.data();
+    }
+
+    for (size_t i = 0u; i <= n; ++i) parts[i] = (uint32_t)i;
+    size_t m = n; /* current number of pieces (parts has m + 1 entries) */
+
+    auto pair_rank_at = [&](size_t idx) -> uint32_t {
+        uint32_t r = UINT32_MAX;
+        if (lookup_rank_sv(std::string_view(chunk.data() + parts[idx], parts[idx + 2u] - parts[idx]), r)) {
+            return r;
+        }
+        return UINT32_MAX;
+    };
+
+    for (size_t i = 0u; i + 1u < m; ++i) {
+        ranks[i] = pair_rank_at(i);
+    }
+
+    while (m > 1u) {
         uint32_t best_rank = UINT32_MAX;
         size_t   best_idx  = SIZE_MAX;
-        for (size_t i = 0u; i + 2u < parts.size(); ++i) {
-            pair_buf.assign(chunk.data() + parts[i], parts[i + 2u] - parts[i]);
-            auto it = bytes_to_rank_.find(pair_buf);
-            if (it != bytes_to_rank_.end() && it->second < best_rank) {
-                best_rank = it->second;
+        for (size_t i = 0u; i + 1u < m; ++i) {
+            if (ranks[i] < best_rank) {
+                best_rank = ranks[i];
                 best_idx  = i;
             }
         }
         if (best_idx == SIZE_MAX) break;
-        parts.erase(parts.begin() + (std::ptrdiff_t)(best_idx + 1u));
+
+        /* Merge pieces best_idx and best_idx + 1 */
+        const size_t parts_tail = m - (best_idx + 1u);
+        std::memmove(parts + best_idx + 1u, parts + best_idx + 2u, parts_tail * sizeof(uint32_t));
+        if (best_idx + 2u < m) {
+            const size_t ranks_tail = (m - 1u) - (best_idx + 1u);
+            std::memmove(ranks + best_idx, ranks + best_idx + 1u, ranks_tail * sizeof(uint32_t));
+        }
+        --m;
+
+        if (best_idx > 0u) {
+            ranks[best_idx - 1u] = pair_rank_at(best_idx - 1u);
+        }
+        if (best_idx + 1u < m) {
+            ranks[best_idx] = pair_rank_at(best_idx);
+        }
     }
 
-    for (size_t i = 0u; i + 1u < parts.size(); ++i) {
-        pair_buf.assign(chunk.data() + parts[i], parts[i + 1u] - parts[i]);
-        auto it = bytes_to_rank_.find(pair_buf);
-        if (it != bytes_to_rank_.end()) {
-            out.push_back((int32_t)(num_special_tokens_ + it->second));
+    for (size_t i = 0u; i < m; ++i) {
+        const std::string_view piece(chunk.data() + parts[i], parts[i + 1u] - parts[i]);
+        uint32_t r = 0u;
+        if (lookup_rank_sv(piece, r)) {
+            out.push_back((int32_t)(num_special_tokens_ + r));
         } else {
-            for (unsigned char b : pair_buf) {
+            for (unsigned char b : piece) {
                 out.push_back(byte_token_id_[b] >= 0 ? byte_token_id_[b] : id_unk);
             }
         }
+    }
+}
+
+void M5Tokenizer::encode_bpe_chunk_cached(std::string_view chunk, std::vector<int32_t>& out) const {
+    if (chunk.empty()) return;
+    if (chunk.size() > BpePieceCache::MAX_KEY) {
+        encode_bpe_chunk(chunk, out);
+        return;
+    }
+    BpePieceCache& cache = tls_bpe_cache();
+    const uint64_t h = hash_sv64(chunk.data(), chunk.size());
+    BpePieceCacheEntry& e = cache.slots[(size_t)(h & BpePieceCache::MASK)];
+    if (e.gen_id == cache_gen_id_ && e.hash64 == h && e.key_len == (uint8_t)chunk.size() &&
+        std::memcmp(e.key, chunk.data(), chunk.size()) == 0) {
+        out.insert(out.end(), e.toks, e.toks + e.n_toks);
+        return;
+    }
+
+    const size_t before = out.size();
+    encode_bpe_chunk(chunk, out);
+    const size_t emitted = out.size() - before;
+    if (emitted > 0u && emitted <= BpePieceCache::MAX_TOKS) {
+        e.gen_id  = cache_gen_id_;
+        e.hash64  = h;
+        e.key_len = (uint8_t)chunk.size();
+        e.n_toks  = (uint8_t)emitted;
+        std::memcpy(e.key, chunk.data(), chunk.size());
+        std::memcpy(e.toks, out.data() + before, emitted * sizeof(int32_t));
     }
 }
 
@@ -1374,21 +1821,33 @@ std::vector<std::string_view> M5Tokenizer::pretokenize(std::string_view text) co
     return pieces;
 }
 
-bool M5Tokenizer::encode_bounded(std::string_view text, bool allow_special,
-                                 size_t max_tokens, std::vector<int32_t>& out) const {
-    if (!loaded_) return false;
-    const size_t n = text.size();
-    size_t i = 0u;
+bool M5Tokenizer::encode_plain_span_impl(std::string_view span, size_t max_tokens,
+                                         bool allow_parallel, bool use_cache,
+                                         std::vector<int32_t>& out) const {
+    const char*  base = span.data();
+    const size_t len  = span.size();
+    if (len == 0u) return true;
 
-    auto encode_plain_span = [&](size_t span_begin, size_t span_end) -> bool {
-        const char* base = text.data() + span_begin;
-        const size_t len = span_end - span_begin;
+    constexpr size_t kParallelMinBytes = 8192u;
+    auto& pool = BpeThreadPool::instance();
+    const uint32_t lanes = pool.num_lanes();
+
+    const bool do_parallel =
+        allow_parallel &&
+        lanes > 1u &&
+        len >= kParallelMinBytes &&
+        (max_tokens == 0u || max_tokens >= 1024u) &&
+        m5_parallel_bpe_enabled();
+
+    if (!do_parallel) {
         size_t pos = 0u;
         while (pos < len) {
             if (max_tokens > 0u && out.size() >= max_tokens) return false;
             size_t end = next_pretoken(base, len, pos, right_group_digits_, allow_contractions_);
             if (end <= pos) end = pos + 1u;
-            encode_bpe_chunk(std::string_view(base + pos, end - pos), out);
+            const std::string_view piece(base + pos, end - pos);
+            if (use_cache) encode_bpe_chunk_cached(piece, out);
+            else           encode_bpe_chunk(piece, out);
             if (max_tokens > 0u && out.size() > max_tokens) {
                 out.resize(max_tokens);
                 return false;
@@ -1396,28 +1855,183 @@ bool M5Tokenizer::encode_bounded(std::string_view text, bool allow_special,
             pos = end;
         }
         return true;
-    };
-
-    if (!allow_special || special_sorted_.empty()) {
-        return encode_plain_span(0u, n);
     }
 
-    /* Split cleanly around special tokens (longest-first greedy match) so regex
-     * boundaries (\s+(?!\S), number grouping, etc.) match tiktoken / mistral_common. */
+    /* Path A: Find proven regex-invariant '\n' split boundaries so all worker threads
+     * run BOTH pre-tokenization AND BPE encoding in parallel with zero piece-list alloc! */
+    const uint32_t want_chunks = std::min<uint32_t>(lanes, (uint32_t)(len / 2048u));
+    std::vector<size_t> cuts;
+    cuts.reserve(want_chunks + 1u);
+    cuts.push_back(0u);
+
+    if (want_chunks >= 2u) {
+        const size_t stride = len / want_chunks;
+        for (uint32_t c = 1u; c < want_chunks; ++c) {
+            const size_t target = (size_t)c * stride;
+            const size_t lo_lim = cuts.back() + 512u;
+            const size_t hi_lim = (len > 512u) ? (len - 512u) : 0u;
+            if (target <= lo_lim || target >= hi_lim) continue;
+
+            /* Search outward from target (up to +/- stride/2) for a proven-safe '\n' cut. */
+            const size_t max_rad = std::min<size_t>(stride / 2u, 65536u);
+            size_t found = 0u;
+            for (size_t d = 0u; d <= max_rad; ++d) {
+                if (target + d < hi_lim && is_proven_nl_split(base, target + d)) {
+                    found = target + d;
+                    break;
+                }
+                if (d > 0u && target >= d + lo_lim && is_proven_nl_split(base, target - d)) {
+                    found = target - d;
+                    break;
+                }
+            }
+            if (found > cuts.back()) {
+                cuts.push_back(found);
+            }
+        }
+    }
+    cuts.push_back(len);
+
+    const uint32_t n_chunks = (uint32_t)(cuts.size() - 1u);
+    if (n_chunks >= 2u) {
+        std::vector<std::vector<int32_t>> chunk_outs(n_chunks);
+        pool.run_parallel(n_chunks, [&](uint32_t ci) {
+            const size_t beg  = cuts[ci];
+            const size_t clen = cuts[ci + 1u] - beg;
+            const char*  cptr = base + beg;
+            auto& dst = chunk_outs[ci];
+            dst.reserve(clen / 3u + 64u);
+            size_t pos = 0u;
+            while (pos < clen) {
+                size_t end = next_pretoken(cptr, clen, pos, right_group_digits_, allow_contractions_);
+                if (end <= pos) end = pos + 1u;
+                const std::string_view piece(cptr + pos, end - pos);
+                if (use_cache) encode_bpe_chunk_cached(piece, dst);
+                else           encode_bpe_chunk(piece, dst);
+                pos = end;
+            }
+        });
+
+        size_t total_add = 0u;
+        for (const auto& v : chunk_outs) total_add += v.size();
+        if (max_tokens == 0u || out.size() + total_add <= max_tokens) {
+            out.reserve(out.size() + total_add);
+            for (const auto& v : chunk_outs) {
+                out.insert(out.end(), v.begin(), v.end());
+            }
+            return true;
+        }
+        for (const auto& v : chunk_outs) {
+            const size_t rem = max_tokens - out.size();
+            if (v.size() <= rem) {
+                out.insert(out.end(), v.begin(), v.end());
+            } else {
+                out.insert(out.end(), v.begin(), v.begin() + (std::ptrdiff_t)rem);
+                return false;
+            }
+        }
+        return false;
+    }
+
+    /* Path B: Single-line / no-newline large span (e.g. minified JSON or continuous CJK):
+     * linear pre-tokenization (100% regex-exact) + parallel BPE piece encoding! */
+    std::vector<std::string_view> pieces;
+    pieces.reserve(len / 4u + 64u);
+    {
+        size_t pos = 0u;
+        while (pos < len) {
+            size_t end = next_pretoken(base, len, pos, right_group_digits_, allow_contractions_);
+            if (end <= pos) end = pos + 1u;
+            pieces.emplace_back(base + pos, end - pos);
+            pos = end;
+        }
+    }
+    const size_t n_pieces = pieces.size();
+    if (n_pieces < 512u) {
+        for (const std::string_view piece : pieces) {
+            if (max_tokens > 0u && out.size() >= max_tokens) return false;
+            if (use_cache) encode_bpe_chunk_cached(piece, out);
+            else           encode_bpe_chunk(piece, out);
+            if (max_tokens > 0u && out.size() > max_tokens) {
+                out.resize(max_tokens);
+                return false;
+            }
+        }
+        return true;
+    }
+
+    const uint32_t n_tasks = std::min<uint32_t>(lanes, (uint32_t)(n_pieces / 256u));
+    std::vector<std::vector<int32_t>> task_outs(n_tasks);
+    pool.run_parallel(n_tasks, [&](uint32_t ti) {
+        const size_t p_beg = (n_pieces * (size_t)ti) / (size_t)n_tasks;
+        const size_t p_end = (n_pieces * (size_t)(ti + 1u)) / (size_t)n_tasks;
+        auto& dst = task_outs[ti];
+        dst.reserve((p_end - p_beg) + 64u);
+        for (size_t pi = p_beg; pi < p_end; ++pi) {
+            if (use_cache) encode_bpe_chunk_cached(pieces[pi], dst);
+            else           encode_bpe_chunk(pieces[pi], dst);
+        }
+    });
+
+    size_t total_add = 0u;
+    for (const auto& v : task_outs) total_add += v.size();
+    if (max_tokens == 0u || out.size() + total_add <= max_tokens) {
+        out.reserve(out.size() + total_add);
+        for (const auto& v : task_outs) {
+            out.insert(out.end(), v.begin(), v.end());
+        }
+        return true;
+    }
+    for (const auto& v : task_outs) {
+        const size_t rem = max_tokens - out.size();
+        if (v.size() <= rem) {
+            out.insert(out.end(), v.begin(), v.end());
+        } else {
+            out.insert(out.end(), v.begin(), v.begin() + (std::ptrdiff_t)rem);
+            return false;
+        }
+    }
+    return false;
+}
+
+bool M5Tokenizer::encode_bounded_impl(std::string_view text, bool allow_special,
+                                      size_t max_tokens, bool allow_parallel,
+                                      bool use_cache, std::vector<int32_t>& out) const {
+    if (!loaded_) return false;
+    const size_t n = text.size();
+    if (n == 0u) return true;
+
+    if (!allow_special || special_sorted_.empty()) {
+        return encode_plain_span_impl(text, max_tokens, allow_parallel, use_cache, out);
+    }
+
+    /* Split cleanly around special tokens (longest-first greedy match) using a 256-byte
+     * first-byte filter so regex boundaries (\s+(?!\S), number grouping, etc.) match
+     * tiktoken / mistral_common at full speed. */
+    size_t i = 0u;
     size_t span_start = 0u;
+    const char* raw = text.data();
     while (i < n) {
+        if (!special_first_byte_[(uint8_t)raw[i]]) {
+            ++i;
+            continue;
+        }
         int32_t sp_id  = -1;
         size_t  sp_len = 0u;
         for (const auto& sp : special_sorted_) {
             if (sp.first.size() <= n - i &&
-                std::memcmp(text.data() + i, sp.first.data(), sp.first.size()) == 0) {
+                std::memcmp(raw + i, sp.first.data(), sp.first.size()) == 0) {
                 sp_id  = sp.second;
                 sp_len = sp.first.size();
                 break;
             }
         }
         if (sp_len > 0u) {
-            if (i > span_start && !encode_plain_span(span_start, i)) return false;
+            if (i > span_start &&
+                !encode_plain_span_impl(text.substr(span_start, i - span_start),
+                                        max_tokens, allow_parallel, use_cache, out)) {
+                return false;
+            }
             if (max_tokens > 0u && out.size() >= max_tokens) return false;
             out.push_back(sp_id);
             i += sp_len;
@@ -1426,14 +2040,49 @@ bool M5Tokenizer::encode_bounded(std::string_view text, bool allow_special,
             ++i;
         }
     }
-    if (n > span_start && !encode_plain_span(span_start, n)) return false;
+    if (n > span_start &&
+        !encode_plain_span_impl(text.substr(span_start, n - span_start),
+                                max_tokens, allow_parallel, use_cache, out)) {
+        return false;
+    }
     return true;
+}
+
+bool M5Tokenizer::encode_bounded(std::string_view text, bool allow_special,
+                                 size_t max_tokens, std::vector<int32_t>& out) const {
+    return encode_bounded_impl(text, allow_special, max_tokens,
+                               /*allow_parallel=*/true, /*use_cache=*/true, out);
 }
 
 std::vector<int32_t> M5Tokenizer::encode(std::string_view text, bool allow_special) const {
     std::vector<int32_t> ids;
     encode_bounded(text, allow_special, 0u, ids);
     return ids;
+}
+
+std::vector<int32_t> M5Tokenizer::encode_single_thread(std::string_view text, bool allow_special) const {
+    std::vector<int32_t> ids;
+    encode_bounded_impl(text, allow_special, 0u,
+                        /*allow_parallel=*/false, /*use_cache=*/false, ids);
+    return ids;
+}
+
+bool M5Tokenizer::encode_completion_bounded(std::string_view text, bool add_bos,
+                                            size_t max_tokens, std::vector<int32_t>& out) const {
+    if (!loaded_) return false;
+    if (text.empty()) return true;
+    std::string_view payload = text;
+    if (add_bos && id_bos >= 0) {
+        if (out.empty() || out.front() != id_bos) {
+            if (max_tokens > 0u && out.size() >= max_tokens) return false;
+            out.push_back(id_bos);
+        }
+        if (payload.size() >= 3u && std::memcmp(payload.data(), "<s>", 3u) == 0) {
+            payload.remove_prefix(3u);
+        }
+        if (payload.empty()) return true;
+    }
+    return encode_bounded(payload, /*allow_special=*/false, max_tokens, out);
 }
 
 std::string M5Tokenizer::decode_token_bytes(int32_t token_id) const {
@@ -1555,9 +2204,31 @@ RenderedChat M5Tokenizer::apply_chat_template(const std::vector<ChatMessage>& me
                     if (!emit_data(tools_arr, true)) return rc;
                     if (!emit_proto(id_end_tools, "[/AVAILABLE_TOOLS]")) return rc;
                 }
-                if (!resolved_effort.empty()) {
-                    /* Match Python json.dumps(..., ensure_ascii=False) exact spacing: {"reasoning_effort": "..."} */
-                    std::string settings = "{\"reasoning_effort\": " + json_escape(resolved_effort) + "}";
+                const bool emit_json_schema =
+                    has_model_settings_json_schema_ && !opts.response_format_json_schema.empty();
+                if (!resolved_effort.empty() || emit_json_schema) {
+                    /* Match official mistral-common Python json.dumps(..., ensure_ascii=False) exact spacing:
+                     *   {"reasoning_effort": "..."}
+                     *   {"json_schema": {...}}
+                     *   {"reasoning_effort": "...", "json_schema": {...}} */
+                    std::string settings = "{";
+                    bool first_setting = true;
+                    if (!resolved_effort.empty()) {
+                        settings += "\"reasoning_effort\": " + json_escape(resolved_effort);
+                        first_setting = false;
+                    }
+                    if (emit_json_schema) {
+                        if (!first_setting) settings += ", ";
+                        JsonValue parsed_schema;
+                        std::string schema_payload;
+                        if (JsonParser::parse(opts.response_format_json_schema, parsed_schema)) {
+                            schema_payload = parsed_schema.to_json(/*python_spacing=*/true);
+                        } else {
+                            schema_payload = opts.response_format_json_schema;
+                        }
+                        settings += "\"json_schema\": " + schema_payload;
+                    }
+                    settings += "}";
                     if (!emit_proto(id_begin_settings, "[MODEL_SETTINGS]")) return rc;
                     if (!emit_data(settings, true)) return rc;
                     if (!emit_proto(id_end_settings, "[/MODEL_SETTINGS]")) return rc;
@@ -1692,6 +2363,10 @@ std::string M5Tokenizer::build_completed_turn_visible_key(
     bool thinking_prefilled_open) const {
     std::string out = visible_prefix_before_gen;
     bool in_think = thinking_prefilled_open;
+    bool in_tc = false;
+    bool in_args = false;
+    M5JsonScanState args_scan{};
+    M5JsonScanState name_scan{};
     std::string visible_text;
     auto flush_visible = [&]() {
         if (!visible_text.empty()) {
@@ -1699,22 +2374,59 @@ std::string M5Tokenizer::build_completed_turn_visible_key(
             visible_text.clear();
         }
     };
+    auto in_open_json_str = [&]() -> bool {
+        if (in_think || !in_tc) return false;
+        return in_args ? args_scan.inside_object_string() : name_scan.inside_object_string();
+    };
     for (int32_t tid : generated_tokens) {
-        if (tid == id_begin_think) { in_think = true; continue; }
-        if (tid == id_end_think)   { in_think = false; continue; }
-        if (tid == id_eos)         { break; }
+        if (tid == id_eos) { break; }
+        const bool is_structural_tok =
+            is_control_token(tid) ||
+            tid == id_begin_think ||
+            tid == id_end_think   ||
+            tid == id_tool_calls  ||
+            tid == id_args        ||
+            tid == id_call_id;
+        if (in_open_json_str() && is_structural_tok &&
+            tid != id_bos && tid != id_pad) {
+            const std::string lit = json_escape_inner(decode_token_bytes(tid));
+            visible_text += lit;
+            (in_args ? args_scan : name_scan).feed(lit);
+            continue;
+        }
+        if (tid == id_begin_think) {
+            in_think = true;
+            in_tc = false;
+            in_args = false;
+            args_scan.reset();
+            name_scan.reset();
+            continue;
+        }
+        if (tid == id_end_think) { in_think = false; continue; }
         if (!in_think && tid == id_tool_calls) {
             flush_visible();
             append_framed_segment(out, 'P', "[TOOL_CALLS]");
+            in_tc = true;
+            in_args = false;
+            args_scan.reset();
+            name_scan.reset();
             continue;
         }
         if (!in_think && tid == id_args) {
             flush_visible();
             append_framed_segment(out, 'P', "[ARGS]");
+            if (in_tc) {
+                in_args = true;
+                args_scan.reset();
+            }
             continue;
         }
         if (!in_think && !is_special_token(tid)) {
-            visible_text += decode_token_bytes(tid);
+            const std::string piece = decode_token_bytes(tid);
+            visible_text += piece;
+            if (in_tc) {
+                (in_args ? args_scan : name_scan).feed(piece);
+            }
         }
     }
     flush_visible();
