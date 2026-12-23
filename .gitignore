@@ -31,6 +31,7 @@ test_*
 run.log
 results.tsv
 recordings/
+demos/
 bench/ledger.jsonl
 *.mp4
 *.gif

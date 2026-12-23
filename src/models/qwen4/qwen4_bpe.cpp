@@ -11,10 +11,16 @@
 #include <stdlib.h>
 #include <string.h>
 #include <algorithm>
+#include <array>
+#include <atomic>
+#include <condition_variable>
 #include <fstream>
+#include <functional>
 #include <limits>
+#include <mutex>
 #include <queue>
 #include <sstream>
+#include <thread>
 
 namespace sparkles {
 namespace {
@@ -22,15 +28,212 @@ namespace {
 static constexpr uint32_t NUM_RESERVED_SPECIAL = 276u;
 static constexpr uint32_t RANK_INF             = 0xFFFFFFFFu;
 
-static inline uint64_t fnv1a_64(const void* data, size_t len) {
+static std::atomic<uint64_t> g_qwen4_tok_gen_counter{1ull};
+
+static inline uint64_t hash_sv64(const void* data, size_t len) noexcept {
     const uint8_t* p = (const uint8_t*)data;
-    uint64_t h = 14695981039346656037ULL;
-    for (size_t i = 0; i < len; ++i) {
-        h ^= (uint64_t)p[i];
-        h *= 1099511628211ULL;
+    uint64_t h = 14695981039346656037ULL ^ (uint64_t)len;
+    size_t i = 0u;
+    while (i + 8u <= len) {
+        uint64_t w = 0ull;
+        memcpy(&w, p + i, 8u);
+        h ^= w;
+        h *= 0x9e3779b185ebca87ULL;
+        h ^= h >> 33;
+        i += 8u;
     }
+    if (i < len) {
+        uint64_t tail = 0ull;
+        memcpy(&tail, p + i, len - i);
+        h ^= tail;
+        h *= 0x9e3779b185ebca87ULL;
+        h ^= h >> 33;
+    }
+    h *= 0xff51afd7ed558ccdULL;
+    h ^= h >> 33;
     return h ? h : 1ULL;
 }
+
+/* Per-thread L2-resident BPE piece memoization cache (4096 x 128B = 512 KiB per thread).
+ * Tagged with monotonic cache_gen_id_ so multiple Qwen4Tokenizer instances or reloads never collide. */
+struct alignas(64) BpePieceCacheEntry {
+    uint64_t gen_id  = 0ull;
+    uint64_t hash64  = 0ull;
+    uint8_t  key_len = 0u;
+    uint8_t  n_toks  = 0u;
+    char     key[46]{};
+    int32_t  toks[16]{};
+};
+
+struct BpePieceCache {
+    static constexpr size_t NUM_SLOTS = 4096u;
+    static constexpr size_t MASK      = NUM_SLOTS - 1u;
+    static constexpr size_t MAX_KEY   = 46u;
+    static constexpr size_t MAX_TOKS  = 16u;
+    std::array<BpePieceCacheEntry, NUM_SLOTS> slots{};
+};
+
+static inline BpePieceCache& tls_bpe_cache() {
+    thread_local std::unique_ptr<BpePieceCache> cache;
+    if (!cache) cache = std::make_unique<BpePieceCache>();
+    return *cache;
+}
+
+static inline bool qwen4_parallel_bpe_enabled() noexcept {
+    const char* env = getenv("SPARKLES_QWEN4_PARALLEL_BPE");
+    if (!env || env[0] == '\0') return true;
+    return !(strcmp(env, "0") == 0 || strcmp(env, "false") == 0 ||
+             strcmp(env, "FALSE") == 0 || strcmp(env, "off") == 0 ||
+             strcmp(env, "OFF") == 0);
+}
+
+class Qwen4BpeThreadPool {
+public:
+    static Qwen4BpeThreadPool& instance() {
+        static Qwen4BpeThreadPool pool;
+        return pool;
+    }
+
+    uint32_t num_lanes() const noexcept { return num_lanes_; }
+
+    /* Execute fn(lane_idx) for lane_idx in [0, n_tasks). Caller runs lane 0; persistent
+     * worker threads run lanes [1, n_tasks). If another request concurrently owns the pool,
+     * executes inline on the caller thread without blocking or spawning extra threads. */
+    void run_parallel(uint32_t n_tasks, const std::function<void(uint32_t)>& fn) {
+        if (n_tasks <= 1u || num_lanes_ <= 1u) {
+            for (uint32_t i = 0u; i < n_tasks; ++i) fn(i);
+            return;
+        }
+        if (busy_.exchange(true, std::memory_order_acquire)) {
+            for (uint32_t i = 0u; i < n_tasks; ++i) fn(i);
+            return;
+        }
+        ensure_workers_started();
+
+        const uint32_t active_workers = std::min<uint32_t>(n_tasks - 1u, (uint32_t)workers_.size());
+        if (active_workers == 0u) {
+            for (uint32_t i = 0u; i < n_tasks; ++i) fn(i);
+            busy_.store(false, std::memory_order_release);
+            return;
+        }
+
+        task_fn_ = &fn;
+        n_tasks_ = n_tasks;
+        next_task_.store(0u, std::memory_order_relaxed);
+        remaining_.store(active_workers, std::memory_order_release);
+
+        /* Wake ONLY the active_workers slots, each on its own uncontended cache-line mutex. */
+        for (uint32_t w = 0u; w < active_workers; ++w) {
+            {
+                std::lock_guard<std::mutex> lk(slots_[w].mu);
+                ++slots_[w].epoch;
+            }
+            slots_[w].cv.notify_one();
+        }
+
+        /* Caller thread participates in dynamic work-stealing alongside active workers
+         * so fast Cortex-X925 cores absorb extra chunks if an A725 or busy core lags. */
+        for (;;) {
+            const uint32_t ti = next_task_.fetch_add(1u, std::memory_order_relaxed);
+            if (ti >= n_tasks) break;
+            fn(ti);
+        }
+
+        /* Brief spin before sleeping on done_cv_ for low wake latency. */
+        int spin = 0;
+        while (remaining_.load(std::memory_order_acquire) != 0u) {
+            if (++spin < 2000) {
+                std::this_thread::yield();
+            } else {
+                std::unique_lock<std::mutex> lk(done_mu_);
+                done_cv_.wait(lk, [&]() { return remaining_.load(std::memory_order_acquire) == 0u; });
+                break;
+            }
+        }
+
+        task_fn_ = nullptr;
+        busy_.store(false, std::memory_order_release);
+    }
+
+private:
+    static constexpr uint32_t MAX_WORKERS = 7u;
+
+    struct alignas(64) WorkerSlot {
+        std::mutex              mu;
+        std::condition_variable cv;
+        uint64_t                epoch = 0ull;
+        bool                    stop  = false;
+    };
+
+    Qwen4BpeThreadPool() {
+        const uint32_t hw = std::thread::hardware_concurrency();
+        num_lanes_ = std::min<uint32_t>(MAX_WORKERS + 1u, std::max<uint32_t>(1u, hw));
+    }
+
+    ~Qwen4BpeThreadPool() {
+        if (started_.load(std::memory_order_acquire)) {
+            for (size_t w = 0u; w < workers_.size(); ++w) {
+                {
+                    std::lock_guard<std::mutex> lk(slots_[w].mu);
+                    slots_[w].stop = true;
+                }
+                slots_[w].cv.notify_one();
+            }
+            for (std::thread& t : workers_) {
+                if (t.joinable()) t.join();
+            }
+        }
+    }
+
+    void ensure_workers_started() {
+        if (started_.load(std::memory_order_acquire)) return;
+        std::lock_guard<std::mutex> lk(init_mu_);
+        if (started_.load(std::memory_order_relaxed)) return;
+        const uint32_t n_workers = (num_lanes_ > 1u) ? (num_lanes_ - 1u) : 0u;
+        workers_.reserve(n_workers);
+        for (uint32_t w = 0u; w < n_workers; ++w) {
+            workers_.emplace_back([this, w]() { worker_loop(w); });
+        }
+        started_.store(true, std::memory_order_release);
+    }
+
+    void worker_loop(uint32_t w) {
+        uint64_t seen_epoch = 0ull;
+        WorkerSlot& slot = slots_[w];
+        for (;;) {
+            {
+                std::unique_lock<std::mutex> lk(slot.mu);
+                slot.cv.wait(lk, [&]() { return slot.stop || slot.epoch != seen_epoch; });
+                if (slot.stop) return;
+                seen_epoch = slot.epoch;
+            }
+            const std::function<void(uint32_t)>* fn = task_fn_;
+            const uint32_t n_tasks = n_tasks_;
+            for (;;) {
+                const uint32_t ti = next_task_.fetch_add(1u, std::memory_order_relaxed);
+                if (ti >= n_tasks) break;
+                (*fn)(ti);
+            }
+            if (remaining_.fetch_sub(1u, std::memory_order_acq_rel) == 1u) {
+                std::lock_guard<std::mutex> dlk(done_mu_);
+                done_cv_.notify_one();
+            }
+        }
+    }
+
+    uint32_t                             num_lanes_ = 1u;
+    std::atomic<bool>                    busy_{false};
+    std::atomic<bool>                    started_{false};
+    std::mutex                           init_mu_;
+    std::array<WorkerSlot, MAX_WORKERS>  slots_;
+    std::mutex                           done_mu_;
+    std::condition_variable              done_cv_;
+    std::atomic<uint32_t>                next_task_{0u};
+    std::atomic<uint32_t>                remaining_{0u};
+    const std::function<void(uint32_t)>* task_fn_ = nullptr;
+    uint32_t                             n_tasks_ = 0u;
+    std::vector<std::thread>             workers_;
+};
 
 static bool base64_decode(const char* s, size_t len, std::string& out) {
     static const int8_t T[256] = {
@@ -234,6 +437,64 @@ static size_t next_pretoken(const char* s, size_t n, size_t pos) {
     return ws_end;
 }
 
+/* Proven regex-invariant '\n' split predicate for Qwen4's exact 7-branch pre-tokenizer:
+ *   When s[pos - 1] == '\n' and s[pos..] begins with 0..64 ASCII horizontal spaces/tabs
+ *   (' ' / '\t') immediately followed by a non-whitespace codepoint (!is_unicode_S(cp),
+ *   either ASCII 0x21..0x7E or non-ASCII UTF-8 with !is_unicode_S(cp)):
+ *   - decode_utf8(s, N, p) for any p < pos is identical for N = pos and N = n because
+ *     s[pos - 1] == 0x0A is never a UTF-8 lead or continuation byte.
+ *   - Branch 1 (contractions): contains no '\n', cannot reach or cross pos.
+ *   - Branch 2 ([^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+): explicitly excludes '\n' in prefix and body.
+ *   - Branch 3 (\p{N}): single numeric codepoint, cannot match '\n'.
+ *   - Branch 4 ( ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*): cannot start at pos - 1 ('\n' is \s, != ' ');
+ *     if started < pos - 1 and consumes '\n' at pos - 1, its trailing [\r\n]* loop stops at
+ *     pos because s[pos] is ' ', '\t', or non-whitespace (never '\r' or '\n').
+ *   - Branches 5/6/7 (\s*[\r\n]+ | \s+(?!\S) | \s+): if a whitespace run from p < pos stops
+ *     before pos - 1, ws_end <= pos - 1 < pos <= n (identical for N = pos and N = n); if it
+ *     reaches pos - 1 ('\n'), it sets last_nl_end = pos and scans at most horizontal ' '/' \t'
+ *     until the non-whitespace codepoint at k, leaving last_nl_end == pos so Branch 5 returns
+ *     pos identically under both N = pos and N = n.
+ *   Thus sequential scanning from 0 MUST land on pos, and scanning [pos, n) from 0 is exact. */
+static inline bool is_proven_nl_split(const char* s, size_t n, size_t pos) noexcept {
+    if (pos == 0u || pos >= n || s[pos - 1u] != '\n') return false;
+    size_t k = pos;
+    const size_t lim = std::min(n, pos + 64u);
+    while (k < lim && (s[k] == ' ' || s[k] == '\t')) ++k;
+    if (k >= n) return false;
+    const unsigned char c = (unsigned char)s[k];
+    if (c < 0x80u) {
+        return c >= 0x21u && c <= 0x7Eu;
+    }
+    uint32_t cp = 0u;
+    (void)decode_utf8(s, n, k, cp);
+    return !is_unicode_S(cp);
+}
+
+static inline bool is_ascii_alpha(unsigned char c) noexcept {
+    return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
+}
+
+/* Proven regex-invariant single-line split predicate for Qwen4's exact 7-branch pre-tokenizer
+ * (enables zero-alloc parallel pre-tokenization + BPE even on minified single-line JSON!):
+ *   1. s[pos - 1] is an ASCII digit ('0'..'9'): Branch 3 (\p{N}) always emits each digit as a
+ *      standalone 1-byte token ending at pos, and Branches 1/2/4/5/6/7 all exclude \p{N}.
+ *   2. s[pos - 1] is an ASCII letter ('A'..'Z'/'a'..'z') AND s[pos] is an ASCII non-letter
+ *      (< 0x80 && !alpha): Branch 1 contractions require an ASCII letter at pos; Branch 2
+ *      stops at pos because ASCII non-letter is neither \p{L} nor \p{M}; Branches 3/4/5/6/7
+ *      cannot contain s[pos - 1].
+ *   In both cases s[pos - 1] < 0x80 guarantees decode_utf8(s, N, p) for p < pos is identical
+ *   for N = pos and N = n. */
+static inline bool is_proven_inline_split(const char* s, size_t n, size_t pos) noexcept {
+    if (pos == 0u || pos >= n) return false;
+    const unsigned char prev = (unsigned char)s[pos - 1u];
+    if (prev >= '0' && prev <= '9') return true;
+    if (is_ascii_alpha(prev)) {
+        const unsigned char curr = (unsigned char)s[pos];
+        if (curr < 0x80u && !is_ascii_alpha(curr)) return true;
+    }
+    return false;
+}
+
 static std::string parse_json_unescape(const std::string& raw) {
     std::string out;
     out.reserve(raw.size());
@@ -334,10 +595,14 @@ static std::string trim_whitespace(const std::string& s) {
 
 bool Qwen4Tokenizer::load(const std::string& tokenizer_dir) {
     loaded_ = false;
+    cache_gen_id_ = 0ull;
     decoder_.clear();
     vocab_arena_.clear();
     hash_table_.clear();
-    for (int i = 0; i < 256; ++i) specials_by_first_[i].clear();
+    for (int i = 0; i < 256; ++i) {
+        specials_by_first_[i].clear();
+        has_special_first_[i] = 0u;
+    }
 
     const std::string model_file  = tokenizer_dir + "/tiktoken.model";
     const std::string config_file = tokenizer_dir + "/tokenizer_config.json";
@@ -387,7 +652,7 @@ bool Qwen4Tokenizer::load(const std::string& tokenizer_dir) {
 
         const uint32_t off = (uint32_t)vocab_arena_.size();
         vocab_arena_.insert(vocab_arena_.end(), tok.begin(), tok.end());
-        const uint64_t h = fnv1a_64(tok.data(), tok.size());
+        const uint64_t h = hash_sv64(tok.data(), tok.size());
         uint32_t idx = (uint32_t)h & hash_mask_;
         while (hash_table_[idx].id >= 0) {
             idx = (idx + 1u) & hash_mask_;
@@ -409,7 +674,9 @@ bool Qwen4Tokenizer::load(const std::string& tokenizer_dir) {
                            : ("<|reserved_token_" + std::to_string(tid) + "|>");
         decoder_[tid] = text;
         if (!text.empty()) {
-            specials_by_first_[(uint8_t)text[0]].push_back(SpecialEntry{text, (int32_t)tid});
+            const uint8_t fb = (uint8_t)text[0];
+            specials_by_first_[fb].push_back(SpecialEntry{text, (int32_t)tid});
+            has_special_first_[fb] = 1u;
         }
         if (text == "<|im_end|>")    { eos_id_ = (int32_t)tid; im_end_id_ = (int32_t)tid; }
         if (text == "<|endoftext|>") { pad_id_ = (int32_t)tid; }
@@ -431,13 +698,14 @@ bool Qwen4Tokenizer::load(const std::string& tokenizer_dir) {
         });
     }
 
+    cache_gen_id_ = g_qwen4_tok_gen_counter.fetch_add(1ull, std::memory_order_relaxed);
     loaded_ = true;
     return true;
 }
 
 int32_t Qwen4Tokenizer::lookup_piece(std::string_view sv) const {
     if (hash_table_.empty() || sv.size() > 65535u) return -1;
-    const uint64_t h = fnv1a_64(sv.data(), sv.size());
+    const uint64_t h = hash_sv64(sv.data(), sv.size());
     uint32_t idx = (uint32_t)h & hash_mask_;
     while (true) {
         const HashSlot& sl = hash_table_[idx];
@@ -463,43 +731,48 @@ void Qwen4Tokenizer::bpe_merge_piece(std::string_view piece, std::vector<int32_t
     const size_t n = piece.size();
     if (n == 1u) return;
 
-    if (n <= 32u) {
-        /* Tiny-piece L1-friendly linear scan */
+    if (n <= 64u) {
+        /* Zero-allocation stack-resident L1-friendly linear scan for pieces <= 64 bytes */
         struct Part {
             uint32_t pos;
             uint32_t rank;
         };
-        std::vector<Part> parts(n + 1u);
+        Part parts[65];
+        size_t num_parts = n + 1u;
         auto pair_rank = [&](size_t i) -> uint32_t {
-            if (i + 2u >= parts.size()) return RANK_INF;
-            int32_t r = lookup_piece(piece.substr(parts[i].pos, parts[i + 2u].pos - parts[i].pos));
+            if (i + 2u >= num_parts) return RANK_INF;
+            const int32_t r = lookup_piece(piece.substr(parts[i].pos, parts[i + 2u].pos - parts[i].pos));
             return (r >= 0) ? (uint32_t)r : RANK_INF;
         };
-        for (size_t i = 0; i <= n; ++i) {
+        for (size_t i = 0u; i <= n; ++i) {
             parts[i].pos  = (uint32_t)i;
             parts[i].rank = RANK_INF;
         }
-        for (size_t i = 0; i + 1u < n; ++i) {
-            int32_t r = lookup_piece(piece.substr(i, 2u));
+        for (size_t i = 0u; i + 1u < n; ++i) {
+            const int32_t r = lookup_piece(piece.substr(i, 2u));
             parts[i].rank = (r >= 0) ? (uint32_t)r : RANK_INF;
         }
-        while (parts.size() > 2u) {
+        while (num_parts > 2u) {
             uint32_t min_rank = RANK_INF;
             size_t   min_idx  = 0u;
-            const size_t lim  = parts.size() - 2u;
-            for (size_t i = 0; i < lim; ++i) {
+            const size_t lim  = num_parts - 2u;
+            for (size_t i = 0u; i < lim; ++i) {
                 if (parts[i].rank < min_rank) {
                     min_rank = parts[i].rank;
                     min_idx  = i;
                 }
             }
             if (min_rank == RANK_INF) break;
-            parts.erase(parts.begin() + (ptrdiff_t)(min_idx + 1u));
+            const size_t tail = num_parts - (min_idx + 2u);
+            if (tail > 0u) {
+                memmove(&parts[min_idx + 1u], &parts[min_idx + 2u], tail * sizeof(Part));
+            }
+            --num_parts;
             parts[min_idx].rank = pair_rank(min_idx);
             if (min_idx > 0u) parts[min_idx - 1u].rank = pair_rank(min_idx - 1u);
         }
-        for (size_t i = 0; i + 1u < parts.size(); ++i) {
-            int32_t id = lookup_piece(piece.substr(parts[i].pos, parts[i + 1u].pos - parts[i].pos));
+        for (size_t i = 0u; i + 1u < num_parts; ++i) {
+            const int32_t id = lookup_piece(piece.substr(parts[i].pos, parts[i + 1u].pos - parts[i].pos));
             if (id >= 0) out.push_back(id);
         }
         return;
@@ -569,51 +842,274 @@ void Qwen4Tokenizer::bpe_merge_piece(std::string_view piece, std::vector<int32_t
     }
 }
 
-bool Qwen4Tokenizer::encode_ordinary_bounded(std::string_view text, size_t max_tokens,
-                                             std::vector<int32_t>& out) const {
-    const char* s = text.data();
-    const size_t n = text.size();
-    size_t pos = 0u;
-    while (pos < n) {
-        size_t end = next_pretoken(s, n, pos);
-        if (end <= pos) end = pos + 1u;
-        bpe_merge_piece(text.substr(pos, end - pos), out);
-        if (max_tokens > 0u && out.size() > max_tokens) return false;
-        pos = end;
+void Qwen4Tokenizer::bpe_merge_piece_cached(std::string_view piece, std::vector<int32_t>& out) const {
+    if (piece.empty()) return;
+    if (piece.size() > BpePieceCache::MAX_KEY) {
+        bpe_merge_piece(piece, out);
+        return;
     }
-    return true;
+    BpePieceCache& cache = tls_bpe_cache();
+    const uint64_t h = hash_sv64(piece.data(), piece.size());
+    BpePieceCacheEntry& e = cache.slots[(size_t)(h & BpePieceCache::MASK)];
+    if (e.gen_id == cache_gen_id_ && e.hash64 == h && e.key_len == (uint8_t)piece.size() &&
+        memcmp(e.key, piece.data(), piece.size()) == 0) {
+        out.insert(out.end(), e.toks, e.toks + e.n_toks);
+        return;
+    }
+
+    const size_t before = out.size();
+    bpe_merge_piece(piece, out);
+    const size_t emitted = out.size() - before;
+    if (emitted > 0u && emitted <= BpePieceCache::MAX_TOKS) {
+        e.gen_id  = cache_gen_id_;
+        e.hash64  = h;
+        e.key_len = (uint8_t)piece.size();
+        e.n_toks  = (uint8_t)emitted;
+        memcpy(e.key, piece.data(), piece.size());
+        memcpy(e.toks, out.data() + before, emitted * sizeof(int32_t));
+    }
 }
 
-bool Qwen4Tokenizer::encode_bounded(std::string_view text, bool allow_special, size_t max_tokens,
-                                    std::vector<int32_t>& out) const {
+bool Qwen4Tokenizer::encode_ordinary_bounded_impl(std::string_view text, size_t max_tokens,
+                                                  bool allow_parallel, bool use_cache,
+                                                  std::vector<int32_t>& out) const {
+    const char*  base = text.data();
+    const size_t len  = text.size();
+    if (len == 0u) return true;
+    if (max_tokens > 0u && out.size() >= max_tokens) {
+        out.resize(max_tokens);
+        return false;
+    }
+
+    constexpr size_t kParallelMinBytes = 8192u;
+    auto& pool = Qwen4BpeThreadPool::instance();
+    const uint32_t lanes = pool.num_lanes();
+
+    const bool do_parallel =
+        allow_parallel &&
+        lanes > 1u &&
+        len >= kParallelMinBytes &&
+        (max_tokens == 0u || (max_tokens - out.size()) >= 1024u) &&
+        qwen4_parallel_bpe_enabled();
+
+    if (!do_parallel) {
+        size_t pos = 0u;
+        while (pos < len) {
+            if (max_tokens > 0u && out.size() >= max_tokens) return false;
+            size_t end = next_pretoken(base, len, pos);
+            if (end <= pos) end = pos + 1u;
+            const std::string_view piece(base + pos, end - pos);
+            if (use_cache) bpe_merge_piece_cached(piece, out);
+            else           bpe_merge_piece(piece, out);
+            if (max_tokens > 0u && out.size() > max_tokens) {
+                out.resize(max_tokens);
+                return false;
+            }
+            pos = end;
+        }
+        return true;
+    }
+
+    /* Path A: Find proven regex-invariant split boundaries ('\n' first, then inline ASCII
+     * digit / letter->non-letter boundaries for single-line minified JSON) so all worker
+     * threads run BOTH pre-tokenization AND BPE encoding in parallel with zero piece-list alloc!
+     * Scale worker/chunk count with span size: 2 chunks at 8 KiB (1 worker wakeup), up to 4
+     * at 32 KiB, and up to 4x lanes dynamic chunks at >= 64 KiB for big.LITTLE load balancing. */
+    const uint32_t want_chunks = (len >= 65536u)
+        ? std::min<uint32_t>(lanes * 4u, (uint32_t)(len / 4096u))
+        : std::min<uint32_t>(lanes, std::max<uint32_t>(2u, (uint32_t)(len / 8192u)));
+    std::vector<size_t> cuts;
+    cuts.reserve(want_chunks + 1u);
+    cuts.push_back(0u);
+
+    if (want_chunks >= 2u) {
+        const bool has_nl = (memchr(base, '\n', len) != nullptr);
+        const size_t stride = len / want_chunks;
+        for (uint32_t c = 1u; c < want_chunks; ++c) {
+            const size_t target = (size_t)c * stride;
+            const size_t lo_lim = cuts.back() + 512u;
+            const size_t hi_lim = (len > 512u) ? (len - 512u) : 0u;
+            if (target <= lo_lim || target >= hi_lim) continue;
+
+            const size_t max_rad = std::min<size_t>(stride / 2u, 65536u);
+            size_t found = 0u;
+            if (has_nl) {
+                for (size_t d = 0u; d <= max_rad; ++d) {
+                    if (target + d < hi_lim && is_proven_nl_split(base, len, target + d)) {
+                        found = target + d;
+                        break;
+                    }
+                    if (d > 0u && target >= lo_lim + d && is_proven_nl_split(base, len, target - d)) {
+                        found = target - d;
+                        break;
+                    }
+                }
+            }
+            if (found == 0u) {
+                const size_t inline_rad = std::min<size_t>(max_rad, 4096u);
+                for (size_t d = 0u; d <= inline_rad; ++d) {
+                    if (target + d < hi_lim && is_proven_inline_split(base, len, target + d)) {
+                        found = target + d;
+                        break;
+                    }
+                    if (d > 0u && target >= lo_lim + d && is_proven_inline_split(base, len, target - d)) {
+                        found = target - d;
+                        break;
+                    }
+                }
+            }
+            if (found > cuts.back()) {
+                cuts.push_back(found);
+            }
+        }
+    }
+    cuts.push_back(len);
+
+    const uint32_t n_chunks = (uint32_t)(cuts.size() - 1u);
+    if (n_chunks >= 2u) {
+        std::vector<std::vector<int32_t>> chunk_outs(n_chunks);
+        pool.run_parallel(n_chunks, [&](uint32_t ci) {
+            const size_t beg  = cuts[ci];
+            const size_t clen = cuts[ci + 1u] - beg;
+            const char*  cptr = base + beg;
+            /* Accumulate into stack-local vector to eliminate cache-line false sharing on chunk_outs[ci]. */
+            std::vector<int32_t> local_dst;
+            local_dst.reserve(clen / 3u + 64u);
+            size_t pos = 0u;
+            while (pos < clen) {
+                size_t end = next_pretoken(cptr, clen, pos);
+                if (end <= pos) end = pos + 1u;
+                const std::string_view piece(cptr + pos, end - pos);
+                if (use_cache) bpe_merge_piece_cached(piece, local_dst);
+                else           bpe_merge_piece(piece, local_dst);
+                pos = end;
+            }
+            chunk_outs[ci] = std::move(local_dst);
+        });
+
+        size_t total_add = 0u;
+        for (const auto& v : chunk_outs) total_add += v.size();
+        if (max_tokens == 0u || out.size() + total_add <= max_tokens) {
+            out.reserve(out.size() + total_add);
+            for (const auto& v : chunk_outs) {
+                out.insert(out.end(), v.begin(), v.end());
+            }
+            return true;
+        }
+        for (const auto& v : chunk_outs) {
+            const size_t rem = max_tokens - out.size();
+            if (v.size() <= rem) {
+                out.insert(out.end(), v.begin(), v.end());
+            } else {
+                out.insert(out.end(), v.begin(), v.begin() + (ptrdiff_t)rem);
+                return false;
+            }
+        }
+        return false;
+    }
+
+    /* Path B: Single-line / no-newline large span (e.g. minified JSON or continuous CJK):
+     * linear pre-tokenization (100% regex-exact) + parallel BPE piece encoding! */
+    std::vector<std::string_view> pieces;
+    pieces.reserve(len / 4u + 64u);
+    {
+        size_t pos = 0u;
+        while (pos < len) {
+            size_t end = next_pretoken(base, len, pos);
+            if (end <= pos) end = pos + 1u;
+            pieces.emplace_back(base + pos, end - pos);
+            pos = end;
+        }
+    }
+    const size_t n_pieces = pieces.size();
+    if (n_pieces < 512u) {
+        for (const std::string_view piece : pieces) {
+            if (max_tokens > 0u && out.size() >= max_tokens) return false;
+            if (use_cache) bpe_merge_piece_cached(piece, out);
+            else           bpe_merge_piece(piece, out);
+            if (max_tokens > 0u && out.size() > max_tokens) {
+                out.resize(max_tokens);
+                return false;
+            }
+        }
+        return true;
+    }
+
+    const uint32_t n_tasks = std::min<uint32_t>(lanes * 2u, (uint32_t)(n_pieces / 256u));
+    std::vector<std::vector<int32_t>> task_outs(n_tasks);
+    pool.run_parallel(n_tasks, [&](uint32_t ti) {
+        const size_t p_beg = (n_pieces * (size_t)ti) / (size_t)n_tasks;
+        const size_t p_end = (n_pieces * (size_t)(ti + 1u)) / (size_t)n_tasks;
+        std::vector<int32_t> local_dst;
+        local_dst.reserve((p_end - p_beg) + 64u);
+        for (size_t pi = p_beg; pi < p_end; ++pi) {
+            if (use_cache) bpe_merge_piece_cached(pieces[pi], local_dst);
+            else           bpe_merge_piece(pieces[pi], local_dst);
+        }
+        task_outs[ti] = std::move(local_dst);
+    });
+
+    size_t total_add = 0u;
+    for (const auto& v : task_outs) total_add += v.size();
+    if (max_tokens == 0u || out.size() + total_add <= max_tokens) {
+        out.reserve(out.size() + total_add);
+        for (const auto& v : task_outs) {
+            out.insert(out.end(), v.begin(), v.end());
+        }
+        return true;
+    }
+    for (const auto& v : task_outs) {
+        const size_t rem = max_tokens - out.size();
+        if (v.size() <= rem) {
+            out.insert(out.end(), v.begin(), v.end());
+        } else {
+            out.insert(out.end(), v.begin(), v.begin() + (ptrdiff_t)rem);
+            return false;
+        }
+    }
+    return false;
+}
+
+bool Qwen4Tokenizer::encode_bounded_impl(std::string_view text, bool allow_special, size_t max_tokens,
+                                         bool allow_parallel, bool use_cache,
+                                         std::vector<int32_t>& out) const {
     if (!loaded_ || text.empty()) return true;
     if (!allow_special) {
-        return encode_ordinary_bounded(text, max_tokens, out);
+        return encode_ordinary_bounded_impl(text, max_tokens, allow_parallel, use_cache, out);
     }
 
     size_t start = 0u;
     size_t p = 0u;
     const size_t n = text.size();
+    const char* raw = text.data();
     while (p < n) {
-        const auto& bucket = specials_by_first_[(uint8_t)text[p]];
+        if (!has_special_first_[(uint8_t)raw[p]]) {
+            ++p;
+            continue;
+        }
+        const auto& bucket = specials_by_first_[(uint8_t)raw[p]];
         int32_t matched_id = -1;
         size_t  matched_len = 0u;
-        if (!bucket.empty()) {
-            for (const auto& se : bucket) {
-                if (p + se.text.size() <= n &&
-                    memcmp(text.data() + p, se.text.data(), se.text.size()) == 0) {
-                    matched_id  = se.id;
-                    matched_len = se.text.size();
-                    break;
-                }
+        for (const auto& se : bucket) {
+            if (p + se.text.size() <= n &&
+                memcmp(raw + p, se.text.data(), se.text.size()) == 0) {
+                matched_id  = se.id;
+                matched_len = se.text.size();
+                break;
             }
         }
         if (matched_id >= 0) {
             if (p > start) {
-                if (!encode_ordinary_bounded(text.substr(start, p - start), max_tokens, out)) return false;
+                if (!encode_ordinary_bounded_impl(text.substr(start, p - start), max_tokens,
+                                                  allow_parallel, use_cache, out)) {
+                    return false;
+                }
+            }
+            if (max_tokens > 0u && out.size() >= max_tokens) {
+                out.resize(max_tokens);
+                return false;
             }
             out.push_back(matched_id);
-            if (max_tokens > 0u && out.size() > max_tokens) return false;
             p += matched_len;
             start = p;
         } else {
@@ -621,9 +1117,25 @@ bool Qwen4Tokenizer::encode_bounded(std::string_view text, bool allow_special, s
         }
     }
     if (start < n) {
-        if (!encode_ordinary_bounded(text.substr(start, n - start), max_tokens, out)) return false;
+        if (!encode_ordinary_bounded_impl(text.substr(start, n - start), max_tokens,
+                                          allow_parallel, use_cache, out)) {
+            return false;
+        }
     }
     return true;
+}
+
+bool Qwen4Tokenizer::encode_bounded(std::string_view text, bool allow_special, size_t max_tokens,
+                                    std::vector<int32_t>& out) const {
+    return encode_bounded_impl(text, allow_special, max_tokens,
+                               /*allow_parallel=*/true, /*use_cache=*/true, out);
+}
+
+bool Qwen4Tokenizer::encode_bounded_single_thread(std::string_view text, bool allow_special,
+                                                  size_t max_tokens,
+                                                  std::vector<int32_t>& out) const {
+    return encode_bounded_impl(text, allow_special, max_tokens,
+                               /*allow_parallel=*/false, /*use_cache=*/false, out);
 }
 
 std::vector<int32_t> Qwen4Tokenizer::encode(std::string_view text, bool allow_special) const {
@@ -631,6 +1143,14 @@ std::vector<int32_t> Qwen4Tokenizer::encode(std::string_view text, bool allow_sp
     if (!loaded_ || text.empty()) return out;
     out.reserve(text.size() / 3u + 8u);
     encode_bounded(text, allow_special, 0u, out);
+    return out;
+}
+
+std::vector<int32_t> Qwen4Tokenizer::encode_single_thread(std::string_view text, bool allow_special) const {
+    std::vector<int32_t> out;
+    if (!loaded_ || text.empty()) return out;
+    out.reserve(text.size() / 3u + 8u);
+    encode_bounded_single_thread(text, allow_special, 0u, out);
     return out;
 }
 
@@ -917,6 +1437,92 @@ RenderedChat Qwen4Tokenizer::apply_chat_template(
     return res;
 }
 
+enum class ParamCloseStatus {
+    NONE = 0,
+    NEED_MORE,
+    CONFIRMED
+};
+
+struct ParamCloseMatch {
+    ParamCloseStatus status    = ParamCloseStatus::NONE;
+    size_t           pos       = std::string::npos;
+    size_t           close_len = 0u;
+};
+
+/* Bounded lookahead after "\n</parameter>" / "\r\n</parameter>" (or bare "</parameter>" at
+ * parameter start): at most 48 ASCII whitespace bytes + 12 bytes for "</tool_call>" = <=60B
+ * trailing lookahead window so streaming stays bounded and deterministic across chunk splits. */
+static constexpr size_t PARAM_CLOSE_MAX_WS_LOOKAHEAD = 48u;
+
+static inline bool is_ascii_ws(char c) {
+    return c == ' ' || c == '\t' || c == '\r' || c == '\n';
+}
+
+static ParamCloseMatch find_param_close(const std::string& buf, bool at_param_start, bool is_eof) {
+    static constexpr std::string_view kSuccParam = "<parameter=";
+    static constexpr std::string_view kSuccFunc  = "</function>";
+    static constexpr std::string_view kSuccTool  = "</tool_call>";
+
+    auto starts_with = [](std::string_view sv, std::string_view pfx) -> bool {
+        return sv.size() >= pfx.size() && sv.compare(0u, pfx.size(), pfx) == 0;
+    };
+    auto is_strict_prefix_of = [](std::string_view sv, std::string_view pfx) -> bool {
+        return sv.size() < pfx.size() && pfx.compare(0u, sv.size(), sv) == 0;
+    };
+
+    size_t search_from = 0u;
+    while (search_from < buf.size()) {
+        size_t pos  = std::string::npos;
+        size_t clen = 0u;
+
+        /* Only allow bare "</parameter>" at offset 0 when NO parameter bytes have been emitted yet
+         * (i.e. genuinely empty parameter `<parameter=k>\n</parameter>`), never after streaming chunks! */
+        if (search_from == 0u && at_param_start && buf.compare(0u, 12u, "</parameter>") == 0) {
+            pos  = 0u;
+            clen = 12u;
+        } else {
+            const size_t p_crlf = buf.find("\r\n</parameter>", search_from);
+            const size_t p_lf   = buf.find("\n</parameter>", search_from);
+            if (p_crlf != std::string::npos && (p_lf == std::string::npos || p_crlf <= p_lf)) {
+                pos  = p_crlf;
+                clen = 14u;
+            } else if (p_lf != std::string::npos) {
+                pos  = p_lf;
+                clen = 13u;
+            } else {
+                break;
+            }
+        }
+
+        const size_t after = pos + clen;
+        size_t ws_end = after;
+        while (ws_end < buf.size() && is_ascii_ws(buf[ws_end])) {
+            ++ws_end;
+        }
+        const size_t ws_len = ws_end - after;
+        const std::string_view rem(buf.data() + ws_end, buf.size() - ws_end);
+
+        if (ws_len <= PARAM_CLOSE_MAX_WS_LOOKAHEAD) {
+            if (starts_with(rem, kSuccParam) || starts_with(rem, kSuccFunc) ||
+                starts_with(rem, kSuccTool)  || (is_eof && rem.empty())) {
+                return ParamCloseMatch{ParamCloseStatus::CONFIRMED, pos, clen};
+            }
+            if (!is_eof &&
+                (rem.empty() ||
+                 is_strict_prefix_of(rem, kSuccParam) ||
+                 is_strict_prefix_of(rem, kSuccFunc)  ||
+                 is_strict_prefix_of(rem, kSuccTool))) {
+                return ParamCloseMatch{ParamCloseStatus::NEED_MORE, pos, clen};
+            }
+        }
+
+        /* Confirmed literal payload text: continue scanning past this candidate. */
+        search_from = pos + clen;
+    }
+
+    return ParamCloseMatch{ParamCloseStatus::NONE, std::string::npos, 0u};
+}
+
 std::string Qwen4Tokenizer::build_completed_turn_visible_key(
     const std::string& visible_prefix_before_gen,
     const std::vector<int32_t>& generated_tokens,
@@ -924,44 +1530,193 @@ std::string Qwen4Tokenizer::build_completed_turn_visible_key(
 {
     if (visible_prefix_before_gen.empty()) return "";
     /* Extract visible content and optional <tool_call>...</tool_call> blocks after </think>,
-     * stopping strictly BEFORE <|im_end|> so turn N+1 evaluates <|im_end|>\n cleanly! */
+     * stopping strictly BEFORE <|im_end|> so turn N+1 evaluates <|im_end|>\n cleanly!
+     * Mirror StreamTextDecoder's parameter-value awareness so literal <think>, </think>,
+     * <tool_call>, </tool_call>, <|im_start|>, or \n</parameter> inside a parameter payload
+     * never corrupts in_think or prematurely closes/invalidates the prefix-cache key. */
+    enum VkTcState {
+        VK_WAIT_FUNC = 0,
+        VK_WAIT_PARAM,
+        VK_IN_PARAM_VAL,
+        VK_WAIT_CLOSE
+    };
+
     bool in_think = thinking_prefilled_open;
     bool in_tc = false;
     bool saw_tc = false;
+    VkTcState vk_state = VK_WAIT_FUNC;
+    bool vk_param_at_start = false;
+    std::string vk_buf;
     std::string lead_body;
     std::string cur_tc_body;
     std::vector<std::string> tc_bodies;
 
+    auto skip_vk_ws = [&]() {
+        size_t i = 0u;
+        while (i < vk_buf.size() && is_ascii_ws(vk_buf[i])) ++i;
+        if (i > 0u) vk_buf.erase(0u, i);
+    };
+
+    auto advance_vk = [&]() -> bool {
+        while (true) {
+            if (vk_state == VK_WAIT_FUNC) {
+                skip_vk_ws();
+                static constexpr std::string_view kFuncPfx = "<function=";
+                if (vk_buf.size() < kFuncPfx.size()) {
+                    return kFuncPfx.compare(0u, vk_buf.size(), vk_buf) == 0;
+                }
+                if (vk_buf.compare(0u, kFuncPfx.size(), kFuncPfx) != 0) return false;
+                const size_t gt = vk_buf.find('>', kFuncPfx.size());
+                if (gt == std::string::npos) {
+                    return vk_buf.find('\n', kFuncPfx.size()) == std::string::npos &&
+                           vk_buf.find('\r', kFuncPfx.size()) == std::string::npos;
+                }
+                if (gt + 1u == vk_buf.size()) return true;
+                size_t gt_len = 0u;
+                if (vk_buf[gt + 1u] == '\n') {
+                    gt_len = 2u;
+                } else if (vk_buf[gt + 1u] == '\r') {
+                    if (gt + 2u == vk_buf.size()) return true;
+                    if (vk_buf[gt + 2u] == '\n') gt_len = 3u;
+                }
+                if (gt_len == 0u) return false;
+                const std::string raw_fn = vk_buf.substr(kFuncPfx.size(), gt - kFuncPfx.size());
+                if (raw_fn.find('\n') != std::string::npos || raw_fn.find('\r') != std::string::npos ||
+                    raw_fn.find('<') != std::string::npos || trim_whitespace(raw_fn).empty()) {
+                    return false;
+                }
+                vk_buf.erase(0u, gt + gt_len);
+                vk_state = VK_WAIT_PARAM;
+                continue;
+            }
+
+            if (vk_state == VK_WAIT_PARAM) {
+                skip_vk_ws();
+                static constexpr std::string_view kParamPfx = "<parameter=";
+                static constexpr std::string_view kFuncEnd  = "</function>";
+                if (vk_buf.size() >= kFuncEnd.size() &&
+                    vk_buf.compare(0u, kFuncEnd.size(), kFuncEnd) == 0) {
+                    vk_buf.erase(0u, kFuncEnd.size());
+                    vk_state = VK_WAIT_CLOSE;
+                    continue;
+                }
+                if (vk_buf.size() < kParamPfx.size()) {
+                    const bool p_ok = (kParamPfx.compare(0u, vk_buf.size(), vk_buf) == 0);
+                    const size_t flen = std::min(vk_buf.size(), kFuncEnd.size());
+                    const bool f_ok = (kFuncEnd.compare(0u, flen, vk_buf, 0u, flen) == 0);
+                    return p_ok || f_ok;
+                }
+                if (vk_buf.compare(0u, kParamPfx.size(), kParamPfx) != 0) return false;
+                const size_t gt = vk_buf.find('>', kParamPfx.size());
+                if (gt == std::string::npos) {
+                    return vk_buf.find('\n', kParamPfx.size()) == std::string::npos &&
+                           vk_buf.find('\r', kParamPfx.size()) == std::string::npos;
+                }
+                if (gt + 1u == vk_buf.size()) return true;
+                size_t gt_len = 0u;
+                if (vk_buf[gt + 1u] == '\n') {
+                    gt_len = 2u;
+                } else if (vk_buf[gt + 1u] == '\r') {
+                    if (gt + 2u == vk_buf.size()) return true;
+                    if (vk_buf[gt + 2u] == '\n') gt_len = 3u;
+                }
+                if (gt_len == 0u) return false;
+                const std::string raw_key = vk_buf.substr(kParamPfx.size(), gt - kParamPfx.size());
+                if (raw_key.find('\n') != std::string::npos || raw_key.find('\r') != std::string::npos ||
+                    raw_key.find('<') != std::string::npos || trim_whitespace(raw_key).empty()) {
+                    return false;
+                }
+                vk_buf.erase(0u, gt + gt_len);
+                vk_param_at_start = true;
+                vk_state = VK_IN_PARAM_VAL;
+                continue;
+            }
+
+            if (vk_state == VK_IN_PARAM_VAL) {
+                const ParamCloseMatch m = find_param_close(vk_buf, vk_param_at_start, /*is_eof=*/false);
+                if (m.status == ParamCloseStatus::CONFIRMED) {
+                    vk_buf.erase(0u, m.pos + m.close_len);
+                    vk_param_at_start = false;
+                    vk_state = VK_WAIT_PARAM;
+                    continue;
+                }
+                if (m.status == ParamCloseStatus::NEED_MORE) {
+                    if (m.pos > 0u) {
+                        vk_buf.erase(0u, m.pos);
+                        vk_param_at_start = false;
+                    }
+                    return true;
+                }
+                constexpr size_t HOLD = 14u;
+                if (vk_buf.size() > HOLD) {
+                    vk_buf.erase(0u, vk_buf.size() - HOLD);
+                    vk_param_at_start = false;
+                }
+                return true;
+            }
+
+            /* VK_WAIT_CLOSE: only optional whitespace is permitted before </tool_call>. */
+            skip_vk_ws();
+            return vk_buf.empty();
+        }
+    };
+
     for (int32_t tid : generated_tokens) {
         if (tid == im_end_id_ || tid == pad_id_) break;
+        if (in_tc) {
+            if (vk_state == VK_IN_PARAM_VAL) {
+                /* Inside an open parameter value: all non-EOS tokens (including literal
+                 * <think>, </think>, <tool_call>, </tool_call>, <|im_start|>) are payload text. */
+                const std::string piece = decode_token_bytes(tid);
+                cur_tc_body += piece;
+                vk_buf += piece;
+                if (!advance_vk()) return "";
+                continue;
+            }
+            if (tid == think_open_id_ || tid == think_close_id_ || tid == tool_call_open_id_) {
+                return "";
+            }
+            if (tid == tool_call_close_id_) {
+                if (vk_state != VK_WAIT_CLOSE || !trim_whitespace(vk_buf).empty()) {
+                    return "";
+                }
+                in_tc = false;
+                vk_buf.clear();
+                /* Strip single leading \r\n or \n matching P:"<tool_call>\n" + D:body */
+                if (cur_tc_body.size() >= 2u && cur_tc_body[0] == '\r' && cur_tc_body[1] == '\n') {
+                    cur_tc_body.erase(0, 2u);
+                } else if (!cur_tc_body.empty() && cur_tc_body[0] == '\n') {
+                    cur_tc_body.erase(0, 1u);
+                } else {
+                    return "";
+                }
+                tc_bodies.push_back(std::move(cur_tc_body));
+                cur_tc_body.clear();
+                continue;
+            }
+            if (is_special_token(tid)) return "";
+            const std::string piece = decode_token_bytes(tid);
+            cur_tc_body += piece;
+            vk_buf += piece;
+            if (!advance_vk()) return "";
+            continue;
+        }
         if (tid == think_open_id_)  { in_think = true;  continue; }
         if (tid == think_close_id_) { in_think = false; continue; }
         if (in_think) continue;
         if (tid == tool_call_open_id_) {
-            if (in_tc) return "";
             in_tc = true;
             saw_tc = true;
+            vk_state = VK_WAIT_FUNC;
+            vk_param_at_start = false;
+            vk_buf.clear();
             cur_tc_body.clear();
             continue;
         }
         if (tid == tool_call_close_id_) {
-            if (!in_tc) return "";
-            in_tc = false;
-            /* Strip single leading \r\n or \n matching P:"<tool_call>\n" + D:body */
-            if (cur_tc_body.size() >= 2u && cur_tc_body[0] == '\r' && cur_tc_body[1] == '\n') {
-                cur_tc_body.erase(0, 2u);
-            } else if (!cur_tc_body.empty() && cur_tc_body[0] == '\n') {
-                cur_tc_body.erase(0, 1u);
-            } else {
-                return "";
-            }
-            tc_bodies.push_back(std::move(cur_tc_body));
-            cur_tc_body.clear();
-            continue;
+            return "";
         }
-        if (in_tc) {
-            cur_tc_body += decode_token_bytes(tid);
-        } else if (saw_tc) {
+        if (saw_tc) {
             /* Unexpected trailing text after </tool_call> (ignore pure whitespace only if none) */
             std::string piece = decode_token_bytes(tid);
             if (!trim_whitespace(piece).empty()) return "";
@@ -1203,28 +1958,7 @@ std::string StreamTextDecoder::decode_typed_param_json(const std::string& raw, c
     return jv.to_json(false);
 }
 
-static size_t find_param_close(const std::string& buf, bool at_param_start, size_t& close_len) {
-    /* Only allow bare "</parameter>" at offset 0 when NO parameter bytes have been emitted yet
-     * (i.e. genuinely empty parameter `<parameter=k>\n</parameter>`), never after streaming chunks! */
-    if (at_param_start && buf.compare(0, 12u, "</parameter>") == 0) {
-        close_len = 12u;
-        return 0u;
-    }
-    const size_t p_crlf = buf.find("\r\n</parameter>");
-    const size_t p_lf   = buf.find("\n</parameter>");
-    if (p_crlf != std::string::npos && (p_lf == std::string::npos || p_crlf <= p_lf)) {
-        close_len = 14u;
-        return p_crlf;
-    }
-    if (p_lf != std::string::npos) {
-        close_len = 13u;
-        return p_lf;
-    }
-    close_len = 0u;
-    return std::string::npos;
-}
-
-void StreamTextDecoder::advance_tool_parser(Delta& d, bool closing_tag) {
+void StreamTextDecoder::advance_tool_parser(Delta& d, bool closing_tag, bool is_eof) {
     auto emit_arg_delta = [&](const std::string& frag) {
         if (frag.empty()) return;
         tc_cur_args_json_ += frag;
@@ -1399,23 +2133,35 @@ void StreamTextDecoder::advance_tool_parser(Delta& d, bool closing_tag) {
         }
 
         if (tc_state_ == TC_STREAM_STRING_VAL) {
-            size_t clen = 0u;
-            size_t pos = find_param_close(tc_buf_, tc_param_at_start_, clen);
-            if (pos != std::string::npos) {
-                emit_arg_delta(json_escape_inner(std::string_view(tc_buf_.data(), pos)) + "\"");
-                tc_buf_.erase(0, pos + clen);
+            const ParamCloseMatch m = find_param_close(tc_buf_, tc_param_at_start_, is_eof || closing_tag);
+            if (m.status == ParamCloseStatus::CONFIRMED) {
+                emit_arg_delta(json_escape_inner(std::string_view(tc_buf_.data(), m.pos)) + "\"");
+                tc_buf_.erase(0u, m.pos + m.close_len);
                 tc_param_at_start_ = false;
                 tc_state_ = TC_WAIT_PARAM;
                 continue;
             }
+            if (m.status == ParamCloseStatus::NEED_MORE) {
+                /* Everything strictly before the held candidate close is guaranteed literal payload. */
+                if (!closing_tag && !is_eof && m.pos > 0u) {
+                    size_t emit_n = m.pos;
+                    while (emit_n > 0u && (((uint8_t)tc_buf_[emit_n] & 0xC0u) == 0x80u)) --emit_n;
+                    if (emit_n > 0u) {
+                        emit_arg_delta(json_escape_inner(std::string_view(tc_buf_.data(), emit_n)));
+                        tc_buf_.erase(0u, emit_n);
+                        tc_param_at_start_ = false;
+                    }
+                }
+                break;
+            }
             /* Stream all bytes safely ahead of the 14-byte "\r\n</parameter>" holdback window! */
             constexpr size_t HOLD = 14u;
-            if (!closing_tag && tc_buf_.size() > HOLD) {
+            if (!closing_tag && !is_eof && tc_buf_.size() > HOLD) {
                 size_t emit_n = tc_buf_.size() - HOLD;
                 while (emit_n > 0u && (((uint8_t)tc_buf_[emit_n] & 0xC0u) == 0x80u)) --emit_n;
                 if (emit_n > 0u) {
                     emit_arg_delta(json_escape_inner(std::string_view(tc_buf_.data(), emit_n)));
-                    tc_buf_.erase(0, emit_n);
+                    tc_buf_.erase(0u, emit_n);
                     tc_param_at_start_ = false;
                 }
             }
@@ -1423,11 +2169,10 @@ void StreamTextDecoder::advance_tool_parser(Delta& d, bool closing_tag) {
         }
 
         if (tc_state_ == TC_BUFFER_TYPED_VAL) {
-            size_t clen = 0u;
-            size_t pos = find_param_close(tc_buf_, tc_param_at_start_, clen);
-            if (pos != std::string::npos) {
-                std::string raw_val = tc_buf_.substr(0, pos);
-                tc_buf_.erase(0, pos + clen);
+            const ParamCloseMatch m = find_param_close(tc_buf_, tc_param_at_start_, is_eof || closing_tag);
+            if (m.status == ParamCloseStatus::CONFIRMED) {
+                std::string raw_val = tc_buf_.substr(0u, m.pos);
+                tc_buf_.erase(0u, m.pos + m.close_len);
                 emit_arg_delta(decode_typed_param_json(raw_val, tc_cur_param_type_));
                 tc_param_at_start_ = false;
                 tc_state_ = TC_WAIT_PARAM;
@@ -1472,6 +2217,25 @@ void StreamTextDecoder::advance_tool_parser(Delta& d, bool closing_tag) {
 StreamTextDecoder::Delta StreamTextDecoder::push_token(int32_t token_id) {
     Delta d{};
     if (!tok_) return d;
+
+    /* Inside an open XML parameter value, treat every non-EOS token — including literal
+     * <think>, </think>, <tool_call>, </tool_call>, <|im_start|>, etc. — as raw parameter
+     * payload bytes rather than aborting, toggling in_think_, or prematurely closing the call.
+     * Only true EOS (<|im_end|> / <|endoftext|>) or a confirmed </parameter> -> </function> ->
+     * </tool_call> sequence exits the tool call. */
+    if (parse_tool_calls_ && in_param_value()) {
+        if (token_id == tok_->eos_id() || token_id == tok_->im_end_id() || token_id == tok_->pad_id()) {
+            tc_error_ = "Unexpected EOS token inside an open tool call";
+            return d;
+        }
+        utf8_buf_ += tok_->decode_token_bytes(token_id);
+        std::string valid_str = extract_valid_utf8(utf8_buf_, false);
+        if (valid_str.empty()) return d;
+        tc_buf_ += valid_str;
+        tc_raw_body_ += valid_str;
+        advance_tool_parser(d, /*closing_tag=*/false, /*is_eof=*/false);
+        return d;
+    }
 
     if (split_think_) {
         if (token_id == tok_->think_open_id()) {
@@ -1596,7 +2360,7 @@ StreamTextDecoder::Delta StreamTextDecoder::finish() {
         }
     }
     if (parse_tool_calls_ && tc_state_ != TC_OUTSIDE) {
-        advance_tool_parser(d, false);
+        advance_tool_parser(d, /*closing_tag=*/false, /*is_eof=*/true);
         /* Generation ended before </tool_call>: fail explicitly rather than emitting a half-closed call! */
         if (tc_error_.empty()) {
             tc_error_ = "Generation ended inside an incomplete tool call";

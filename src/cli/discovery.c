@@ -928,6 +928,10 @@ int sparkles_parse_snapshot_json(const char *json, size_t len, bool is_stats,
     /* ---- Speculative & mixed-batch counters ---- */
     out->spec_dflash2_steps =
         (uint64_t)json_get_i64(root, "spec_dflash2_steps", 0);
+    out->spec_solo_mtp_steps =
+        (uint64_t)json_get_i64(root, "spec_solo_mtp_steps", 0);
+    out->spec_suffix_steps =
+        (uint64_t)json_get_i64(root, "spec_suffix_steps", 0);
     out->spec_batch_mtp_steps =
         (uint64_t)json_get_i64(root, "spec_batch_mtp_steps", 0);
     out->spec_batch_mtp_k1_steps =

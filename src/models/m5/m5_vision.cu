@@ -1942,6 +1942,12 @@ M5VisionModule* m5_vision_create(const char* model_dir,
     const uint32_t merged_in = vis->spatial_merge * vis->spatial_merge * vis->vis_H;
     const StTensorInfo* pn = reader.find_vision("multi_modal_projector.norm.weight");
     if (!pn) pn = reader.find_vision("multi_modal_projector.pre_mm_projector_norm.weight");
+    if (pn && pn->numel() != vis->vis_H) {
+        std::fprintf(stderr,
+                     "[m5_vision] invalid projector norm %s: expected %u elements, got %zu\n",
+                     pn->name.c_str(), vis->vis_H, pn->numel());
+        ok = false;
+    }
     ok = ok &&
          plan.queue_bf16_1d(vis, pn, vis->proj_norm_w) &&
          plan.queue_linear_any(vis, reader,

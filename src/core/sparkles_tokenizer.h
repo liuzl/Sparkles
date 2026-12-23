@@ -15,6 +15,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -57,6 +58,7 @@ struct ChatTemplateOptions {
     std::string reasoning_effort;             /* e.g. "", "xhigh", "high", "low", "off" */
     bool        preserve_thinking     = true;
     std::vector<std::string> tools_json;      /* Normalized tool specs serialized as JSON */
+    std::string response_format_json_schema;  /* Canonical JSON schema string for structured outputs, empty for text */
 };
 
 struct ProtocolBoundary {
@@ -206,6 +208,15 @@ public:
     /* Factory for the model's streaming UTF-8 / reasoning / tool-call / stop-sequence decoder. */
     virtual std::unique_ptr<SparklesStreamDecoder> create_stream_decoder(
         const StreamDecoderOptions& opts) const = 0;
+
+    /* Thread-safe lazy cache slot for compressed VocabTrieIndex (populated by json_schema_grammar).
+     * Zero memory / link overhead for standalone engine binaries that never use constrained decoding. */
+    std::mutex& vocab_trie_cache_mutex() const { return vocab_trie_mu_; }
+    std::shared_ptr<const void>& vocab_trie_cache_slot() const { return vocab_trie_cache_; }
+
+private:
+    mutable std::mutex                  vocab_trie_mu_;
+    mutable std::shared_ptr<const void> vocab_trie_cache_;
 };
 
 } /* namespace sparkles */

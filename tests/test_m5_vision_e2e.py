@@ -2,13 +2,13 @@
 """
 End-to-End Multimodal Vision Serving Certification Suite for Mistral 5 (`build/sparkles_server --arch m5`).
 
-Zero external dependencies (pure Python stdlib: struct + zlib PNG encoder).
+Zero external dependencies (Python stdlib and a checked-in OCR fixture).
 Tests live `build/sparkles_server --arch m5` in both BF16 ViT and `--vision-fp8` (MXFP8) modes:
   1. /health verification: vision_enabled == True, vision_fp8 matches mode,
      lazy_graph_captures == 0, 0 < gpu_allocated_gb <= 112.0.
   2. Multimodal POST /v1/chat/completions (non-streaming) with base64 PNG images:
      - Solid RED 224x224, solid BLUE 224x224, high-contrast checkerboard 280x280,
-       RED circle on BLUE background 280x280, and 1024x1024 split-color image.
+       RED circle on BLUE background 280x280, a printed label, and 1024x1024 split-color image.
   3. Multimodal POST /v1/chat/completions (streaming SSE):
      - Validates SSE content deltas, [DONE] terminator, usage accounting, zero leaked
        Mistral/Tekken structural markers, and visual accuracy.
@@ -421,7 +421,7 @@ def run_phase(
             flush=True,
         )
 
-        # 2. Non-streaming multimodal /v1/chat/completions (solid RED, solid BLUE, checkerboard, shape)
+        # 2. Non-streaming multimodal /v1/chat/completions (colors, shapes, text)
         color_q = "What is the single dominant color in this image? Reply with just the color word."
         red_resp, _ = http_post_json(
             f"{base}/v1/chat/completions", make_mm_payload(imgs["red_224"], color_q, max_tokens=512)
@@ -474,9 +474,17 @@ def run_phase(
             k in sh_low for k in ("circle", "dot", "round", "disc", "disk", "ball", "sphere")
         ), f"Unexpected red-circle-on-blue description: {shape_txt!r}"
 
+        ocr_resp, _ = http_post_json(
+            f"{base}/v1/chat/completions",
+            make_mm_payload(imgs["ocr_label"], "Transcribe the printed label exactly. Reply with only the text."),
+        )
+        ocr_txt = (ocr_resp["choices"][0]["message"].get("content") or "").strip()
+        assert_no_structural_leak(ocr_txt, "ocr_label")
+        assert " ".join(ocr_txt.split()).upper() == "ORBIT 73", f"Unexpected label transcription: {ocr_txt!r}"
+
         print(
             f"  [PASS] Non-streaming accuracy: red={red_txt!r} | blue={blue_txt!r} | "
-            f"checker={chk_txt!r} | shape={shape_txt!r}",
+            f"checker={chk_txt!r} | shape={shape_txt!r} | label={ocr_txt!r}",
             flush=True,
         )
 
@@ -585,6 +593,7 @@ def run_phase(
             "green_224": green_txt,
             "checker_280": chk_txt,
             "circle_280": shape_txt,
+            "ocr_label": ocr_txt,
             "split_512": sse_512["content"],
             "split_1024": cold_1024["content"],
         }
@@ -631,11 +640,12 @@ def main() -> int:
         "green_224": make_solid_png(224, 224, (25, 215, 40)),
         "checker_280": make_checkerboard_png(280, 280, cell=35),
         "circle_280": make_red_circle_on_blue_png(280, 280),
+        "ocr_label": (Path(__file__).with_name("fixtures") / "m5-ocr-label.png").read_bytes(),
         "split_512": make_split_color_png(512, 512),
         "split_1024": make_split_color_png(1024, 1024),
     }
     print(
-        "[setup] Generated synthetic PNG fixtures (zero external deps): "
+        "[setup] Prepared PNG fixtures (zero external deps): "
         + ", ".join(f"{k}={len(v)}B" for k, v in imgs.items()),
         flush=True,
     )

@@ -35,8 +35,10 @@ static constexpr uint32_t M5_N_EXP              = 512u;
 static constexpr uint32_t M5_TOP_K              = 10u;
 static constexpr uint32_t M5_VOCAB_SIZE         = 262144u; /* Tekken n4-v6 */
 static constexpr uint32_t M5_KV_PAGE_TOKENS     = 16u;
-static constexpr uint32_t M5_MTP_MAX_DEPTH      = 7u;      /* Max B==1 speculative draft depth (width <= 8) */
-static constexpr uint32_t M5_MTP_BATCH_MAX_DEPTH = 3u;     /* Max B>=2 batched speculative draft depth (width <= 4) */
+static constexpr uint32_t M5_MTP_MAX_DEPTH       = 7u;      /* Max B==1 MTP speculative draft depth (width <= 8) */
+static constexpr uint32_t M5_MTP_BATCH_MAX_DEPTH = 3u;      /* Max B>=2 batched speculative draft depth (width <= 4) */
+static constexpr uint32_t M5_SUFFIX_BIGJUMP_MAX_K = 32u;    /* Wave 21A: Max B==1 linear Q2-greedy suffix big-jump verify width (K in {16, 32}) */
+static constexpr uint32_t M5_GDP_CKPT_MAX_SLOTS   = 8u;     /* 3 base + 5 demand-paged deep slots (stride 1/2/4 for K<=8/16/32) */
 
 static constexpr float M5_RMS_EPS               = 1.0e-5f;
 static constexpr float M5_GDP_L2_EPS            = 1.0e-6f;
@@ -494,6 +496,7 @@ struct M5LogprobStep {
 bool m5_engine_get_last_logits(M5Engine* eng, uint32_t sess, float* host_out_vocab);
 bool m5_engine_get_logits_fp32(M5Engine* eng, uint32_t sess, float* host_out_vocab);
 void m5_engine_set_debug_layers(M5Engine* eng, bool enabled);
+bool m5_engine_set_slot_vocab_mask(M5Engine* eng, uint32_t sess, const uint32_t* mask_words, uint32_t num_words);
 
 /* Diagnostic / oracle verification: prefill tokens[0..T-1] on slot 0 and dump FP32 logits
  * [num_eval, vocab_size] at eval_positions[0..num_eval-1], optionally emitting per-layer

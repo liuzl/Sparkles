@@ -115,11 +115,17 @@ public:
 
     std::vector<HealthField> extra_health_fields() const override {
         std::vector<HealthField> fields;
-        fields.reserve(18u);
+        fields.reserve(24u);
         fields.push_back(HealthField::make_bool("kv_fp8", qwen4_engine_is_kv_fp8(eng_)));
         fields.push_back(HealthField::make_bool("kv_nvfp4", qwen4_engine_is_kv_nvfp4(eng_)));
         fields.push_back(HealthField::make_bool("ple_disk", qwen4_engine_is_ple_disk(eng_)));
+        fields.push_back(HealthField::make_u64("ple_fmt", (uint64_t)qwen4_engine_ple_fmt(eng_)));
+        fields.push_back(HealthField::make_bool("moe_int3", qwen4_engine_has_moe_int3(eng_)));
+        fields.push_back(HealthField::make_bool("moe_int3_down", qwen4_engine_has_moe_int3_down(eng_)));
+        fields.push_back(HealthField::make_bool("dense_rht_nvfp4", qwen4_engine_has_dense_rht(eng_)));
         fields.push_back(HealthField::make_bool("dflash2", qwen4_engine_has_dflash2(eng_)));
+        fields.push_back(HealthField::make_bool("dspark16", qwen4_engine_has_dspark16(eng_)));
+        fields.push_back(HealthField::make_bool("lm_head_pca32", qwen4_engine_has_lm_head_pca32(eng_)));
         fields.push_back(HealthField::make_bool("dflash2_nvfp4", qwen4_engine_has_dflash2_nvfp4(eng_)));
         fields.push_back(HealthField::make_bool("dflash2_tree", qwen4_engine_has_dflash2_tree(eng_)));
         fields.push_back(HealthField::make_bool("batch_dflash2", qwen4_engine_has_batch_dflash2(eng_)));
@@ -319,6 +325,12 @@ public:
         return qwen4_engine_decode_slots(eng_, B, slot_ids, input_tokens, sampling_params, next_tokens_out) && qwen4_engine_ple_step_ok(eng_);
     }
 
+    bool set_slot_vocab_mask(uint32_t sess,
+                             const uint32_t* mask_words,
+                             uint32_t num_words) override {
+        return qwen4_engine_set_slot_vocab_mask(eng_, sess, mask_words, num_words);
+    }
+
     uint32_t mtp_slot_pos(uint32_t sess) const override {
         return qwen4_engine_mtp_slot_pos(eng_, sess);
     }
@@ -431,6 +443,18 @@ public:
         qwen4_engine_set_slot_steering(eng_, sess, vector_id, proj_scale, add_scale, active, prefill_active);
     }
 
+    bool needs_think_phase_truncation() const override {
+        return qwen4_engine_think_topk_mode(eng_) > 0;
+    }
+
+    void set_decode_think_phase(bool in_think, int32_t spec_stop_token_id) override {
+        qwen4_engine_set_decode_think_phase(eng_, in_think, spec_stop_token_id);
+    }
+
+    bool rewind_slot_to_pos(uint32_t sess, uint32_t target_pos) override {
+        return qwen4_engine_rewind_slot_to_pos(eng_, sess, target_pos);
+    }
+
 private:
     static bool build_vision_spans(const ImageSpanPayload* images,
                                    uint32_t num_images,
@@ -478,10 +502,10 @@ private:
             caps_.eos_token_ids.push_back(c.eos_token_id_1);
         }
         caps_.has_speculation      = qwen4_engine_has_speculation(eng_);
-        caps_.has_block_spec       = qwen4_engine_has_dflash2(eng_);
+        caps_.has_block_spec       = qwen4_engine_has_dflash2(eng_) || qwen4_engine_has_dspark16(eng_);
         caps_.has_batch_block_spec = qwen4_engine_has_batch_dflash2(eng_);
         caps_.batch_block_spec_cap = qwen4_engine_batch_dflash2_cap(eng_);
-        caps_.max_block_spec_emit  = 24u; /* Slot-0 3-step chained DFlash2 / suffix burst up to DFLASH2_MAX_TREE (24) */
+        caps_.max_block_spec_emit  = qwen4_engine_max_block_spec_emit(eng_); /* Slot-0 3-step chained DFlash2 / Suffix-64 burst up to DFLASH2_MAX_TREE (32) */
         caps_.has_mtp              = qwen4_engine_has_mtp(eng_);
         caps_.has_batch_mtp        = qwen4_engine_has_batch_mtp(eng_);
         caps_.batch_mtp_cap        = qwen4_engine_batch_mtp_cap(eng_);
@@ -492,6 +516,7 @@ private:
         caps_.image_token_id       = caps_.has_vision ? 248056 : -1;
         caps_.vision_spatial_merge = 2u;
         caps_.has_prompt_logprobs  = true;
+        caps_.has_vocab_mask       = true;
     }
 
     Qwen4Engine*        eng_         = nullptr;
@@ -525,12 +550,90 @@ static std::string parent_dir_of(const std::string& path) {
     return path.substr(0u, slash);
 }
 
+static bool env_flag_enabled(const char* name, bool default_val) {
+    const char* v = std::getenv(name);
+    if (!v || !*v) return default_val;
+    if (v[0] == '0' && v[1] == '\0') return false;
+    if (strcmp(v, "false") == 0 || strcmp(v, "off") == 0) return false;
+    return true;
+}
+
+static std::string discover_ple_q4_file(const std::string& model_path) {
+    if (!model_path.empty()) {
+        const std::string cand = parent_dir_of(model_path) + "/qwen4_ple_q4.bin";
+        if (path_is_file(cand)) return cand;
+    }
+    if (path_is_file("models/qwen4_ple_q4.bin")) return "models/qwen4_ple_q4.bin";
+    return {};
+}
+
 static std::string discover_ple_fp8_file(const std::string& model_path) {
     if (!model_path.empty()) {
         const std::string cand = parent_dir_of(model_path) + "/qwen4_ple_fp8.bin";
         if (path_is_file(cand)) return cand;
     }
     if (path_is_file("models/qwen4_ple_fp8.bin")) return "models/qwen4_ple_fp8.bin";
+    return {};
+}
+
+static std::string discover_moe_int3_file(const std::string& model_path) {
+    if (!model_path.empty()) {
+        const std::string cand = parent_dir_of(model_path) + "/qwen4_moe_int3_gu.bin";
+        if (path_is_file(cand)) return cand;
+    }
+    if (path_is_file("models/qwen4_moe_int3_gu.bin")) return "models/qwen4_moe_int3_gu.bin";
+    return {};
+}
+
+static std::string discover_moe_int3_down_file(const std::string& model_path) {
+    if (!model_path.empty()) {
+        const std::string cand = parent_dir_of(model_path) + "/qwen4_moe_int3_down.bin";
+        if (path_is_file(cand)) return cand;
+    }
+    if (path_is_file("models/qwen4_moe_int3_down.bin")) return "models/qwen4_moe_int3_down.bin";
+    return {};
+}
+
+static std::string discover_dense_rht_file(const std::string& model_path) {
+    if (!model_path.empty()) {
+        const std::string cand = parent_dir_of(model_path) + "/qwen4_dense_rht_nvfp4.bin";
+        if (path_is_file(cand)) return cand;
+    }
+    if (path_is_file("models/qwen4_dense_rht_nvfp4.bin")) return "models/qwen4_dense_rht_nvfp4.bin";
+    return {};
+}
+
+static std::string discover_lm_pca32_file(const std::string& model_path) {
+    if (!model_path.empty()) {
+        const std::string cand = parent_dir_of(model_path) + "/qwen4_lm_pca32.bin";
+        if (path_is_file(cand)) return cand;
+    }
+    if (path_is_file("models/qwen4_lm_pca32.bin")) return "models/qwen4_lm_pca32.bin";
+    return {};
+}
+
+static bool dir_is_dspark16(const std::string& d) {
+    if (!path_is_dir(d)) return false;
+    std::ifstream f(d + "/config.json", std::ios::binary);
+    if (!f.is_open()) return false;
+    char buf[8192];
+    f.read(buf, sizeof(buf) - 1);
+    buf[f.gcount()] = '\0';
+    return (strstr(buf, "aldrise_q4_dspark16") != nullptr) ||
+           (strstr(buf, "aldrise_q4_dspark24") != nullptr);
+}
+
+static std::string discover_dspark16_dir(const std::string& model_path) {
+    auto ok_dir = [](const std::string& d) -> bool {
+        return path_is_dir(d) && path_is_file(d + "/config.json") && dir_is_dspark16(d);
+    };
+    if (!model_path.empty()) {
+        const std::string p1 = parent_dir_of(model_path) + "/Qwen4-35B-A3B-DSpark16";
+        if (ok_dir(p1)) return p1;
+        const std::string p2 = parent_dir_of(parent_dir_of(model_path)) + "/Qwen4-35B-A3B-DSpark16";
+        if (ok_dir(p2)) return p2;
+    }
+    if (ok_dir("models/Qwen4-35B-A3B-DSpark16")) return "models/Qwen4-35B-A3B-DSpark16";
     return {};
 }
 
@@ -599,6 +702,10 @@ static bool parse_qwen4_backend_args(const CommonLoadOptions& common,
     bool no_mtp_tier               = false;
     bool no_dflash2        = false;
     bool no_ple_fp8        = false;
+    bool no_ple_q4         = false;
+    bool no_moe_int3       = false;
+    bool no_moe_int3_down  = false;
+    bool no_dense_rht      = false;
     bool no_vision         = false;
     bool suffix_explicit   = false;
     for (size_t i = 0u; i < args.size(); ++i) {
@@ -615,10 +722,41 @@ static bool parse_qwen4_backend_args(const CommonLoadOptions& common,
         std::string v;
         if (a == "--ple-dir") {
             if (!need(a, out.ple_dir)) return false;
-        } else if (a == "--ple-fp8-file") {
+        } else if (a == "--ple-fp8-file" || a == "--ple-file") {
             if (!need(a, out.opts.ple_fp8_file)) return false;
             out.opts.ple_fp8 = true;
             no_ple_fp8 = false;
+        } else if (a == "--ple-q4-file") {
+            if (!need(a, out.opts.ple_q4_file)) return false;
+            out.opts.ple_fp8 = true;
+            no_ple_fp8 = false;
+            no_ple_q4  = false;
+        } else if (a == "--no-ple-q4") {
+            out.opts.ple_q4_file.clear();
+            no_ple_q4 = true;
+        } else if (a == "--moe-int3-file") {
+            if (!need(a, out.opts.moe_int3_file)) return false;
+            no_moe_int3 = false;
+        } else if (a == "--no-moe-int3") {
+            out.opts.moe_int3_file.clear();
+            no_moe_int3 = true;
+        } else if (a == "--moe-int3-down-file") {
+            if (!need(a, out.opts.moe_int3_down_file)) return false;
+            no_moe_int3_down = false;
+        } else if (a == "--no-moe-int3-down") {
+            out.opts.moe_int3_down_file.clear();
+            no_moe_int3_down = true;
+        } else if (a == "--dense-rht-file") {
+            if (!need(a, out.opts.dense_rht_file)) return false;
+            no_dense_rht = false;
+        } else if (a == "--no-dense-rht") {
+            out.opts.dense_rht_file.clear();
+            no_dense_rht = true;
+        } else if (a == "--lm-pca32-file") {
+            if (!need(a, out.opts.lm_pca32_file)) return false;
+        } else if (a == "--think-topk-mode") {
+            if (!need(a, v)) return false;
+            out.opts.think_topk_mode = (int)strtol(v.c_str(), nullptr, 10);
         } else if (a == "--ple-fp8") {
             out.opts.ple_fp8 = true;
             no_ple_fp8 = false;
@@ -686,11 +824,15 @@ static bool parse_qwen4_backend_args(const CommonLoadOptions& common,
             out.opts.batch_mtp_cap = (cap == 0u) ? 0u : std::max(2u, std::min(32u, cap));
         } else if (a == "--no-mtp-tier") {
             no_mtp_tier = true;
-        } else if (a == "--dflash2") {
+        } else if (a == "--dflash2" || a == "--dflash2-dir") {
             if (!need(a, out.opts.dflash2_dir)) return false;
+            no_dflash2 = false;
+        } else if (a == "--dspark16-dir") {
+            if (!need(a, out.opts.dspark16_dir)) return false;
             no_dflash2 = false;
         } else if (a == "--no-dflash2") {
             out.opts.dflash2_dir.clear();
+            out.opts.dspark16_dir.clear();
             no_dflash2 = true;
         } else if (a == "--dflash2-nvfp4") {
             out.opts.dflash2_nvfp4 = true;
@@ -743,16 +885,52 @@ static bool parse_qwen4_backend_args(const CommonLoadOptions& common,
         }
     }
 
-    /* Auto-discover companion PLE FP8, DFlash2 & Vision assets next to --model unless opted out */
-    if (!no_ple_fp8 && out.opts.ple_fp8_file.empty() && out.ple_dir.empty()) {
-        const std::string ple_fp8 = discover_ple_fp8_file(common.model_path);
-        if (!ple_fp8.empty()) {
-            out.opts.ple_fp8_file = ple_fp8;
-            out.opts.ple_fp8 = true;
+    /* Auto-discover companion PLE FP8/Q4, MoE INT3, PCA-32, DSpark-16/DFlash2 & Vision assets.
+     * Prefer exact FP8 PLE by default so MOEI3GU1 (L2..L38) does not compound with 4-bit PLE
+     * quantization noise on long greedy <think> rollouts or B=4 DFlash2 acceptance.
+     * PLEQ4LM1 remains opt-in via --ple-q4-file or SPARKLES_PLE_Q4=1 (and automatic fallback
+     * when qwen4_ple_fp8.bin is absent). */
+    if (!no_ple_fp8 && out.opts.ple_fp8_file.empty() && out.opts.ple_q4_file.empty() && out.ple_dir.empty()) {
+        if (!out.opts.ple_disk && !no_ple_q4 && env_flag_enabled("SPARKLES_PLE_Q4", false)) {
+            const std::string ple_q4 = discover_ple_q4_file(common.model_path);
+            if (!ple_q4.empty()) {
+                out.opts.ple_q4_file = ple_q4;
+                out.opts.ple_fp8 = true;
+            }
+        }
+        if (out.opts.ple_q4_file.empty()) {
+            const std::string ple_fp8 = discover_ple_fp8_file(common.model_path);
+            if (!ple_fp8.empty()) {
+                out.opts.ple_fp8_file = ple_fp8;
+                out.opts.ple_fp8 = true;
+            } else if (!out.opts.ple_disk && !no_ple_q4) {
+                const std::string ple_q4 = discover_ple_q4_file(common.model_path);
+                if (!ple_q4.empty()) {
+                    out.opts.ple_q4_file = ple_q4;
+                    out.opts.ple_fp8 = true;
+                }
+            }
         }
     }
-    if (!no_dflash2 && out.opts.dflash2_dir.empty()) {
-        out.opts.dflash2_dir = discover_dflash2_dir(common.model_path);
+    if (!no_moe_int3 && out.opts.moe_int3_file.empty() && env_flag_enabled("SPARKLES_MOE_INT3", true)) {
+        out.opts.moe_int3_file = discover_moe_int3_file(common.model_path);
+    }
+    if (!no_moe_int3_down && out.opts.moe_int3_down_file.empty() && env_flag_enabled("SPARKLES_MOE_INT3_DOWN", true)) {
+        out.opts.moe_int3_down_file = discover_moe_int3_down_file(common.model_path);
+    }
+    if (!no_dense_rht && out.opts.dense_rht_file.empty() && env_flag_enabled("SPARKLES_DENSE_RHT", true)) {
+        out.opts.dense_rht_file = discover_dense_rht_file(common.model_path);
+    }
+    if (out.opts.lm_pca32_file.empty() && env_flag_enabled("SPARKLES_LM_HEAD_PCA32", false)) {
+        out.opts.lm_pca32_file = discover_lm_pca32_file(common.model_path);
+    }
+    if (!no_dflash2 && out.opts.dflash2_dir.empty() && out.opts.dspark16_dir.empty()) {
+        if (env_flag_enabled("SPARKLES_DSPARK16", false)) {
+            out.opts.dspark16_dir = discover_dspark16_dir(common.model_path);
+        }
+        if (out.opts.dspark16_dir.empty()) {
+            out.opts.dflash2_dir = discover_dflash2_dir(common.model_path);
+        }
     }
     if (!no_vision && out.opts.vision_weights_path.empty()) {
         out.opts.vision_weights_path = discover_vision_weights_file(common.model_path);
@@ -761,7 +939,9 @@ static bool parse_qwen4_backend_args(const CommonLoadOptions& common,
         out.opts.suffix_spec = false;
     }
 
-    if (!out.opts.dflash2_dir.empty() && !df_quant_explicit) {
+    const bool has_dspark16_cfg = !out.opts.dspark16_dir.empty() ||
+                                  (!out.opts.dflash2_dir.empty() && dir_is_dspark16(out.opts.dflash2_dir));
+    if ((!out.opts.dflash2_dir.empty() || !out.opts.dspark16_dir.empty()) && !df_quant_explicit) {
         out.opts.dflash2_nvfp4 = true;
     }
     if (out.opts.mtp_adaptive && !mtp_explicit && !no_mtp_tier) {
@@ -771,11 +951,15 @@ static bool parse_qwen4_backend_args(const CommonLoadOptions& common,
         out.opts.draft_vocab = 65536u;
         if (!draft_vocab_auto_explicit) out.opts.draft_vocab_auto = true;
     }
-    /* Automatic DFlash2 (B=1..4) -> Batched MTP-1 (B=5..32) speculative tiering:
-     * When DFlash2 is active with max_batch >= 5 (and neither --mtp nor --no-mtp-tier was passed),
-     * enable built-in MTP-1 automatically so B=5..32 waves accelerate seamlessly! */
-    if (!out.opts.dflash2_dir.empty() && !mtp_explicit && !out.opts.mtp_adaptive && !no_mtp_tier && out.opts.max_batch >= 5u) {
-        out.opts.mtp_depth = 1u;
+    /* Automatic speculative tiering:
+     *  - DSpark-16 (c1) -> Batched MTP-1 for B >= 2
+     *  - DFlash2 (B=1..4) -> Batched MTP-1 for B >= 5 */
+    if (!mtp_explicit && !out.opts.mtp_adaptive && !no_mtp_tier) {
+        if (has_dspark16_cfg && out.opts.max_batch >= 2u) {
+            out.opts.mtp_depth = 1u;
+        } else if (!out.opts.dflash2_dir.empty() && out.opts.max_batch >= 5u) {
+            out.opts.mtp_depth = 1u;
+        }
     }
     return true;
 }
@@ -803,7 +987,18 @@ public:
         fprintf(out,
             "Qwen4 Backend Options (--arch qwen4, canonical flagship stack ON by default):\n"
             "  --ple-dir <dir>              HF safetensors dir for external PLE shards\n"
-            "  --ple-fp8-file <path>        Pre-baked PLEFP8 binary file (auto-discovered next to --model / models/)\n"
+            "  --ple-fp8-file <path>        Pre-baked PLEFP8 or PLEQ4LM1 binary file (auto-discovered next to --model / models/)\n"
+            "  --ple-q4-file <path>         Opt-in 4-bit Lloyd-Max PLEQ4LM1 binary (-9.9 GiB vs FP8; or SPARKLES_PLE_Q4=1)\n"
+            "  --no-ple-q4                  Disable PLEQ4LM1 opt-in / fallback discovery (require FP8 PLE)\n"
+            "  --moe-int3-file <path>       Dual-resident INT3 g128 MoE gate/up sidecar (MOEI3GU1, decode/verify only)\n"
+            "  --no-moe-int3                Disable automatic qwen4_moe_int3_gu.bin discovery\n"
+            "  --moe-int3-down-file <path>  Dual-resident INT3 g128 MoE down sidecar (MOEI3DN1, decode/verify only)\n"
+            "  --no-moe-int3-down           Disable automatic qwen4_moe_int3_down.bin discovery\n"
+            "  --dense-rht-file <path>      Dual-resident B16-RHT + H2-GPTQ NVFP4 dense sidecar (DENSEW4R1)\n"
+            "  --no-dense-rht               Disable automatic qwen4_dense_rht_nvfp4.bin discovery\n"
+            "  --lm-pca32-file <path>       Opt-in PCA-32 L2 exact-certificate greedy lm_head sidecar (LMPCA321)\n"
+            "  --think-topk-mode <0|1|2>    <think> MoE Top-12 routing mode (0=off, 1=eq4_12, 2=renorm_12)\n"
+            "  --dspark16-dir <dir>         Q4-DSpark-16 block-16 drafter dir (auto-detected via --dflash2 too)\n"
             "  --ple-disk / --no-ple-disk   Stream FP8 PLE rows on demand from disk (-20.5 GiB UMA, default: OFF)\n"
             "  --ple-fp8 / --no-ple-fp8     Enable/disable FP8 E4M3 PLE table\n"
             "  --kv-nvfp4 / --no-kv-nvfp4   QAT-native NVFP4 QSA KV cache (default: ON)\n"

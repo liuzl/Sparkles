@@ -1454,6 +1454,18 @@ def drive_tool_calling(base: str, ev: dict) -> None:
     }
 
 
+def discover_model_id(base: str, override: str = "") -> str:
+    """Discover the served model ID from GET /v1/models (respecting explicit override)."""
+    if override:
+        return override
+    code, body = http_get_json(f"{base.rstrip('/')}/v1/models", timeout=10.0)
+    if code == 200 and isinstance(body, dict):
+        data = body.get("data") or []
+        if isinstance(data, list) and data and isinstance(data[0], dict) and data[0].get("id"):
+            return str(data[0]["id"])
+    return "Qwen4-35B-A3B"
+
+
 def _find_opencode_bin() -> str | None:
     p = shutil.which("opencode")
     if p:
@@ -1463,10 +1475,11 @@ def _find_opencode_bin() -> str | None:
 
 
 def _run_opencode_turn(oc_bin: str, workdir: str, prompt: str, session_id: str | None = None,
-                       agent: str = "chat", timeout: float = 90.0) -> dict:
+                       agent: str = "chat", timeout: float = 90.0,
+                       model_id: str = "Qwen4-35B-A3B") -> dict:
     cmd = [
         oc_bin, "run", "--standalone", "--archived", "--format", "json",
-        "--agent", agent, "--model", "sparkles/Qwen4-35B-A3B",
+        "--agent", agent, "--model", f"sparkles/{model_id}",
     ]
     if session_id:
         cmd.extend(["--session", session_id])
@@ -1523,10 +1536,13 @@ def _run_opencode_turn(oc_bin: str, workdir: str, prompt: str, session_id: str |
     }
 
 
-def drive_opencode_sessions(base: str, ev: dict) -> None:
+def drive_opencode_sessions(base: str, ev: dict, model: str = "") -> None:
     oc_bin = _find_opencode_bin()
     if not oc_bin:
         raise RuntimeError("opencode binary not found in PATH or ~/.opencode/bin/opencode")
+
+    model_id = discover_model_id(base, override=model)
+    ev["model_id"] = model_id
 
     oc_dir = tempfile.mkdtemp(prefix="sparkles-opencode-")
     try:
@@ -1536,7 +1552,7 @@ def drive_opencode_sessions(base: str, ev: dict) -> None:
 
         cfg = {
             "$schema": "https://opencode.ai/config.json",
-            "model": "sparkles/Qwen4-35B-A3B",
+            "model": f"sparkles/{model_id}",
             "agent": {
                 "chat": {
                     "mode": "primary",
@@ -1555,8 +1571,8 @@ def drive_opencode_sessions(base: str, ev: dict) -> None:
                     "name": "Sparkles Local",
                     "options": {"baseURL": f"{base}/v1", "apiKey": "local-sparkles"},
                     "models": {
-                        "Qwen4-35B-A3B": {
-                            "name": "Qwen4-35B-A3B",
+                        model_id: {
+                            "name": model_id,
                             "tool_call": True,
                             "reasoning": True,
                             "limit": {"context": 8192, "output": 1024},
@@ -1571,11 +1587,12 @@ def drive_opencode_sessions(base: str, ev: dict) -> None:
         _, h_before = http_get_json(f"{base}/health")
         ev["health_before"] = h_before
 
-        # 1. Real agentic tool-calling OpenCode session (invokes `read` tool via Qwen4 streaming partial JSON deltas!)
+        # 1. Real agentic tool-calling OpenCode session (invokes `read` tool via streaming partial JSON deltas!)
         ag = _run_opencode_turn(
             oc_bin, oc_dir,
             "Use the read tool to read the file secret_code.txt in the current directory and reply with the exact verification token.",
             agent="reader",
+            model_id=model_id,
         )
         record_exchange(ev, "opencode_agentic_tool_call", ag["prompt"], ag)
         ev["agentic_tool_session"] = ag
@@ -1584,7 +1601,10 @@ def drive_opencode_sessions(base: str, ev: dict) -> None:
         assert secret_tok in ag["text"], f"Expected {secret_tok!r} in OpenCode tool-grounded answer: {ag['text']!r}"
 
         # 2. Multi-turn chat continuation with prefix cache hit
-        t1 = _run_opencode_turn(oc_bin, oc_dir, "What is 19 * 21? Reply with just the final number.")
+        t1 = _run_opencode_turn(
+            oc_bin, oc_dir, "What is 19 * 21? Reply with just the final number.",
+            model_id=model_id,
+        )
         record_exchange(ev, "opencode_turn1", t1["prompt"], t1)
         ev["turn1"] = t1
         assert t1["returncode"] == 0 and not t1["errors"], f"opencode Turn 1 failed: {t1}"
@@ -1594,6 +1614,7 @@ def drive_opencode_sessions(base: str, ev: dict) -> None:
             oc_bin, oc_dir,
             "Now add 1 to your previous answer and reply with just the number.",
             session_id=t1["session_id"],
+            model_id=model_id,
         )
         record_exchange(ev, "opencode_turn2", t2["prompt"], t2)
         ev["turn2"] = t2
@@ -1611,7 +1632,10 @@ def drive_opencode_sessions(base: str, ev: dict) -> None:
         ]
         t_c0 = time.monotonic()
         with concurrent.futures.ThreadPoolExecutor(max_workers=3) as ex:
-            futs = [ex.submit(_run_opencode_turn, oc_bin, oc_dir, p) for p, _ in conc_specs]
+            futs = [
+                ex.submit(_run_opencode_turn, oc_bin, oc_dir, p, model_id=model_id)
+                for p, _ in conc_specs
+            ]
             conc_res = [f.result() for f in futs]
         conc_elapsed = time.monotonic() - t_c0
         ev["concurrent_3_elapsed_s"] = round(conc_elapsed, 3)
@@ -1655,7 +1679,7 @@ def main() -> int:
     ap.add_argument("--c1m", type=int, default=0, help="opencode-stress 1m concurrency")
     ap.add_argument("--cancel-count", type=int, default=-1, help="opencode-stress burst cancel probes")
     ap.add_argument("--seed", type=int, default=42, help="opencode-stress deterministic seed")
-    ap.add_argument("--model", default="", help="opencode-stress model ID override")
+    ap.add_argument("--model", default="", help="Model ID override (auto-discovered from GET /v1/models if omitted)")
     ap.add_argument("--baseline-url", default="", help="opencode-stress baseline server URL for live trace-diff")
     ap.add_argument("--save-baseline", default="", help="opencode-stress path to save reusable baseline bundle")
     ap.add_argument("--compare-baseline", default="", help="opencode-stress path to saved baseline bundle")
@@ -1718,6 +1742,8 @@ def main() -> int:
                     tui_mode=args.tui_mode,
                     keep_open_on_fail=args.keep_open_on_fail,
                 )
+            elif name == "opencode-sessions":
+                drive_opencode_sessions(base, ev, model=args.model)
             else:
                 DRIVERS[name](base, ev)
             ev["passed"] = True

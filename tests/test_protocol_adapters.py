@@ -384,14 +384,46 @@ def run_tokenize_tests(
     # 7. Exact parity with /v1/completions & /v1/chat/completions usage.prompt_tokens
     if verify_completion_parity:
         r_tok_raw = http_post_json(f"{base}/tokenize", {"prompt": "Hello, world!", "add_special_tokens": False})
-        r_cmpl = http_post_json(
-            f"{base}/v1/completions",
-            {"prompt": "Hello, world!", "max_tokens": 1, "temperature": 0.0},
-        )
-        assert r_cmpl["usage"]["prompt_tokens"] == r_tok_raw["count"], (
-            f"/v1/completions prompt_tokens ({r_cmpl['usage']['prompt_tokens']}) != "
-            f"/tokenize count ({r_tok_raw['count']})"
-        )
+        if arch == "m5":
+            r_cmpl_no_bos = http_post_json(
+                f"{base}/v1/completions",
+                {
+                    "prompt": "Hello, world!",
+                    "add_special_tokens": False,
+                    "max_tokens": 1,
+                    "temperature": 0.0,
+                },
+            )
+            assert r_cmpl_no_bos["usage"]["prompt_tokens"] == r_tok_raw["count"], (
+                f"/v1/completions (add_special_tokens=False) prompt_tokens "
+                f"({r_cmpl_no_bos['usage']['prompt_tokens']}) != /tokenize count ({r_tok_raw['count']})"
+            )
+            r_cmpl = http_post_json(
+                f"{base}/v1/completions",
+                {"prompt": "Hello, world!", "max_tokens": 1, "temperature": 0.0},
+            )
+            expected_bos_count = r_tok_raw["count"] + 1
+            assert r_cmpl["usage"]["prompt_tokens"] == expected_bos_count, (
+                f"/v1/completions (default BOS) prompt_tokens ({r_cmpl['usage']['prompt_tokens']}) != "
+                f"/tokenize raw count + 1 ({expected_bos_count})"
+            )
+            r_cmpl_leading_bos = http_post_json(
+                f"{base}/v1/completions",
+                {"prompt": "<s>Hello, world!", "max_tokens": 1, "temperature": 0.0},
+            )
+            assert r_cmpl_leading_bos["usage"]["prompt_tokens"] == expected_bos_count, (
+                f"/v1/completions (leading <s>) prompt_tokens "
+                f"({r_cmpl_leading_bos['usage']['prompt_tokens']}) != {expected_bos_count} (double-BOS)"
+            )
+        else:
+            r_cmpl = http_post_json(
+                f"{base}/v1/completions",
+                {"prompt": "Hello, world!", "max_tokens": 1, "temperature": 0.0},
+            )
+            assert r_cmpl["usage"]["prompt_tokens"] == r_tok_raw["count"], (
+                f"/v1/completions prompt_tokens ({r_cmpl['usage']['prompt_tokens']}) != "
+                f"/tokenize count ({r_tok_raw['count']})"
+            )
 
         chat_req = {
             "messages": msg_basic,
@@ -407,8 +439,13 @@ def run_tokenize_tests(
             f"/v1/chat/completions prompt_tokens ({r_chat['usage']['prompt_tokens']}) != "
             f"/tokenize count ({r_tok_chat['count']})"
         )
+        cmpl_summary = (
+            f"raw={r_tok_raw['count']}, bos={r_cmpl['usage']['prompt_tokens']}"
+            if arch == "m5"
+            else f"{r_tok_raw['count']}"
+        )
         print(
-            f"  [PASS] Exact parity with /v1/completions ({r_tok_raw['count']}) & "
+            f"  [PASS] Exact parity with /v1/completions ({cmpl_summary}) & "
             f"/v1/chat/completions ({r_tok_chat['count']})"
         )
 
@@ -715,8 +752,436 @@ def run_tokenize_contract_self_test() -> int:
         t.join(timeout=5.0)
     if os.path.isfile(SERVER_BIN) and os.access(SERVER_BIN, os.X_OK):
         run_version_cli_test()
-    print("\nALL CPU-ONLY POST /tokenize CONTRACT SELF-TESTS PASSED!", flush=True)
+    run_usage_and_spec_counters_self_test()
+    print("\nALL CPU-ONLY POST /tokenize & PROTOCOL ADAPTER SELF-TESTS PASSED!", flush=True)
     return 0
+
+
+def run_usage_and_spec_counters_self_test() -> None:
+    """Pure-CPU C++ & Python unit tests verifying:
+      1. `SparklesScheduler` `reasoning_tokens` tracking on `TokenEvent`, `FastTokenEvent` (SPSC),
+         and `RequestHandle` (forced `</think>`, natural `</think>`, `start_in_think=false`,
+         and `reasoning_tokens <= completion_tokens` invariant).
+      2. `SparklesScheduler` speculative step counters (`spec_dflash2_steps`, `spec_solo_mtp_steps`,
+         `spec_suffix_steps`, `spec_batch_mtp_steps`) so non-DFlash2 backends (M5-like MTP+Suffix)
+         never falsely increment `spec_dflash2_steps`.
+      3. Real C++ `sparkles::proto` `/v1/responses` non-streaming & SSE `output_tokens_details.reasoning_tokens`
+         plus clamping when `reasoning_tokens > output_tokens`.
+      4. `src/sparkles_server.cpp` `/v1/chat/completions` `completion_tokens_details.reasoning_tokens`
+         (non-streaming + SSE final chunk) and `/health`/`/stats` spec-step fields.
+      5. `.agents/skills/verify-sparkles-serving/scripts/drive.py` `discover_model_id()` auto-discovery
+         against `/v1/models` and `--model` override.
+    """
+    print("\n=== Pure-CPU Usage reasoning_tokens, Spec Counters & Model Discovery Self-Test ===", flush=True)
+    repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    src_dir = os.path.join(repo_root, "src")
+
+    # 1. Compile and run real C++17 CPU unit test against sparkles_scheduler + sparkles_protocol_adapters.h
+    cpp_src = r'''
+#include "sparkles_scheduler.h"
+#include "sparkles_protocol_adapters.h"
+
+#include <algorithm>
+#include <cassert>
+#include <cstdio>
+#include <cstring>
+#include <memory>
+#include <string>
+#include <vector>
+
+using namespace sparkles;
+
+namespace {
+
+class CpuMockBackend final : public SparklesBackend {
+public:
+    static constexpr int32_t TOK_THINK_OPEN  = 900;
+    static constexpr int32_t TOK_THINK_CLOSE = 901;
+    static constexpr int32_t TOK_EOS         = 902;
+
+    enum class Mode { AR = 0, BLOCK_SPEC = 1, MTP_SUFFIX = 2 };
+
+    explicit CpuMockBackend(Mode m) : mode_(m) {
+        caps_.model_arch           = "cpu_mock";
+        caps_.default_model_name   = "CPU-Mock";
+        caps_.max_batch            = 4u;
+        caps_.max_ctx              = 1024u;
+        caps_.vocab_size           = 1024u;
+        caps_.paged_kv             = true;
+        caps_.kv_page_tokens       = 16u;
+        caps_.kv_pool_pages        = 128u;
+        caps_.max_pages_per_seq    = 64u;
+        caps_.uses_state_snapshots = false;
+        caps_.eos_token_ids        = {TOK_EOS};
+        if (m == Mode::BLOCK_SPEC) {
+            caps_.has_speculation     = true;
+            caps_.has_block_spec      = true;
+            caps_.max_block_spec_emit = 4u;
+        } else if (m == Mode::MTP_SUFFIX) {
+            caps_.has_speculation = true;
+            caps_.has_block_spec  = false;
+            caps_.has_mtp         = true;
+            caps_.has_batch_mtp   = true;
+            caps_.batch_mtp_cap   = 4u;
+            caps_.batch_mtp_depth = 2u;
+            caps_.has_suffix_spec = true;
+        }
+        pos_.assign(caps_.max_batch, 0u);
+        saw_open_.assign(caps_.max_batch, false);
+        saw_close_.assign(caps_.max_batch, false);
+        think_n_.assign(caps_.max_batch, 0u);
+        content_n_.assign(caps_.max_batch, 0u);
+    }
+
+    const BackendCapabilities& caps() const override { return caps_; }
+    double gpu_allocated_gb() const override { return 0.0; }
+    void sync_stream() override {}
+    void reset_session(uint32_t s) override {
+        pos_[s] = 0u;
+        saw_open_[s] = false;
+        saw_close_[s] = false;
+        think_n_[s] = 0u;
+        content_n_[s] = 0u;
+    }
+    uint32_t session_pos(uint32_t s) const override { return pos_[s]; }
+    uint32_t mtp_slot_pos(uint32_t s) const override { return pos_[s] > 0u ? pos_[s] - 1u : 0u; }
+    bool block_spec_slot_valid(uint32_t) const override { return caps_.has_block_spec; }
+    bool suffix_batch_has_match(uint32_t, const uint32_t*) const override {
+        return caps_.has_suffix_spec && ((slot0_calls_ % 2u) == 0u);
+    }
+    bool set_session_pages(uint32_t, const int32_t*, uint32_t) override { return true; }
+    bool copy_kv_page(int32_t, int32_t) override { return true; }
+
+    bool prefill_chunk(uint32_t s, const int32_t* toks, uint32_t T,
+                       bool compute_next, const SamplingParams*, int32_t* out, bool) override {
+        for (uint32_t i = 0u; i < T; ++i) ingest(s, toks[i]);
+        if (compute_next && out) *out = next_tok(s);
+        return true;
+    }
+
+    bool decode_batch(uint32_t B, const uint32_t* slots, const int32_t* in_toks,
+                      const SamplingParams*, int32_t* out_toks) override {
+        for (uint32_t i = 0u; i < B; ++i) {
+            ingest(slots[i], in_toks[i]);
+            out_toks[i] = next_tok(slots[i]);
+        }
+        return true;
+    }
+
+    bool spec_step_slot0_ex(int32_t cur_tok, uint32_t max_emit, bool, bool,
+                            std::vector<int32_t>& emitted, uint64_t* drafted,
+                            uint64_t* accepted, const SamplingParams*, bool) override {
+        ++slot0_calls_;
+        const uint32_t n = std::min<uint32_t>(max_emit, 4u);
+        emitted.clear();
+        int32_t t = cur_tok;
+        for (uint32_t k = 0u; k < n; ++k) {
+            ingest(0u, t);
+            const int32_t nt = next_tok(0u);
+            emitted.push_back(nt);
+            t = nt;
+            if (nt == TOK_EOS) break;
+        }
+        if (drafted)  *drafted  = n > 0u ? (uint64_t)(n - 1u) : 0ull;
+        if (accepted) *accepted = !emitted.empty() ? (uint64_t)(emitted.size() - 1u) : 0ull;
+        return true;
+    }
+
+    bool spec_step_batch_ex(BatchSpecMode mode, uint32_t B, const uint32_t* slots,
+                            const int32_t* in_toks, const uint32_t* max_emit, bool,
+                            BatchSpecResult& res, const SamplingParams*, const uint8_t*) override {
+        res.ran_block_verify = (mode == BatchSpecMode::BLOCK_SPEC);
+        const uint32_t cap = (mode == BatchSpecMode::MTP1) ? (caps_.batch_mtp_depth + 1u) : 4u;
+        for (uint32_t i = 0u; i < B; ++i) {
+            const uint32_t s = slots[i];
+            const uint32_t lim = max_emit ? std::min<uint32_t>(max_emit[i], cap) : cap;
+            int32_t t = in_toks[i];
+            uint32_t cnt = 0u;
+            for (uint32_t k = 0u; k < lim; ++k) {
+                ingest(s, t);
+                const int32_t nt = next_tok(s);
+                res.out_tokens_stride8[(size_t)i * BatchSpecResult::MAX_EMIT_PER_SLOT + k] = nt;
+                ++cnt;
+                t = nt;
+                if (nt == TOK_EOS) break;
+            }
+            res.out_counts[i] = cnt;
+            res.drafted  += lim > 0u ? (uint64_t)(lim - 1u) : 0ull;
+            res.accepted += cnt > 0u ? (uint64_t)(cnt - 1u) : 0ull;
+        }
+        return true;
+    }
+
+    uint32_t natural_close_after = 0u;
+    uint32_t content_target_len  = 4u;
+
+private:
+    void ingest(uint32_t s, int32_t tok) {
+        pos_[s] += 1u;
+        if (tok == TOK_THINK_OPEN)  saw_open_[s]  = true;
+        if (tok == TOK_THINK_CLOSE) saw_close_[s] = true;
+    }
+
+    int32_t next_tok(uint32_t s) {
+        if (saw_open_[s] && !saw_close_[s]) {
+            if (natural_close_after > 0u && think_n_[s] >= natural_close_after) {
+                return TOK_THINK_CLOSE;
+            }
+            return 100 + (int32_t)(think_n_[s]++);
+        }
+        if (content_n_[s] >= content_target_len) return TOK_EOS;
+        return 200 + (int32_t)(content_n_[s]++);
+    }
+
+    Mode                  mode_;
+    BackendCapabilities   caps_{};
+    std::vector<uint32_t> pos_;
+    std::vector<bool>     saw_open_;
+    std::vector<bool>     saw_close_;
+    std::vector<uint32_t> think_n_;
+    std::vector<uint32_t> content_n_;
+    mutable uint32_t      slot0_calls_ = 0u;
+};
+
+} // namespace
+
+int main() {
+    static_assert(sizeof(FastTokenEvent) <= 24u, "FastTokenEvent struct layout regression");
+
+    SchedulerConfig cfg{};
+    cfg.max_prefix_checkpoints = 4u;
+    cfg.think_open_id          = CpuMockBackend::TOK_THINK_OPEN;
+    cfg.think_close_id         = CpuMockBackend::TOK_THINK_CLOSE;
+
+    const std::vector<int32_t> think_prompt = {1, 2, 3, CpuMockBackend::TOK_THINK_OPEN};
+    const std::vector<int32_t> plain_prompt = {1, 2, 3, 4};
+
+    // 1. AR forced </think> via thinking_budget_tokens=5 (blocking TokenEvent path)
+    {
+        CpuMockBackend be(CpuMockBackend::Mode::AR);
+        SparklesScheduler sched(&be, cfg);
+        RequestSpec r{};
+        r.prompt_tokens          = think_prompt;
+        r.max_tokens             = 32u;
+        r.start_in_think         = true;
+        r.thinking_budget_tokens = 5u;
+        auto h = sched.submit(r);
+        while (sched.has_pending_work()) sched.step_once();
+
+        uint32_t last_comp = 0u, last_reas = 0u;
+        bool saw_fin = false;
+        TokenEvent ev{};
+        while (h->pop_event(ev)) {
+            assert(ev.reasoning_tokens <= ev.completion_tokens);
+            assert(ev.reasoning_tokens >= last_reas);
+            last_comp = ev.completion_tokens;
+            last_reas = ev.reasoning_tokens;
+            if (ev.finished) saw_fin = true;
+        }
+        assert(saw_fin);
+        assert(last_reas == 5u);
+        assert(last_comp == 11u); // 5 think + </think> + 4 content + EOS
+        assert(h->reasoning_tokens == 5u);
+    }
+
+    // 2. SPSC FastTokenEvent path with start_in_think=true, natural close after 3
+    {
+        CpuMockBackend be(CpuMockBackend::Mode::BLOCK_SPEC);
+        be.natural_close_after = 3u;
+        SparklesScheduler sched(&be, cfg);
+        RequestSpec r{};
+        r.prompt_tokens  = think_prompt;
+        r.max_tokens     = 32u;
+        r.start_in_think = true;
+        r.wakeup         = std::make_shared<EventWakeup>();
+        auto h = sched.submit(r);
+        while (sched.has_pending_work()) sched.step_once();
+
+        uint32_t last_comp = 0u, last_reas = 0u;
+        bool saw_fin = false;
+        FastTokenEvent fe{};
+        while (h->try_pop_fast_event(fe)) {
+            assert(fe.reasoning_tokens <= fe.completion_tokens);
+            assert(fe.reasoning_tokens >= last_reas);
+            last_comp = fe.completion_tokens;
+            last_reas = fe.reasoning_tokens;
+            if (fe.flags & FastTokenEvent::FLAG_FINISHED) saw_fin = true;
+        }
+        assert(saw_fin);
+        assert(last_reas == 3u);
+        assert(last_comp == 9u); // 3 think + </think> + 4 content + EOS
+        const SchedulerStats st = sched.stats();
+        assert(st.spec_dflash2_steps > 0u);
+        assert(st.spec_solo_mtp_steps == 0u);
+        assert(st.spec_suffix_steps == 0u);
+    }
+
+    // 3. start_in_think=false => reasoning_tokens == 0
+    {
+        CpuMockBackend be(CpuMockBackend::Mode::AR);
+        SparklesScheduler sched(&be, cfg);
+        RequestSpec r{};
+        r.prompt_tokens  = plain_prompt;
+        r.max_tokens     = 16u;
+        r.start_in_think = false;
+        auto h = sched.submit(r);
+        while (sched.has_pending_work()) sched.step_once();
+        assert(h->reasoning_tokens == 0u);
+        assert(h->completion_tokens == 5u);
+    }
+
+    // 4. M5-like non-block-spec MTP+Suffix backend: solo + batched MTP => spec_dflash2_steps MUST stay 0!
+    {
+        CpuMockBackend be(CpuMockBackend::Mode::MTP_SUFFIX);
+        be.content_target_len = 16u;
+        SparklesScheduler sched(&be, cfg);
+        // Solo request first (exercises slot-0 solo MTP + suffix)
+        {
+            RequestSpec r{};
+            r.prompt_tokens  = plain_prompt;
+            r.max_tokens     = 24u;
+            r.start_in_think = false;
+            auto h = sched.submit(r);
+            while (sched.has_pending_work()) sched.step_once();
+            assert(h->reasoning_tokens == 0u);
+        }
+        const SchedulerStats st1 = sched.stats();
+        assert(st1.spec_dflash2_steps == 0u);
+        assert(st1.spec_solo_mtp_steps > 0u);
+        assert(st1.spec_suffix_steps > 0u);
+        assert(st1.spec_batch_mtp_steps == 0u);
+
+        // Concurrent B=2 requests (exercises batched MTP)
+        {
+            RequestSpec r0{}, r1{};
+            r0.prompt_tokens = {10, 11, 12}; r0.max_tokens = 24u;
+            r1.prompt_tokens = {20, 21, 22}; r1.max_tokens = 24u;
+            auto h0 = sched.submit(r0);
+            auto h1 = sched.submit(r1);
+            while (sched.has_pending_work()) sched.step_once();
+            assert(h0->completion_tokens > 0u && h1->completion_tokens > 0u);
+        }
+        const SchedulerStats st2 = sched.stats();
+        assert(st2.spec_dflash2_steps == 0u);
+        assert(st2.spec_batch_mtp_steps > 0u);
+        assert(st2.spec_solo_mtp_steps >= st1.spec_solo_mtp_steps);
+        assert(st2.spec_suffix_steps >= st1.spec_suffix_steps);
+    }
+
+    // 5. Real C++ OpenAI /v1/responses non-streaming & SSE output_tokens_details.reasoning_tokens
+    {
+        const std::vector<CompletedToolCall> no_tools;
+        std::string r_nonstream = proto::format_openai_responses_response(
+            "resp_1", "Mistral-5-Nano", 1700000000, "",
+            "thinking...", "42", no_tools, "stop", false,
+            100u, 20u, 80u, 7u);
+        assert(r_nonstream.find("\"output_tokens_details\":{\"reasoning_tokens\":7}") != std::string::npos);
+
+        std::string r_clamped = proto::format_openai_responses_response(
+            "resp_2", "Mistral-5-Nano", 1700000000, "",
+            "thinking...", "42", no_tools, "stop", false,
+            100u, 12u, 0u, 99u);
+        assert(r_clamped.find("\"output_tokens_details\":{\"reasoning_tokens\":12}") != std::string::npos);
+
+        std::string r_zero = proto::format_openai_responses_response(
+            "resp_3", "Mistral-5-Nano", 1700000000, "",
+            "", "42", no_tools, "stop", false,
+            100u, 5u, 0u, 0u);
+        assert(r_zero.find("\"output_tokens_details\":{\"reasoning_tokens\":0}") != std::string::npos);
+
+        proto::ResponsesSseState sse{};
+        sse.resp_id = "resp_sse_1";
+        sse.model = "Mistral-5-Nano";
+        sse.created_at = 1700000000;
+        std::string sse_out;
+        StreamDelta d{};
+        d.reasoning = "step 1";
+        d.content = "done";
+        sse.emit_delta(sse_out, d);
+        sse.emit_finalize(sse_out, no_tools, "stop", false, "", 50u, 15u, 32u, 9u);
+        assert(sse_out.find("event: response.completed\n") != std::string::npos);
+        assert(sse_out.find("\"output_tokens_details\":{\"reasoning_tokens\":9}") != std::string::npos);
+    }
+
+    printf("CPU_SCHEDULER_AND_ADAPTER_UNIT_TESTS_OK\n");
+    return 0;
+}
+'''
+
+    tmp_dir = tempfile.mkdtemp(prefix="sparkles_cpu_unit_")
+    try:
+        cpp_path = os.path.join(tmp_dir, "test_cpu_unit.cpp")
+        bin_path = os.path.join(tmp_dir, "test_cpu_unit")
+        with open(cpp_path, "w", encoding="utf-8") as f:
+            f.write(cpp_src)
+        cxx = shutil.which("g++") or shutil.which("c++") or "g++"
+        cmd = [
+            cxx, "-std=c++17", "-O2", "-Wall", "-Wextra", "-Werror",
+            f"-I{src_dir}",
+            cpp_path,
+            os.path.join(src_dir, "sparkles_scheduler.cpp"),
+            os.path.join(src_dir, "core", "json_schema_grammar.cpp"),
+            "-lpthread",
+            "-o", bin_path,
+        ]
+        env = os.environ.copy()
+        env["CUDA_VISIBLE_DEVICES"] = ""
+        comp = subprocess.run(cmd, capture_output=True, text=True, timeout=60.0, env=env)
+        assert comp.returncode == 0, f"CPU unit test compile failed:\nstdout={comp.stdout}\nstderr={comp.stderr}"
+        run = subprocess.run([bin_path], capture_output=True, text=True, timeout=30.0, env=env)
+        assert run.returncode == 0 and "CPU_SCHEDULER_AND_ADAPTER_UNIT_TESTS_OK" in run.stdout, (
+            f"CPU unit test run failed (rc={run.returncode}):\nstdout={run.stdout}\nstderr={run.stderr}"
+        )
+        print("  [PASS] Real C++17 SparklesScheduler reasoning_tokens + FastTokenEvent + M5 spec counters + /v1/responses usage")
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    # 2. Verify sparkles_server.cpp wires completion_tokens_details.reasoning_tokens & spec_solo_mtp_steps/spec_suffix_steps
+    server_src = open(os.path.join(src_dir, "sparkles_server.cpp"), "r", encoding="utf-8").read()
+    for needle in (
+        '\\"completion_tokens_details\\":{\\"reasoning_tokens\\":',
+        '\\"spec_solo_mtp_steps\\":',
+        '\\"spec_suffix_steps\\":',
+        'c.reasoning_toks',
+    ):
+        assert needle in server_src, f"Missing expected usage/telemetry wiring {needle!r} in src/sparkles_server.cpp"
+    print("  [PASS] sparkles_server.cpp wires completion_tokens_details.reasoning_tokens & spec_solo_mtp/suffix telemetry")
+
+    # 3. Verify drive.py discover_model_id() dynamically queries GET /v1/models and honors explicit override
+    scripts_dir = os.path.join(repo_root, ".agents", "skills", "verify-sparkles-serving", "scripts")
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    import drive as verify_drive  # type: ignore
+
+    class MockModelsHandler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            return
+
+        def do_GET(self):
+            if self.path == "/v1/models":
+                raw = json.dumps({"object": "list", "data": [{"id": "Mistral-5-Nano", "object": "model"}]}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+                return
+            self.send_response(404)
+            self.end_headers()
+
+    msrv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), MockModelsHandler)
+    mport = msrv.server_address[1]
+    mt = threading.Thread(target=msrv.serve_forever, daemon=True)
+    mt.start()
+    try:
+        mbase = f"http://127.0.0.1:{mport}"
+        assert verify_drive.discover_model_id(mbase) == "Mistral-5-Nano"
+        assert verify_drive.discover_model_id(mbase, override="Custom-Model") == "Custom-Model"
+    finally:
+        msrv.shutdown()
+        msrv.server_close()
+        mt.join(timeout=5.0)
+    print("  [PASS] drive.py discover_model_id() auto-discovers GET /v1/models and respects --model override")
 
 
 def run_version_cli_test() -> None:

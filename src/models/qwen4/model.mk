@@ -13,10 +13,17 @@ QWEN4_HOST_HEADERS := \
 	$(QWEN4_DIR)/q4gb10_format.h \
 	$(QWEN4_DIR)/qwen4_config.h \
 	$(QWEN4_DIR)/qwen4_kernels.h \
+	$(QWEN4_DIR)/sidecar_format.h \
+	$(QWEN4_DIR)/trellis_format.h \
+	$(QWEN4_DIR)/kernels_moe_trellis.h \
+	$(QWEN4_DIR)/kernels_dense_rht_nvfp4.h \
 	$(QWEN4_DIR)/kernels_nvfp4_prefill_2term.h \
+	$(QWEN4_DIR)/kernels_fp8_prefill_tc.h \
+	$(QWEN4_DIR)/prefill_dispatch_opt.h \
 	$(QWEN4_DIR)/kernels_lm_head_q2.h \
 	$(QWEN4_DIR)/qwen4_tokenizer.h \
 	$(QWEN4_DIR)/dflash2.h \
+	$(QWEN4_DIR)/dspark16.h \
 	$(QWEN4_DIR)/ple_disk.h \
 	$(QWEN4_DIR)/qwen4_vision.h \
 	src/core/suffix_draft.h
@@ -25,6 +32,7 @@ QWEN4_KERNEL_HEADERS := \
 	src/core/sm121_primitives.cuh \
 	$(QWEN4_DIR)/q4gb10_format.h \
 	$(QWEN4_DIR)/qwen4_kernels.h \
+	$(QWEN4_DIR)/sidecar_format.h \
 	$(QWEN4_DIR)/kernels_lm_head_q2.h \
 	$(QWEN4_DIR)/qwen4_common.cuh
 
@@ -51,15 +59,19 @@ $(CLEF_OBJ): $(QWEN4_DIR)/clef.cu src/clef_head.h $(QWEN4_DIR)/qwen4_backend.h $
 QWEN4_KERNEL_SRCS := \
 	$(QWEN4_DIR)/kernels_decode.cu \
 	$(QWEN4_DIR)/kernels_moe.cu \
+	$(QWEN4_DIR)/kernels_moe_int3.cu \
+	$(QWEN4_DIR)/kernels_moe_trellis.cu \
+	$(QWEN4_DIR)/kernels_dense_rht_nvfp4.cu \
 	$(QWEN4_DIR)/kernels_gdn_ple.cu \
 	$(QWEN4_DIR)/kernels_qsa.cu \
 	$(QWEN4_DIR)/kernels_prefill_hc.cu \
 	$(QWEN4_DIR)/kernels_nvfp4_prefill_2term.cu \
+	$(QWEN4_DIR)/kernels_fp8_prefill_tc.cu \
 	$(QWEN4_DIR)/kernels_lm_head_q2.cu \
 	$(QWEN4_DIR)/kernels_sampler.cu
 
 QWEN4_KERNEL_OBJS    := $(patsubst $(QWEN4_DIR)/%.cu,$(QWEN4_BUILD)/%.o,$(QWEN4_KERNEL_SRCS))
-QWEN4_ENGINE_OBJS    := $(QWEN4_BUILD)/qwen4_engine.o $(QWEN4_BUILD)/dflash2.o $(QWEN4_BUILD)/qwen4_vision.o $(QWEN4_KERNEL_OBJS)
+QWEN4_ENGINE_OBJS    := $(QWEN4_BUILD)/qwen4_engine.o $(QWEN4_BUILD)/dflash2.o $(QWEN4_BUILD)/dspark16.o $(QWEN4_BUILD)/qwen4_vision.o $(QWEN4_KERNEL_OBJS)
 QWEN4_TOKENIZER_OBJS := $(QWEN4_BUILD)/qwen4_bpe.o
 QWEN4_ADAPTER_OBJS   := $(QWEN4_BUILD)/qwen4_backend.o
 
@@ -73,13 +85,25 @@ $(QWEN4_BUILD):
 $(QWEN4_BUILD)/kernels_nvfp4_prefill_2term.o: $(QWEN4_DIR)/kernels_nvfp4_prefill_2term.cu $(QWEN4_DIR)/kernels_nvfp4_prefill_2term.h src/core/sm121_nvfp4_prefill.cuh src/core/sm121_primitives.cuh Makefile $(QWEN4_MK) | $(QWEN4_BUILD)
 	$(NVCC) $(NVCCFLAGS) $(QWEN4_INC) -c $< -o $@
 
+$(QWEN4_BUILD)/kernels_dense_rht_nvfp4.o: $(QWEN4_DIR)/kernels_dense_rht_nvfp4.cu $(QWEN4_DIR)/kernels_dense_rht_nvfp4.h $(QWEN4_DIR)/sidecar_format.h src/core/sm121_nvfp4_prefill.cuh src/core/sm121_primitives.cuh Makefile $(QWEN4_MK) | $(QWEN4_BUILD)
+	$(NVCC) $(NVCCFLAGS) $(QWEN4_INC) -c $< -o $@
+
+$(QWEN4_BUILD)/kernels_fp8_prefill_tc.o: $(QWEN4_DIR)/kernels_fp8_prefill_tc.cu $(QWEN4_DIR)/kernels_fp8_prefill_tc.h src/core/sm121_primitives.cuh Makefile $(QWEN4_MK) | $(QWEN4_BUILD)
+	$(NVCC) $(NVCCFLAGS) $(QWEN4_INC) -c $< -o $@
+
 $(QWEN4_BUILD)/kernels_lm_head_q2.o: $(QWEN4_DIR)/kernels_lm_head_q2.cu $(QWEN4_DIR)/kernels_lm_head_q2.h src/core/lm_head_q2.cuh src/core/sm121_primitives.cuh Makefile $(QWEN4_MK) | $(QWEN4_BUILD)
+	$(NVCC) $(NVCCFLAGS) $(QWEN4_INC) -c $< -o $@
+
+$(QWEN4_BUILD)/kernels_moe_trellis.o: $(QWEN4_DIR)/kernels_moe_trellis.cu $(QWEN4_DIR)/kernels_moe_trellis.h $(QWEN4_DIR)/trellis_format.h Makefile $(QWEN4_MK) | $(QWEN4_BUILD)
 	$(NVCC) $(NVCCFLAGS) $(QWEN4_INC) -c $< -o $@
 
 $(QWEN4_BUILD)/kernels_%.o: $(QWEN4_DIR)/kernels_%.cu $(QWEN4_KERNEL_HEADERS) Makefile $(QWEN4_MK) | $(QWEN4_BUILD)
 	$(NVCC) $(NVCCFLAGS) $(QWEN4_INC) -c $< -o $@
 
 $(QWEN4_BUILD)/dflash2.o: $(QWEN4_DIR)/dflash2.cu $(QWEN4_DIR)/dflash2.h $(QWEN4_DIR)/qwen4_config.h $(QWEN4_KERNEL_HEADERS) Makefile $(QWEN4_MK) | $(QWEN4_BUILD)
+	$(NVCC) $(NVCCFLAGS) $(QWEN4_INC) -c $< -o $@
+
+$(QWEN4_BUILD)/dspark16.o: $(QWEN4_DIR)/dspark16.cu $(QWEN4_DIR)/dspark16.h $(QWEN4_DIR)/qwen4_config.h $(QWEN4_DIR)/q4gb10_format.h Makefile $(QWEN4_MK) | $(QWEN4_BUILD)
 	$(NVCC) $(NVCCFLAGS) $(QWEN4_INC) -c $< -o $@
 
 $(QWEN4_BUILD)/qwen4_vision.o: $(QWEN4_DIR)/qwen4_vision.cu $(QWEN4_DIR)/qwen4_vision.h Makefile $(QWEN4_MK) | $(QWEN4_BUILD)
@@ -99,3 +123,6 @@ $(QWEN4_BUILD)/qwen4_backend.o: $(QWEN4_DIR)/qwen4_backend.cpp $(QWEN4_ADAPTER_H
 
 $(ENGINE): $(QWEN4_ENGINE_OBJS) $(QWEN4_TOKENIZER_OBJS) $(QWEN4_BUILD)/main.o
 	$(NVCC) $(ARCH_FLAG) $^ -o $@ $(LDFLAGS)
+
+$(BUILD_DIR)/test_qwen4_bpe: tests/test_qwen4_bpe.cpp $(QWEN4_DIR)/qwen4_bpe.cpp $(QWEN4_TOKENIZER_HEADERS) | $(BUILD_DIR)
+	$(CXX) $(CXXFLAGS) $(QWEN4_INC) tests/test_qwen4_bpe.cpp $(QWEN4_DIR)/qwen4_bpe.cpp -o $@

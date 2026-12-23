@@ -673,11 +673,11 @@ int main(int argc, char** argv) {
             if (want_first_tok) {
                 while (generated.size() < case_max_tok && next_tok != eos_id) {
                     if (case_allow_mtp && m5_engine_has_mtp(eng) && m5_engine_mtp_depth(eng) > 0u) {
-                        int32_t step_toks[8]{};
+                        int32_t step_toks[M5_SUFFIX_BIGJUMP_MAX_K]{};
                         uint32_t cnt = 0u;
                         uint64_t d = 0ull, a = 0ull;
                         const uint32_t rem = case_max_tok - (uint32_t)generated.size();
-                        if (m5_engine_spec_step_slot0(eng, next_tok, rem, true, step_toks, &cnt, &d, &a, &dec_sp) && cnt > 0u) {
+                        if (m5_engine_spec_step_slot0(eng, next_tok, std::min(rem, M5_SUFFIX_BIGJUMP_MAX_K), true, step_toks, &cnt, &d, &a, &dec_sp) && cnt > 0u) {
                             for (uint32_t k = 0u; k < cnt && generated.size() < case_max_tok; ++k) {
                                 generated.push_back(step_toks[k]);
                                 ++decode_steps;
@@ -893,11 +893,11 @@ int main(int argc, char** argv) {
 
     while (generated.size() < max_tokens && next_tok != eos_id) {
         if (m5_engine_has_mtp(eng)) {
-            int32_t step_toks[8]{};
+            int32_t step_toks[M5_SUFFIX_BIGJUMP_MAX_K]{};
             uint32_t cnt = 0u;
             uint64_t d = 0ull, a = 0ull;
             const uint32_t rem = max_tokens - (uint32_t)generated.size();
-            if (m5_engine_spec_step_slot0(eng, next_tok, rem, true, step_toks, &cnt, &d, &a, &dec_sp) && cnt > 0u) {
+            if (m5_engine_spec_step_slot0(eng, next_tok, std::min(rem, M5_SUFFIX_BIGJUMP_MAX_K), true, step_toks, &cnt, &d, &a, &dec_sp) && cnt > 0u) {
                 if (d > 0ull) {
                     ++spec_cycles;
                     drafted += d;

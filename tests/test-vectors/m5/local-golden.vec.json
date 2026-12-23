@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "arch": "m5",
-  "created_at": "2026-12-20T01:53:22Z",
+  "created_at": "2026-12-20T23:21:47Z",
   "model_name": "Mistral-5-Nano",
   "engine_name": "m5_engine",
   "max_tokens": 32,

@@ -7907,6 +7907,28 @@ __global__ void k_mark_seen_token(uint32_t* __restrict__ d_seen_mask, uint32_t V
     }
 }
 
+__global__ void __launch_bounds__(256) k_apply_vocab_bitmask(
+    float* __restrict__ logits_fp32,
+    const uint32_t* __restrict__ d_vocab_masks,
+    const uint8_t* __restrict__ d_mask_active,
+    const uint32_t* __restrict__ d_slot_ids,
+    uint32_t B, uint32_t V, uint32_t mask_words)
+{
+    const uint32_t b = blockIdx.y;
+    if (b >= B) return;
+    const uint32_t slot = d_slot_ids ? d_slot_ids[b] : b;
+    if (!d_mask_active || !d_mask_active[slot]) return;
+
+    const uint32_t* mask = d_vocab_masks + (uint64_t)slot * mask_words;
+    float* row = logits_fp32 + (uint64_t)b * V;
+    const uint32_t stride = blockDim.x * gridDim.x;
+    for (uint32_t v = blockIdx.x * blockDim.x + threadIdx.x; v < V; v += stride) {
+        if (((mask[v >> 5] >> (v & 31u)) & 1u) == 0u) {
+            row[v] = -INFINITY;
+        }
+    }
+}
+
 } /* anonymous namespace */
 
 /* ============================================================================
@@ -9311,6 +9333,21 @@ void launch_mark_seen_token(
 {
     if (!d_seen_mask || V == 0u) return;
     k_mark_seen_token<<<1u, 1u, 0, stream>>>(d_seen_mask, V, tok_id);
+}
+
+void launch_apply_vocab_bitmask(
+    float* d_logits_fp32,
+    const uint32_t* d_vocab_masks,
+    const uint8_t* d_mask_active,
+    const uint32_t* d_slot_ids,
+    uint32_t B, uint32_t V, uint32_t mask_words,
+    cudaStream_t stream)
+{
+    if (!d_logits_fp32 || !d_vocab_masks || !d_mask_active || B == 0u || V == 0u || mask_words == 0u) return;
+    const uint32_t blocks_x = (V + 255u) / 256u;
+    const uint32_t gx = (blocks_x > 256u) ? 256u : blocks_x;
+    k_apply_vocab_bitmask<<<dim3(gx, B), 256u, 0, stream>>>(
+        d_logits_fp32, d_vocab_masks, d_mask_active, d_slot_ids, B, V, mask_words);
 }
 
 } /* namespace m5 */

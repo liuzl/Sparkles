@@ -25,6 +25,11 @@ struct M5LinearWeight {
     const uint8_t* scale     = nullptr; /* UE8M0 [rows, cols/32] (MXFP8/MXFP4) or E4M3 [rows, cols/16] (NVFP4) */
     const float*   scale_f32 = nullptr; /* FP32 [rows] (FP8_CHANNEL) or [ceil(rows/128), ceil(cols/128)] (FP8_BLOCK128) */
     float          scale2    = 1.0f;    /* Per-tensor FP32 scale for NVFP4 (scale_2) or FP8_TENSOR */
+    /* Wave 20.1: Optional dual-resident MXFP8 companion used ONLY on compute-bound prefill (T >= 64, K % 128 == 0)
+     * so bandwidth-bound decode/verify (T < 64) runs pure NVFP4 with 0 MB/step bandwidth tax while prefill &
+     * prompt-logprob fidelity retain full MXFP8 precision on sensitive stem/tail Dense MLPs and gdp_out_proj. */
+    const void*    prefill_mxfp8_data  = nullptr; /* Optional E4M3 [rows, cols] for T >= 64 prefill */
+    const uint8_t* prefill_mxfp8_scale = nullptr; /* Optional UE8M0 [rows, cols/32] for T >= 64 prefill */
 };
 
 /* Descriptor for stacked 512-expert routed weights [E, out, in]. */
@@ -170,6 +175,18 @@ void launch_layernorm_bf16(
     uint32_t T, uint32_t D, float eps,
     cudaStream_t stream);
 
+/* Wave 20B: Fused LayerNorm -> MXFP8 Block-32 Quant -> SM121 TMA QMMA.SF.16832 GEMM (0-ULP bit-exact).
+ * Eliminates the 24 MiB BF16 d_idx_q_in L2-evicting round-trip for DSA idx_q_proj during prefill (T >= 64). */
+void launch_layernorm_linear_bf16(
+    const __nv_bfloat16* x,
+    const __nv_bfloat16* ln_w,
+    const __nv_bfloat16* ln_b,
+    const M5LinearWeight& W,
+    __nv_bfloat16* y,
+    __nv_bfloat16* d_ln_fallback_buf,
+    uint32_t T, float eps,
+    cudaStream_t stream);
+
 /* Plain Residual Add: dst[t, i] += src[t, i] (BF16) */
 void launch_add_bf16(
     __nv_bfloat16* dst,
@@ -234,6 +251,28 @@ bool try_launch_linear_bf16_prefill_tc(
     bool accumulate,
     cudaStream_t stream,
     float relu2_clamp = 0.0f);
+
+/* Thread-local prefill hint enabling 1-term NVFP4 OMMA.SF.16864 on interior layers
+ * (kept false on sensitive outer layers L0-L1 / L43, decode/verify, and when
+ * SPARKLES_M5_PREFILL_1TERM disables dense 1-term). */
+void m5_prefill_set_nvfp4_1term_scope(bool allow);
+void m5_prefill_set_moe_1term_scope(bool allow);
+
+/* Prefill-only MXFP4 routed experts launcher with optional fused FP32->BF16 + fc2_norm
+ * (0-ULP bit-exact to k_m5_f32_to_bf16_vec + launch_rmsnorm_bf16). */
+bool try_launch_m5_routed_experts_mxfp4_prefill_tc_ex(
+    const __nv_bfloat16* x_latent,
+    const M5ExpertWeights& experts,
+    const int32_t* topk_ids,
+    const float* topk_weights,
+    __nv_bfloat16* out_latent,
+    __nv_bfloat16* mid_scratch,
+    float* acc_scratch,
+    uint32_t T, uint32_t top_k,
+    float clamp_val,
+    const __nv_bfloat16* fc2_norm_w,
+    float fc2_norm_eps,
+    cudaStream_t stream);
 
 /* Fused dual-weight BF16 projection sharing one x_in read (DSA indexer wk + weights_proj):
  *   Y_k[T, W_k.rows] = X[T, cols] @ W_k^T
@@ -329,6 +368,18 @@ void launch_mark_seen_token(
     uint32_t* d_seen_mask,
     uint32_t V,
     int32_t tok_id,
+    cudaStream_t stream);
+
+/* Apply per-slot allowed-token vocab bitmasks in-place on [B, V] FP32 logits before sampling.
+ * For each batch row b in [0, B), slot = d_slot_ids ? d_slot_ids[b] : b:
+ * if d_mask_active[slot] != 0, sets logits[b*V + v] = -INFINITY wherever bit v of
+ * d_vocab_masks[slot * mask_words] is 0. Zero DRAM work on inactive slots. */
+void launch_apply_vocab_bitmask(
+    float* d_logits_fp32,
+    const uint32_t* d_vocab_masks,
+    const uint8_t* d_mask_active,
+    const uint32_t* d_slot_ids,
+    uint32_t B, uint32_t V, uint32_t mask_words,
     cudaStream_t stream);
 
 /* ============================================================================

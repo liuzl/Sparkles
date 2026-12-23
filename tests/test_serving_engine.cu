@@ -22,6 +22,7 @@
 #include "qwen4_tokenizer.h"
 #include "qwen4_bpe.h"
 #include "qwen4_backend.h"
+#include "core/json_schema_grammar.h"
 #include "core/sparkles_registry.h"
 #include "core/steering_svec.h"
 #include "sparkles_jinja.h"
@@ -289,7 +290,7 @@ struct SyntheticModel {
             std::vector<__nv_bfloat16> tbl((size_t)cfg.ple_total_rows * cfg.ple_row_dim);
             for (auto& x : tbl) x = __float2bfloat16_rn(dist(rng));
             ple.ngram_table = alloc_dev(tbl);
-            ple.ple_is_fp8  = false;
+            ple.ple_fmt     = 0;
             ple.ngram_total_rows = cfg.ple_total_rows;
             std::vector<int64_t> mult = {1000003LL, 2000003LL, 3000017LL};
             std::vector<int64_t> offs(cfg.ple_n_heads()), vocs(cfg.ple_n_heads(), 128LL);
@@ -648,6 +649,9 @@ static void test_continuous_batching_isolation() {
     const uint32_t V = 256u;
     SyntheticModel sm;
     sm.build(V, 64u, false);
+    /* Test 3 sets ignore_eos=true on all scheduler requests; disable synthetic EOS on ref too so random V=256 argmax never stops early (ple_eos_id stays intact). */
+    sm.cfg.eos_token_id_0 = -1;
+    sm.cfg.eos_token_id_1 = -1;
 
     std::mt19937 rng(9999u);
     std::uniform_int_distribution<int32_t> tdist(0, (int32_t)(V - 4u));
@@ -1298,6 +1302,7 @@ static void test_tool_calling_and_jinja() {
             d_mal.push_token(tid);
             if (d_mal.has_tool_error()) break;
         }
+        d_mal.finish();
         if (!d_mal.has_tool_error() || d_mal.has_tool_calls()) {
             fprintf(stderr, "FAIL Test 5D: malformed tool call was not rejected!\n");
             exit(1);
@@ -1370,6 +1375,7 @@ static void test_tool_calling_and_jinja() {
             d_nonl.push_token(tid);
             if (d_nonl.has_tool_error()) break;
         }
+        d_nonl.finish();
         if (!d_nonl.has_tool_error() || d_nonl.has_tool_calls()) {
             fprintf(stderr, "FAIL Test 5D: missing newline before </parameter> after streamed chunks was not rejected!\n");
             exit(1);
@@ -2284,12 +2290,12 @@ static void test_serving_batch_dflash2_and_gdn_state_bf16() {
     for (int i = 0; i < 3; ++i) {
         std::vector<int32_t> got = collect_tokens(hs[i]);
         if (got != refs_ckpt[i]) {
-            fprintf(stderr, "Test 11C mismatch req %d (got.size=%zu, df_steps=%llu)\n",
-                    i, got.size(), (unsigned long long)sched.stats().spec_dflash2_steps);
+            fprintf(stderr, "Test 11C mismatch req %d (got.size=%zu, suffix_steps=%llu)\n",
+                    i, got.size(), (unsigned long long)sched.stats().spec_suffix_steps);
             assert(false);
         }
     }
-    assert(sched.stats().spec_dflash2_steps > 0u);
+    assert(sched.stats().spec_suffix_steps > 0u);
 
     /* Now submit a mixed wave: 2 greedy (hitting BF16 GDN prefix cache!) + 1 stochastic (temp=0.8) */
     std::vector<std::shared_ptr<RequestHandle>> hm(3);
@@ -2737,7 +2743,7 @@ static void test_lossless_stochastic_spec_and_mixed_waves() {
         std::vector<std::vector<int32_t>> df_run1, df_run2;
         run_mixed_c4(sched_df, df_run1);
         const SchedulerStats df_st = sched_df.stats();
-        assert(df_st.spec_dflash2_steps > 0u);
+        assert(df_st.spec_suffix_steps > 0u);
         assert(df_run1[0] == greedy_refs[0]);
         assert(df_run1[1] == greedy_refs[1]);
         assert(df_run1[2].size() == GEN_N && df_run1[3].size() == GEN_N);
@@ -2750,7 +2756,7 @@ static void test_lossless_stochastic_spec_and_mixed_waves() {
         qwen4_engine_free(eng_df);
         qwen4_engine_free(eng_ref);
         printf("  PASS (mixed T=0/T=0.6 Batched MTP-1 steps=%llu + Batched DF/Suffix steps=%llu: greedy 100%% exact, seed=1234 100%% reproducible!)\n",
-               (unsigned long long)mtp_steps_1, (unsigned long long)df_st.spec_dflash2_steps);
+               (unsigned long long)mtp_steps_1, (unsigned long long)df_st.spec_suffix_steps);
     }
 }
 
@@ -3423,15 +3429,15 @@ static void test_speculative_tier_transitions() {
         }
         const SchedulerStats st = sched.stats();
         if (!(saw_b8 && saw_b4 && saw_b1)) {
-            fprintf(stderr, "17A tier flags: b8=%d b4=%d b1=%d mtp=%llu df=%llu\n",
+            fprintf(stderr, "17A tier flags: b8=%d b4=%d b1=%d mtp=%llu suffix=%llu\n",
                     (int)saw_b8, (int)saw_b4, (int)saw_b1,
                     (unsigned long long)st.spec_batch_mtp_steps,
-                    (unsigned long long)st.spec_dflash2_steps);
+                    (unsigned long long)st.spec_suffix_steps);
             fflush(stderr);
             assert(false);
         }
         assert(st.spec_batch_mtp_steps > 0u);
-        assert(st.spec_dflash2_steps > 0u);
+        assert(st.spec_suffix_steps > 0u);
         for (int i = 0; i < 8; ++i) {
             std::vector<int32_t> got = collect_tokens(hs[i]);
             std::vector<int32_t> exp(greedy_refs[i].begin(), greedy_refs[i].begin() + (ptrdiff_t)lens[i]);
@@ -3453,7 +3459,7 @@ static void test_speculative_tier_transitions() {
 
     /* 17B: Ramp-up & drain B=1 (BLOCK_SPEC, lazy MTP stash) -> B=6 (MTP-1 flush & run) -> B=3 (BLOCK_SPEC), greedy bit-exact */
     {
-        const uint64_t df_0  = sched.stats().spec_dflash2_steps;
+        const uint64_t df_0  = sched.stats().spec_suffix_steps;
         const uint64_t mtp_0 = sched.stats().spec_batch_mtp_steps;
 
         RequestSpec r0{};
@@ -3464,10 +3470,10 @@ static void test_speculative_tier_transitions() {
         hs[0] = sched.submit(std::move(r0));
 
         /* Advance B=1 on slot 0 until >= 2 BLOCK_SPEC steps have accumulated lazy MTP pending rows */
-        while (sched.has_pending_work() && (sched.stats().spec_dflash2_steps - df_0) < 2u) {
+        while (sched.has_pending_work() && (sched.stats().spec_suffix_steps - df_0) < 2u) {
             sched.step_once();
         }
-        const uint64_t df_after_b1 = sched.stats().spec_dflash2_steps;
+        const uint64_t df_after_b1 = sched.stats().spec_suffix_steps;
         assert(df_after_b1 >= df_0 + 2u);
 
         /* Inject 5 new requests -> B ramps up to 6 (MTP-1), then drains to B=3 (BLOCK_SPEC)! */
@@ -3486,12 +3492,12 @@ static void test_speculative_tier_transitions() {
             const SchedulerStats st = sched.stats();
             if (st.spec_batch_mtp_steps > mtp_0 && !saw_mtp_b6) {
                 saw_mtp_b6 = true;
-                df_at_b6 = st.spec_dflash2_steps;
+                df_at_b6 = st.spec_suffix_steps;
             }
         }
         const SchedulerStats st = sched.stats();
         assert(saw_mtp_b6 && st.spec_batch_mtp_steps > mtp_0);
-        assert(st.spec_dflash2_steps > df_at_b6); /* Resumed BLOCK_SPEC on B=3 drain! */
+        assert(st.spec_suffix_steps > df_at_b6); /* Resumed BLOCK_SPEC on B=3 drain! */
         for (int i = 0; i < 6; ++i) {
             std::vector<int32_t> got = collect_tokens(hs[i]);
             std::vector<int32_t> exp(greedy_refs[i].begin(), greedy_refs[i].begin() + (ptrdiff_t)lens[i]);
@@ -3506,7 +3512,7 @@ static void test_speculative_tier_transitions() {
         auto run_mixed_b8_drain = [&](std::vector<std::vector<int32_t>>& outs, uint64_t& d_mtp, uint64_t& d_df) {
             const uint32_t lens[8] = {28u, 18u, 18u, 18u, 8u, 8u, 8u, 8u};
             const uint64_t m0 = sched.stats().spec_batch_mtp_steps;
-            const uint64_t f0 = sched.stats().spec_dflash2_steps;
+            const uint64_t f0 = sched.stats().spec_suffix_steps;
             std::vector<std::shared_ptr<RequestHandle>> hs(8);
             for (int i = 0; i < 8; ++i) {
                 RequestSpec r{};
@@ -3524,7 +3530,7 @@ static void test_speculative_tier_transitions() {
             outs.resize(8);
             for (int i = 0; i < 8; ++i) outs[i] = collect_tokens(hs[i]);
             d_mtp = sched.stats().spec_batch_mtp_steps - m0;
-            d_df  = sched.stats().spec_dflash2_steps - f0;
+            d_df  = sched.stats().spec_suffix_steps - f0;
             sched.clear_caches();
             assert(sched.stats().kv_pages_used == 0u);
         };
@@ -3632,14 +3638,14 @@ static void test_stochastic_graph_precapture_warmup() {
         auto h = sched.submit(std::move(r));
         while (sched.has_pending_work()) sched.step_once();
         assert(collect_tokens(h).size() == 16u);
-        assert(sched.stats().spec_dflash2_steps > 0u);
+        assert(sched.stats().spec_suffix_steps > 0u);
         assert(qwen4_engine_lazy_graph_captures(eng_tier) == 0ull);
         sched.clear_caches();
     }
 
     /* Cold c4 mixed T=0.0/T=0.6 (batched B=4 BLOCK_SPEC stochastic) */
     {
-        const uint64_t df0 = sched.stats().spec_dflash2_steps;
+        const uint64_t df0 = sched.stats().spec_suffix_steps;
         std::vector<std::shared_ptr<RequestHandle>> hs(4);
         for (int i = 0; i < 4; ++i) {
             RequestSpec r{};
@@ -3655,7 +3661,7 @@ static void test_stochastic_graph_precapture_warmup() {
         }
         while (sched.has_pending_work()) sched.step_once();
         for (int i = 0; i < 4; ++i) assert(collect_tokens(hs[i]).size() == 14u);
-        assert(sched.stats().spec_dflash2_steps > df0);
+        assert(sched.stats().spec_suffix_steps > df0);
         assert(qwen4_engine_lazy_graph_captures(eng_tier) == 0ull);
         sched.clear_caches();
     }
@@ -7033,7 +7039,7 @@ public:
     static constexpr int32_t TOK_THINK_CLOSE = 901;
     static constexpr int32_t TOK_EOS         = 902;
 
-    enum class SpecMode { NONE = 0, SLOT0 = 1, BATCH_BLOCK = 2, BATCH_MTP = 3 };
+    enum class SpecMode { NONE = 0, SLOT0 = 1, BATCH_BLOCK = 2, BATCH_MTP = 3, SLOT0_MTP_SUFFIX = 4 };
 
     explicit MockThinkingBudgetBackend(SpecMode mode = SpecMode::NONE) : mode_(mode) {
         caps_.model_arch           = "mock_think_budget";
@@ -7063,6 +7069,14 @@ public:
             caps_.has_batch_mtp   = true;
             caps_.batch_mtp_cap   = 4u;
             caps_.batch_mtp_depth = 2u;
+        } else if (mode_ == SpecMode::SLOT0_MTP_SUFFIX) {
+            caps_.has_speculation = true;
+            caps_.has_block_spec  = false;
+            caps_.has_mtp         = true;
+            caps_.has_batch_mtp   = true;
+            caps_.batch_mtp_cap   = 4u;
+            caps_.batch_mtp_depth = 2u;
+            caps_.has_suffix_spec = true;
         }
         reset_all();
     }
@@ -7095,6 +7109,9 @@ public:
     uint32_t session_pos(uint32_t sess) const override { return pos_[sess]; }
     uint32_t mtp_slot_pos(uint32_t sess) const override { return (pos_[sess] > 0u) ? (pos_[sess] - 1u) : 0u; }
     bool block_spec_slot_valid(uint32_t) const override { return caps_.has_block_spec; }
+    bool suffix_batch_has_match(uint32_t, const uint32_t*) const override {
+        return caps_.has_suffix_spec && ((spec_slot0_calls % 2u) == 0u);
+    }
     bool set_session_pages(uint32_t, const int32_t*, uint32_t) override { return true; }
     bool copy_kv_page(int32_t, int32_t) override { return true; }
 
@@ -7252,6 +7269,8 @@ static void test_thinking_budget_enforcement() {
             100, 101, 102, 103, 104, MockThinkingBudgetBackend::TOK_THINK_CLOSE, 200, 201, 202
         };
         assert(out == expected);
+        assert(h->reasoning_tokens == 5u);
+        assert(h->reasoning_tokens <= h->completion_tokens);
 
         std::vector<int32_t> expected_kv = think_prompt;
         expected_kv.insert(expected_kv.end(), expected.begin(), expected.end());
@@ -7279,8 +7298,12 @@ static void test_thinking_budget_enforcement() {
             100, 101, 102, 103, 104, 105, 106, MockThinkingBudgetBackend::TOK_THINK_CLOSE, 200, 201, 202
         };
         assert(out == expected);
+        assert(h->reasoning_tokens == 7u);
+        assert(h->reasoning_tokens <= h->completion_tokens);
         assert(be.spec_slot0_calls > 0u);
         assert(be.decode_batch_calls >= 1u);
+        assert(sched.stats().spec_dflash2_steps > 0u);
+        assert(sched.stats().spec_solo_mtp_steps == 0u);
 
         std::vector<int32_t> expected_kv = think_prompt;
         expected_kv.insert(expected_kv.end(), expected.begin(), expected.end());
@@ -7312,10 +7335,14 @@ static void test_thinking_budget_enforcement() {
         const std::vector<int32_t> o0 = collect_tokens(h0);
         const std::vector<int32_t> o1 = collect_tokens(h1);
         assert(o0.size() == 6u + 1u + 3u);
+        assert(h0->reasoning_tokens == 6u);
+        assert(h0->reasoning_tokens <= h0->completion_tokens);
         assert(o0[6] == MockThinkingBudgetBackend::TOK_THINK_CLOSE);
         assert(o0[7] == 200 && o0[8] == 201 && o0[9] == 202);
 
         assert(o1.size() == 18u + 1u + 3u);
+        assert(h1->reasoning_tokens == 18u);
+        assert(h1->reasoning_tokens <= h1->completion_tokens);
         assert(o1[18] == MockThinkingBudgetBackend::TOK_THINK_CLOSE);
         assert(o1[19] == 200 && o1[20] == 201 && o1[21] == 202);
 
@@ -7343,6 +7370,8 @@ static void test_thinking_budget_enforcement() {
             100, MockThinkingBudgetBackend::TOK_THINK_CLOSE, 200, 201, 202
         };
         assert(collect_tokens(h) == expected);
+        assert(h->reasoning_tokens == 1u);
+        assert(h->reasoning_tokens <= h->completion_tokens);
     }
     {
         /* budget >= max_tokens */
@@ -7357,6 +7386,8 @@ static void test_thinking_budget_enforcement() {
         while (sched.has_pending_work()) sched.step_once();
         const std::vector<int32_t> expected = {100, 101, 102, 103};
         assert(collect_tokens(h) == expected);
+        assert(h->reasoning_tokens == 4u);
+        assert(h->reasoning_tokens <= h->completion_tokens);
     }
     {
         /* start_in_think == false (no-op) */
@@ -7371,6 +7402,7 @@ static void test_thinking_budget_enforcement() {
         while (sched.has_pending_work()) sched.step_once();
         const std::vector<int32_t> expected = {200, 201, 202};
         assert(collect_tokens(h) == expected);
+        assert(h->reasoning_tokens == 0u);
     }
     {
         /* cfg.think_close_id < 0 (no-op) */
@@ -7385,6 +7417,8 @@ static void test_thinking_budget_enforcement() {
         while (sched.has_pending_work()) sched.step_once();
         const std::vector<int32_t> expected = {100, 101, 102, 103, 104};
         assert(collect_tokens(h) == expected);
+        assert(h->reasoning_tokens == 5u);
+        assert(h->reasoning_tokens <= h->completion_tokens);
     }
     {
         /* Natural </think> before budget (untouched) */
@@ -7402,6 +7436,7 @@ static void test_thinking_budget_enforcement() {
             100, 101, 102, MockThinkingBudgetBackend::TOK_THINK_CLOSE, 200, 201, 202
         };
         assert(collect_tokens(h) == expected);
+        assert(h->reasoning_tokens == 3u);
     }
     {
         /* Dynamic <think> opened mid-generation with budget == 3 */
@@ -7422,10 +7457,1004 @@ static void test_thinking_budget_enforcement() {
             200, 201, 202
         };
         assert(collect_tokens(h) == expected);
+        assert(h->reasoning_tokens == 3u);
+        assert(h->reasoning_tokens <= h->completion_tokens);
+    }
+
+    /* 31E: Non-block-spec MTP+Suffix backend must NEVER increment spec_dflash2_steps */
+    {
+        MockThinkingBudgetBackend be(MockThinkingBudgetBackend::SpecMode::SLOT0_MTP_SUFFIX);
+        be.content_target_len = 16u;
+        SparklesScheduler sched(&be, make_cfg());
+        RequestSpec r{};
+        r.prompt_tokens  = plain_prompt;
+        r.max_tokens     = 24u;
+        r.start_in_think = false;
+        auto h = sched.submit(r);
+        while (sched.has_pending_work()) sched.step_once();
+        const std::vector<int32_t> out = collect_tokens(h);
+        assert(out.size() == 16u);
+        assert(h->reasoning_tokens == 0u);
+        const SchedulerStats st = sched.stats();
+        assert(st.spec_dflash2_steps == 0u);
+        assert(st.spec_solo_mtp_steps > 0u);
+        assert(st.spec_suffix_steps > 0u);
+        assert(st.spec_drafted_tokens > 0u);
+        assert(st.spec_accepted_tokens > 0u);
     }
 
     printf("  PASS (31A AR + visible-key callback, 31B slot0 spec, 31C B=2 BLOCK_SPEC & MTP1, "
-           "31D edge cases: budget=1, >=max_tokens, !start_in_think, close_id<0, natural close, dynamic open!)\n");
+           "31D edge cases + reasoning_tokens, 31E non-block-spec MTP+Suffix counter isolation!)\n");
+}
+
+/* ============================================================================
+ * Test 32: SRPT Equal-Length FIFO Tie-Break (SPARKLES_SRPT_FIFO_BAND)
+ *   - Pure deterministic CPU scheduler test (MockC4SpecBackend):
+ *     32A: Cross-boundary 4100 vs 3900 FIFO tie-break (no 4096 bucket artifact)
+ *          vs strict SRPT (SPARKLES_SRPT_FIFO_BAND=0) A/B verification.
+ *     32B: Staggered C4 with jittered lengths (Stream #3 longer by +900 tok than
+ *          Stream #4) completes in strict FIFO order and cuts Stream #3 TTFT > 1.5 s.
+ *     32C: Short interactive prompt (256 tok) STILL preempts long prefill (8192 tok)
+ *          immediately via SRPT in both pure ragged and mixed prefill+decode waves.
+ *     32D: Non-transitive chain (12000, 8000, 4500) completes deterministically with
+ *          zero comparator UB and exact output parity.
+ * ============================================================================ */
+static void test_srpt_fifo_equal_length_tiebreak() {
+    printf("[Test 32] SRPT Equal-Length FIFO Tie-Break (SPARKLES_SRPT_FIFO_BAND, Cross-Boundary & SRPT Preemption)...\n");
+
+    struct ScopedEnvVar {
+        const char* name;
+        bool        had_prev = false;
+        std::string prev_val;
+        explicit ScopedEnvVar(const char* n) : name(n) {
+            if (const char* v = getenv(name)) {
+                had_prev = true;
+                prev_val = v;
+            }
+        }
+        void set(const char* val) const { setenv(name, val, 1); }
+        void unset() const { unsetenv(name); }
+        ~ScopedEnvVar() {
+            if (had_prev) setenv(name, prev_val.c_str(), 1);
+            else          unsetenv(name);
+        }
+    };
+
+    ScopedEnvVar band_env("SPARKLES_SRPT_FIFO_BAND");
+
+    auto make_prompt = [](uint32_t seed_id, uint32_t len) {
+        std::vector<int32_t> p(len);
+        for (uint32_t j = 0u; j < len; ++j) {
+            p[j] = (int32_t)((seed_id * 257u + j * 19u + 5u) % 900u) + 1;
+        }
+        return p;
+    };
+
+    /* 32A: Cross-4096-boundary 4100 (arrived 1st) vs 3900 (arrived 2nd) */
+    {
+        const std::vector<int32_t> p_first  = make_prompt(1u, 4100u);
+        const std::vector<int32_t> p_second = make_prompt(2u, 3900u);
+        const std::vector<int32_t> ref0     = MockC4SpecBackend::reference_generate(p_first, 8u);
+        const std::vector<int32_t> ref1     = MockC4SpecBackend::reference_generate(p_second, 8u);
+
+        /* Default SPARKLES_SRPT_FIFO_BAND=4096: 4100 < 3900 + 4096 -> Stream 0 wins Wave 1! */
+        band_env.unset();
+        {
+            MockC4SpecBackend mock;
+            SchedulerConfig scfg{};
+            scfg.max_prefix_checkpoints = 0u;
+            SparklesScheduler sched(&mock, scfg);
+
+            RequestSpec r0{}; r0.prompt_tokens = p_first;  r0.max_tokens = 8u; r0.ignore_eos = true;
+            RequestSpec r1{}; r1.prompt_tokens = p_second; r1.max_tokens = 8u; r1.ignore_eos = true;
+            auto h0 = sched.submit(r0);
+            auto h1 = sched.submit(r1);
+
+            /* Step 1 MUST run Stream 0 (4100, earlier arrival) for the full 4096-tok wave! */
+            sched.step_once();
+            const SchedulerStats st1 = sched.stats(true);
+            int p0_done = -1, p1_done = -1;
+            for (const auto& sl : st1.slots) {
+                if (sl.request_id == h0->id) p0_done = sl.prefill_done;
+                if (sl.request_id == h1->id) p1_done = sl.prefill_done;
+            }
+            assert(p0_done == 4096);
+            assert(p1_done == 0);
+
+            while (sched.has_pending_work()) sched.step_once();
+            assert(collect_tokens(h0) == ref0);
+            assert(collect_tokens(h1) == ref1);
+        }
+
+        /* Explicit SPARKLES_SRPT_FIFO_BAND=0: strict SRPT lets 3900 preempt 4100 on Step 1! */
+        band_env.set("0");
+        {
+            MockC4SpecBackend mock;
+            SchedulerConfig scfg{};
+            scfg.max_prefix_checkpoints = 0u;
+            SparklesScheduler sched(&mock, scfg);
+
+            RequestSpec r0{}; r0.prompt_tokens = p_first;  r0.max_tokens = 8u; r0.ignore_eos = true;
+            RequestSpec r1{}; r1.prompt_tokens = p_second; r1.max_tokens = 8u; r1.ignore_eos = true;
+            auto h0 = sched.submit(r0);
+            auto h1 = sched.submit(r1);
+
+            uint32_t first_step[2] = {0u, 0u};
+            uint32_t step = 0u;
+            std::vector<int32_t> g0, g1;
+            while (sched.has_pending_work()) {
+                ++step;
+                sched.step_once();
+                TokenEvent ev{};
+                bool to = false;
+                while (h0->pop_event_for(ev, 0u, to)) {
+                    if (ev.is_token) {
+                        if (first_step[0] == 0u) first_step[0] = step;
+                        g0.push_back(ev.token_id);
+                    }
+                }
+                while (h1->pop_event_for(ev, 0u, to)) {
+                    if (ev.is_token) {
+                        if (first_step[1] == 0u) first_step[1] = step;
+                        g1.push_back(ev.token_id);
+                    }
+                }
+            }
+            assert(first_step[1] == 1u && first_step[0] > first_step[1]);
+            assert(g0 == ref0 && g1 == ref1);
+        }
+    }
+
+    /* 32B: Staggered C4 with jittered lengths (Stream #3 = 16100 > Stream #4 = 15200):
+     *      Default FIFO-band finishes strictly 0 < 1 < 2 < 3 and cuts Stream #3 TTFT by > 1.5 s
+     *      vs strict SRPT (BAND=0), which inverts Stream #4 ahead of Stream #3! */
+    {
+        const uint32_t lens[4] = {15500u, 15700u, 16100u, 15200u};
+        const double arrival_ts[4] = {0.0, 1.0, 2.0, 3.0};
+        constexpr uint32_t OUT_LEN = 32u;
+        std::vector<std::vector<int32_t>> prompts(4), refs(4);
+        for (int i = 0; i < 4; ++i) {
+            prompts[i] = make_prompt(10u + (uint32_t)i, lens[i]);
+            refs[i]    = MockC4SpecBackend::reference_generate(prompts[i], OUT_LEN);
+        }
+
+        auto run_staggered_c4 = [&](const char* band_val, std::vector<double>& out_ttft) {
+            if (band_val) band_env.set(band_val);
+            else          band_env.unset();
+            MockC4SpecBackend mock;
+            SchedulerConfig scfg{};
+            SparklesScheduler sched(&mock, scfg);
+
+            std::vector<std::shared_ptr<RequestHandle>> hs(4);
+            std::vector<std::vector<int32_t>> got(4);
+            out_ttft.assign(4, -1.0);
+            uint32_t next_sub = 0u;
+
+            auto submit_ready = [&]() {
+                while (next_sub < 4u && mock.sim_time_sec >= arrival_ts[next_sub]) {
+                    RequestSpec r{};
+                    r.prompt_tokens = prompts[next_sub];
+                    r.max_tokens    = OUT_LEN;
+                    r.ignore_eos    = true;
+                    hs[next_sub] = sched.submit(std::move(r));
+                    ++next_sub;
+                }
+            };
+            auto drain = [&]() {
+                for (uint32_t i = 0u; i < next_sub; ++i) {
+                    TokenEvent ev{};
+                    bool to = false;
+                    while (hs[i]->pop_event_for(ev, 0u, to)) {
+                        if (ev.is_token) {
+                            if (out_ttft[i] < 0.0) out_ttft[i] = mock.sim_time_sec - arrival_ts[i];
+                            got[i].push_back(ev.token_id);
+                        }
+                    }
+                }
+            };
+
+            submit_ready();
+            while (next_sub < 4u || sched.has_pending_work()) {
+                sched.step_once();
+                drain();
+                submit_ready();
+            }
+            drain();
+            for (int i = 0; i < 4; ++i) {
+                assert(got[i] == refs[i]);
+                assert(out_ttft[i] > 0.0);
+            }
+        };
+
+        std::vector<double> ttft_fifo, ttft_strict;
+        run_staggered_c4(nullptr, ttft_fifo);
+        run_staggered_c4("0", ttft_strict);
+
+        /* Under strict SRPT (BAND=0), Stream #4 (15200) preempts Stream #3 (16100) */
+        assert(ttft_strict[3] + arrival_ts[3] < ttft_strict[2] + arrival_ts[2]);
+        /* Under default FIFO-band (4096), Stream #3 completes strictly before Stream #4 */
+        assert(ttft_fifo[0] + arrival_ts[0] < ttft_fifo[1] + arrival_ts[1]);
+        assert(ttft_fifo[1] + arrival_ts[1] < ttft_fifo[2] + arrival_ts[2]);
+        assert(ttft_fifo[2] + arrival_ts[2] < ttft_fifo[3] + arrival_ts[3]);
+        /* Stream #3 TTFT improves by > 1.5 s (eliminating the tail straggler!) */
+        assert(ttft_fifo[2] + 1.5 < ttft_strict[2]);
+    }
+
+    /* 32C: Short interactive prompt (256 tok) STILL preempts long prefill (8192 tok) immediately! */
+    band_env.unset();
+    {
+        const std::vector<int32_t> p_long  = make_prompt(20u, 8192u);
+        const std::vector<int32_t> p_short = make_prompt(21u, 256u);
+        const std::vector<int32_t> ref_l   = MockC4SpecBackend::reference_generate(p_long, 8u);
+        const std::vector<int32_t> ref_s   = MockC4SpecBackend::reference_generate(p_short, 8u);
+
+        MockC4SpecBackend mock;
+        SchedulerConfig scfg{};
+        scfg.max_prefix_checkpoints = 0u;
+        SparklesScheduler sched(&mock, scfg);
+
+        /* Submit long FIRST (id=1), short SECOND (id=2): 256 + 4096 = 4352 <= 8192 -> short wins Step 1! */
+        RequestSpec rl{}; rl.prompt_tokens = p_long;  rl.max_tokens = 8u; rl.ignore_eos = true;
+        RequestSpec rs{}; rs.prompt_tokens = p_short; rs.max_tokens = 8u; rs.ignore_eos = true;
+        auto hl = sched.submit(rl);
+        auto hs = sched.submit(rs);
+
+        uint32_t first_l = 0u, first_s = 0u, step = 0u;
+        std::vector<int32_t> gl, gs;
+        while (sched.has_pending_work()) {
+            ++step;
+            sched.step_once();
+            TokenEvent ev{};
+            bool to = false;
+            while (hl->pop_event_for(ev, 0u, to)) {
+                if (ev.is_token) { if (first_l == 0u) first_l = step; gl.push_back(ev.token_id); }
+            }
+            while (hs->pop_event_for(ev, 0u, to)) {
+                if (ev.is_token) { if (first_s == 0u) first_s = step; gs.push_back(ev.token_id); }
+            }
+        }
+        assert(first_s == 1u && first_s < first_l);
+        assert(gl == ref_l && gs == ref_s);
+    }
+
+    /* 32D: Non-transitive chain (12000, 8000, 4500) with band=4096 — zero UB, deterministic order! */
+    band_env.unset();
+    {
+        const uint32_t lens[3] = {12000u, 8000u, 4500u};
+        std::vector<std::vector<int32_t>> ps(3), refs(3), got(3);
+        for (int i = 0; i < 3; ++i) {
+            ps[i]   = make_prompt(30u + (uint32_t)i, lens[i]);
+            refs[i] = MockC4SpecBackend::reference_generate(ps[i], 8u);
+        }
+
+        MockC4SpecBackend mock;
+        SchedulerConfig scfg{};
+        scfg.max_prefix_checkpoints = 0u;
+        SparklesScheduler sched(&mock, scfg);
+
+        std::vector<std::shared_ptr<RequestHandle>> hs(3);
+        for (int i = 0; i < 3; ++i) {
+            RequestSpec r{}; r.prompt_tokens = ps[i]; r.max_tokens = 8u; r.ignore_eos = true;
+            hs[i] = sched.submit(std::move(r));
+        }
+        uint32_t first_step[3] = {0u, 0u, 0u};
+        uint32_t step = 0u;
+        while (sched.has_pending_work()) {
+            ++step;
+            sched.step_once();
+            for (int i = 0; i < 3; ++i) {
+                TokenEvent ev{};
+                bool to = false;
+                while (hs[i]->pop_event_for(ev, 0u, to)) {
+                    if (ev.is_token) {
+                        if (first_step[i] == 0u) first_step[i] = step;
+                        got[i].push_back(ev.token_id);
+                    }
+                }
+            }
+        }
+        /* Iter 1: min_rem=4500, threshold=8596 -> {R1(8000,id=2), R2(4500,id=3)} -> R1 wins, then R2, then R0! */
+        assert(first_step[1] > 0u && first_step[1] < first_step[2] && first_step[2] < first_step[0]);
+        for (int i = 0; i < 3; ++i) assert(got[i] == refs[i]);
+    }
+
+    printf("  PASS (32A 4100 vs 3900 cross-boundary FIFO & BAND=0 A/B; 32B Staggered C4 FIFO order; "
+           "32C 256t SRPT immediate preemption; 32D non-transitive chain UB-free!)\n");
+}
+
+/* ============================================================================
+ * Test 33: Phase-Routed <think> Propagation & </think> Speculative Truncation
+ * ============================================================================ */
+namespace {
+
+class MockThinkPhaseBackend final : public SparklesBackend {
+public:
+    static constexpr int32_t TOK_OPEN  = 910;
+    static constexpr int32_t TOK_CLOSE = 911;
+    static constexpr int32_t TOK_EOS   = 912;
+
+    enum class TruncMode { TRANSACTIONAL_STOP_ID = 0, SCHEDULER_REWIND = 1 };
+
+    explicit MockThinkPhaseBackend(TruncMode mode,
+                                   bool enable_batch_spec = false,
+                                   bool needs_trunc = true,
+                                   bool enable_batch_mtp = false)
+        : mode_(mode), needs_trunc_(needs_trunc) {
+        caps_.model_arch           = "mock_think_phase";
+        caps_.default_model_name   = "Mock-Think-Phase";
+        caps_.max_batch            = 4u;
+        caps_.max_ctx              = 1024u;
+        caps_.vocab_size           = 1024u;
+        caps_.paged_kv             = true;
+        caps_.kv_page_tokens       = 16u;
+        caps_.kv_pool_pages        = 256u;
+        caps_.max_pages_per_seq    = 64u;
+        caps_.uses_state_snapshots = false;
+        caps_.has_prompt_logprobs  = true;
+        caps_.has_speculation      = true;
+        caps_.has_block_spec       = !enable_batch_mtp;
+        caps_.max_block_spec_emit  = 4u;
+        if (enable_batch_spec) {
+            caps_.has_batch_block_spec = true;
+            caps_.batch_block_spec_cap = 4u;
+        }
+        if (enable_batch_mtp) {
+            caps_.has_mtp         = true;
+            caps_.has_batch_mtp   = true;
+            caps_.batch_mtp_cap   = 4u;
+            caps_.batch_mtp_depth = 3u;
+        }
+        caps_.eos_token_ids = {TOK_EOS};
+        reset_all();
+    }
+
+    void reset_all() {
+        pos_.assign(caps_.max_batch, 0u);
+        kv_tokens_.assign(caps_.max_batch, {});
+        think_phase_log.clear();
+        prefill_in_think_flags.clear();
+        spec_in_think_flags.clear();
+        spec_emit_counts.clear();
+        decode_in_think_flags.clear();
+        rewind_calls = 0u;
+        cur_in_think_ = false;
+        cur_spec_stop_id_ = -1;
+    }
+
+    const BackendCapabilities& caps() const override { return caps_; }
+    double gpu_allocated_gb() const override { return 0.0; }
+    void sync_stream() override {}
+    void reset_session(uint32_t sess) override {
+        pos_[sess] = 0u;
+        kv_tokens_[sess].clear();
+    }
+    uint32_t session_pos(uint32_t sess) const override { return pos_[sess]; }
+    uint32_t mtp_slot_pos(uint32_t sess) const override { return pos_[sess] > 0u ? (pos_[sess] - 1u) : 0u; }
+    bool block_spec_slot_valid(uint32_t) const override { return caps_.has_block_spec; }
+    bool set_session_pages(uint32_t, const int32_t*, uint32_t) override { return true; }
+    bool copy_kv_page(int32_t, int32_t) override { return true; }
+
+    bool needs_think_phase_truncation() const override { return needs_trunc_; }
+
+    void set_decode_think_phase(bool in_think, int32_t spec_stop_token_id) override {
+        cur_in_think_     = in_think;
+        cur_spec_stop_id_ = spec_stop_token_id;
+        think_phase_log.push_back({in_think, spec_stop_token_id});
+    }
+
+    bool rewind_slot_to_pos(uint32_t sess, uint32_t target_pos) override {
+        if (mode_ != TruncMode::SCHEDULER_REWIND) return false;
+        if (target_pos > pos_[sess]) return false;
+        pos_[sess] = target_pos;
+        kv_tokens_[sess].resize(target_pos);
+        ++rewind_calls;
+        return true;
+    }
+
+    bool prefill_chunk(uint32_t sess, const int32_t* tokens, uint32_t T,
+                       bool compute_next_token, const SamplingParams*,
+                       int32_t* next_token_out, bool) override {
+        prefill_in_think_flags.push_back(cur_in_think_);
+        for (uint32_t i = 0u; i < T; ++i) ingest(sess, tokens[i]);
+        if (compute_next_token && next_token_out) *next_token_out = next_tok(sess);
+        return true;
+    }
+
+    bool prefill_chunk_logprobs(uint32_t sess, const int32_t* tokens, uint32_t T,
+                                const int32_t*, float* out_logprobs,
+                                bool compute_next_token, const SamplingParams*,
+                                int32_t* next_token_out, float* out_next_lp) override {
+        prefill_in_think_flags.push_back(cur_in_think_);
+        for (uint32_t i = 0u; i < T; ++i) {
+            ingest(sess, tokens[i]);
+            if (out_logprobs) out_logprobs[i] = -0.5f;
+        }
+        if (compute_next_token && next_token_out) {
+            *next_token_out = next_tok(sess);
+            if (out_next_lp) *out_next_lp = -0.25f;
+        }
+        return true;
+    }
+
+    bool decode_batch(uint32_t B, const uint32_t* slot_ids, const int32_t* input_tokens,
+                      const SamplingParams*, int32_t* next_tokens_out) override {
+        decode_in_think_flags.push_back(cur_in_think_);
+        for (uint32_t i = 0u; i < B; ++i) {
+            ingest(slot_ids[i], input_tokens[i]);
+            next_tokens_out[i] = next_tok(slot_ids[i]);
+        }
+        return true;
+    }
+
+    bool spec_step_slot0_ex(int32_t cur_tok, uint32_t max_emit, bool, bool,
+                            std::vector<int32_t>& emitted_out,
+                            uint64_t* out_drafted, uint64_t* out_accepted,
+                            const SamplingParams*, bool ignore_eos) override {
+        spec_in_think_flags.push_back(cur_in_think_);
+        const uint32_t lim = std::min<uint32_t>(max_emit, 4u);
+        emitted_out.clear();
+        int32_t tok = cur_tok;
+        for (uint32_t k = 0u; k < lim; ++k) {
+            ingest(0u, tok);
+            const int32_t nt = next_tok(0u);
+            emitted_out.push_back(nt);
+            tok = nt;
+            if (!ignore_eos && nt == TOK_EOS) break;
+            if (mode_ == TruncMode::TRANSACTIONAL_STOP_ID &&
+                cur_spec_stop_id_ >= 0 && nt == cur_spec_stop_id_) {
+                break;
+            }
+        }
+        if (out_drafted)  *out_drafted  = (lim > 0u) ? (uint64_t)(lim - 1u) : 0ull;
+        if (out_accepted) *out_accepted = (emitted_out.size() > 0u) ? (uint64_t)(emitted_out.size() - 1u) : 0ull;
+        spec_emit_counts.push_back((uint32_t)emitted_out.size());
+        return true;
+    }
+
+    bool spec_step_batch_ex(BatchSpecMode, uint32_t B, const uint32_t* slot_ids,
+                            const int32_t* input_tokens, const uint32_t* max_emit_per_slot,
+                            bool, BatchSpecResult& result,
+                            const SamplingParams*, const uint8_t* ignore_eos_mask) override {
+        spec_in_think_flags.push_back(cur_in_think_);
+        result.ran_block_verify = true;
+        for (uint32_t i = 0u; i < B; ++i) {
+            const uint32_t s = slot_ids[i];
+            const uint32_t lim = max_emit_per_slot ? std::min<uint32_t>(max_emit_per_slot[i], 4u) : 4u;
+            const bool ign = (ignore_eos_mask != nullptr && ignore_eos_mask[i] != 0u);
+            int32_t tok = input_tokens[i];
+            uint32_t cnt = 0u;
+            for (uint32_t k = 0u; k < lim; ++k) {
+                ingest(s, tok);
+                const int32_t nt = next_tok(s);
+                result.out_tokens_stride8[(size_t)i * BatchSpecResult::MAX_EMIT_PER_SLOT + k] = nt;
+                ++cnt;
+                tok = nt;
+                if (!ign && nt == TOK_EOS) break;
+                if (mode_ == TruncMode::TRANSACTIONAL_STOP_ID &&
+                    cur_spec_stop_id_ >= 0 && nt == cur_spec_stop_id_) {
+                    break;
+                }
+            }
+            result.out_counts[i] = cnt;
+            spec_emit_counts.push_back(cnt);
+            result.drafted  += (lim > 0u) ? (uint64_t)(lim - 1u) : 0ull;
+            result.accepted += (cnt > 0u) ? (uint64_t)(cnt - 1u) : 0ull;
+        }
+        return true;
+    }
+
+    const std::vector<int32_t>& slot_kv(uint32_t sess) const { return kv_tokens_[sess]; }
+
+    /* Scripted sequence: produces 2 think tokens, then TOK_CLOSE, then 3 answer tokens (300/400 if in_think!), then EOS.
+     * Answer tokens encode cur_in_think_ (+1000 if wrongly executed with in_think=true!) so any missed transition FAILS! */
+    uint32_t think_len_before_close = 2u;
+    std::vector<std::pair<bool, int32_t>> think_phase_log;
+    std::vector<bool> prefill_in_think_flags;
+    std::vector<bool> spec_in_think_flags;
+    std::vector<uint32_t> spec_emit_counts;
+    std::vector<bool> decode_in_think_flags;
+    uint32_t rewind_calls = 0u;
+
+private:
+    void ingest(uint32_t sess, int32_t tok) {
+        kv_tokens_[sess].push_back(tok);
+        pos_[sess] += 1u;
+    }
+
+    int32_t next_tok(uint32_t sess) const {
+        const auto& kv = kv_tokens_[sess];
+        bool seen_open = false, seen_close = false;
+        uint32_t n_think = 0u, n_ans = 0u;
+        for (int32_t t : kv) {
+            if (t == TOK_OPEN) { seen_open = true; continue; }
+            if (t == TOK_CLOSE) { seen_close = true; continue; }
+            if (seen_open && !seen_close) ++n_think;
+            else if (seen_close || t >= 200) ++n_ans;
+        }
+        if (seen_open && !seen_close) {
+            if (n_think >= think_len_before_close) return TOK_CLOSE;
+            /* Think tokens encode phase: 100+n if in_think=true (or prefill step), else 100+n */
+            return 100 + (int32_t)n_think;
+        }
+        if (n_ans >= 3u) return TOK_EOS;
+        /* When phase truncation is active, answer tokens MUST be generated with cur_in_think_ == false (200+n);
+         * if wrongly executed with in_think == true, returns 1200+n! When needs_trunc_ == false (default backends
+         * like M5/Inkling-2/Glimmer/default Qwen4), routing is identical across </think>, so always 200+n. */
+        return ((needs_trunc_ && cur_in_think_) ? 1200 : 200) + (int32_t)n_ans;
+    }
+
+    TruncMode                         mode_;
+    bool                              needs_trunc_      = true;
+    BackendCapabilities               caps_{};
+    std::vector<uint32_t>             pos_;
+    std::vector<std::vector<int32_t>> kv_tokens_;
+    bool                              cur_in_think_     = false;
+    int32_t                           cur_spec_stop_id_ = -1;
+};
+
+} /* namespace */
+
+static void test_think_phase_routing_and_spec_truncation() {
+    printf("[Test 33] Phase-Routed <think> Propagation & </think> Speculative Truncation...\n");
+
+    auto make_cfg = []() {
+        SchedulerConfig scfg{};
+        scfg.max_prefix_checkpoints = 4u;
+        scfg.think_open_id          = MockThinkPhaseBackend::TOK_OPEN;
+        scfg.think_close_id         = MockThinkPhaseBackend::TOK_CLOSE;
+        return scfg;
+    };
+
+    const std::vector<int32_t> think_prompt = {1, 2, 3, MockThinkPhaseBackend::TOK_OPEN};
+    const std::vector<int32_t> plain_prompt = {1, 2, 3, 4};
+
+    /* 33A & 33B: Single-slot spec truncation at </think> (both TRANSACTIONAL_STOP_ID and SCHEDULER_REWIND) */
+    for (auto tmode : {MockThinkPhaseBackend::TruncMode::TRANSACTIONAL_STOP_ID,
+                       MockThinkPhaseBackend::TruncMode::SCHEDULER_REWIND}) {
+        MockThinkPhaseBackend be(tmode, /*enable_batch_spec=*/false);
+        be.think_len_before_close = 2u; /* prefill emits 100; spec step 1 emits [101, TOK_CLOSE, ...] -> trunc at TOK_CLOSE! */
+        SparklesScheduler sched(&be, make_cfg());
+
+        RequestSpec r{};
+        r.prompt_tokens  = think_prompt;
+        r.max_tokens     = 32u;
+        r.start_in_think = true;
+
+        auto h = sched.submit(r);
+        while (sched.has_pending_work()) sched.step_once();
+        const std::vector<int32_t> out = collect_tokens(h);
+        /* Every answer token MUST be 200/201/202 (NOT 1200+), proving in_think flipped to false right after </think>! */
+        const std::vector<int32_t> expected = {
+            100, 101, MockThinkPhaseBackend::TOK_CLOSE, 200, 201, 202
+        };
+        assert(out == expected);
+
+        /* Prefill MUST have run with in_think == false */
+        assert(!be.prefill_in_think_flags.empty());
+        for (bool f : be.prefill_in_think_flags) assert(!f);
+
+        /* Spec step 0 ran in <think> (true), spec step 1 ran in Answer (false)! */
+        assert(be.spec_in_think_flags.size() >= 2u);
+        assert(be.spec_in_think_flags[0] == true);
+        assert(be.spec_in_think_flags[1] == false);
+
+        if (tmode == MockThinkPhaseBackend::TruncMode::SCHEDULER_REWIND) {
+            assert(be.rewind_calls == 1u);
+        } else {
+            assert(be.rewind_calls == 0u);
+        }
+
+        /* 100% KV parity: backend KV matches prompt + emitted tokens exactly */
+        std::vector<int32_t> exp_kv = think_prompt;
+        exp_kv.insert(exp_kv.end(), expected.begin(), expected.end());
+        assert(be.slot_kv(0u) == exp_kv);
+    }
+
+    /* 33C: Prompt logprobs (/v1/completions echo) MUST ALWAYS run with in_think == false (0.0000 Fidelity impact!) */
+    {
+        MockThinkPhaseBackend be(MockThinkPhaseBackend::TruncMode::TRANSACTIONAL_STOP_ID);
+        SparklesScheduler sched(&be, make_cfg());
+
+        RequestSpec r{};
+        r.prompt_tokens          = think_prompt;
+        r.max_tokens             = 1u;
+        r.start_in_think         = true;
+        r.return_prompt_logprobs = true;
+
+        auto h = sched.submit(r);
+        while (sched.has_pending_work()) sched.step_once();
+        assert(!be.prefill_in_think_flags.empty());
+        for (bool f : be.prefill_in_think_flags) assert(!f);
+    }
+
+    /* 33D: Batched B=2 mixed (1 in <think>, 1 in Answer) MUST pass in_think == false; homogeneous <think> passes true + truncates */
+    {
+        MockThinkPhaseBackend be(MockThinkPhaseBackend::TruncMode::SCHEDULER_REWIND, /*enable_batch_spec=*/true);
+        be.think_len_before_close = 2u;
+        SparklesScheduler sched(&be, make_cfg());
+
+        RequestSpec r0{};
+        r0.prompt_tokens  = think_prompt;
+        r0.max_tokens     = 32u;
+        r0.start_in_think = true;
+
+        RequestSpec r1{};
+        r1.prompt_tokens  = plain_prompt;
+        r1.max_tokens     = 32u;
+        r1.start_in_think = false;
+
+        auto h0 = sched.submit(r0);
+        auto h1 = sched.submit(r1);
+        while (sched.has_pending_work()) sched.step_once();
+        const std::vector<int32_t> o0 = collect_tokens(h0);
+        const std::vector<int32_t> o1 = collect_tokens(h1);
+        const std::vector<int32_t> exp0 = {100, 101, MockThinkPhaseBackend::TOK_CLOSE, 200, 201, 202};
+        const std::vector<int32_t> exp1 = {200, 201, 202};
+        assert(o0 == exp0);
+        assert(o1 == exp1);
+    }
+
+    /* 33E: Homogeneous B=2 both in <think> passes in_think=true, rewinds on </think>, then flips to false for answers! */
+    {
+        MockThinkPhaseBackend be(MockThinkPhaseBackend::TruncMode::SCHEDULER_REWIND, /*enable_batch_spec=*/true);
+        be.think_len_before_close = 2u;
+        SparklesScheduler sched(&be, make_cfg());
+
+        RequestSpec r0{};
+        r0.prompt_tokens  = think_prompt;
+        r0.max_tokens     = 32u;
+        r0.start_in_think = true;
+
+        RequestSpec r1{};
+        r1.prompt_tokens  = {5, 6, 7, MockThinkPhaseBackend::TOK_OPEN};
+        r1.max_tokens     = 32u;
+        r1.start_in_think = true;
+
+        auto h0 = sched.submit(r0);
+        auto h1 = sched.submit(r1);
+        while (sched.has_pending_work()) sched.step_once();
+        const std::vector<int32_t> exp = {100, 101, MockThinkPhaseBackend::TOK_CLOSE, 200, 201, 202};
+        assert(collect_tokens(h0) == exp);
+        assert(collect_tokens(h1) == exp);
+        assert(be.rewind_calls >= 2u);
+        assert(be.spec_in_think_flags.size() >= 2u);
+        assert(be.spec_in_think_flags[0] == true);
+        assert(be.spec_in_think_flags[1] == false);
+    }
+
+    /* 33F: Default needs_think_phase_truncation() == false MUST NOT truncate or rewind across </think>
+     * (protects M5, Inkling-2, Glimmer, and default Qwen4 from spurious spec rewinds on slot0, batch block, and batch MTP!). */
+    for (auto tmode : {MockThinkPhaseBackend::TruncMode::TRANSACTIONAL_STOP_ID,
+                       MockThinkPhaseBackend::TruncMode::SCHEDULER_REWIND}) {
+        /* Single-slot slot 0 spec */
+        {
+            MockThinkPhaseBackend be(tmode, /*enable_batch_spec=*/false, /*needs_trunc=*/false);
+            assert(be.SparklesBackend::needs_think_phase_truncation() == false);
+            assert(be.needs_think_phase_truncation() == false);
+            be.think_len_before_close = 2u;
+            SparklesScheduler sched(&be, make_cfg());
+
+            RequestSpec r{};
+            r.prompt_tokens  = think_prompt;
+            r.max_tokens     = 32u;
+            r.start_in_think = true;
+
+            auto h = sched.submit(r);
+            while (sched.has_pending_work()) sched.step_once();
+            const std::vector<int32_t> expected = {
+                100, 101, MockThinkPhaseBackend::TOK_CLOSE, 200, 201, 202
+            };
+            assert(collect_tokens(h) == expected);
+            assert(be.rewind_calls == 0u);
+            /* Must NEVER pass TOK_CLOSE as spec_stop_token_id when needs_think_phase_truncation() == false */
+            for (const auto& entry : be.think_phase_log) {
+                assert(entry.second == -1);
+            }
+            /* First spec step crossed </think> and emitted the full 4-token span [101, TOK_CLOSE, 200, 201] without truncation! */
+            assert(!be.spec_emit_counts.empty());
+            assert(be.spec_emit_counts[0] == 4u);
+            std::vector<int32_t> exp_kv = think_prompt;
+            exp_kv.insert(exp_kv.end(), expected.begin(), expected.end());
+            assert(be.slot_kv(0u) == exp_kv);
+        }
+
+        /* Batched B=2 homogeneous <think> on BOTH Fast Path A1.5 (batch block spec) AND Fast Path A2 (batch MTP)! */
+        for (bool use_mtp : {false, true}) {
+            MockThinkPhaseBackend be(tmode, /*enable_batch_spec=*/!use_mtp,
+                                     /*needs_trunc=*/false, /*enable_batch_mtp=*/use_mtp);
+            be.think_len_before_close = 2u;
+            SparklesScheduler sched(&be, make_cfg());
+
+            RequestSpec r0{};
+            r0.prompt_tokens  = think_prompt;
+            r0.max_tokens     = 32u;
+            r0.start_in_think = true;
+
+            RequestSpec r1{};
+            r1.prompt_tokens  = {5, 6, 7, MockThinkPhaseBackend::TOK_OPEN};
+            r1.max_tokens     = 32u;
+            r1.start_in_think = true;
+
+            auto h0 = sched.submit(r0);
+            auto h1 = sched.submit(r1);
+            while (sched.has_pending_work()) sched.step_once();
+            const std::vector<int32_t> exp = {100, 101, MockThinkPhaseBackend::TOK_CLOSE, 200, 201, 202};
+            assert(collect_tokens(h0) == exp);
+            assert(collect_tokens(h1) == exp);
+            assert(be.rewind_calls == 0u);
+            for (const auto& entry : be.think_phase_log) {
+                assert(entry.second == -1);
+            }
+            /* Both slots in the first batched spec wave emitted all 4 tokens across </think> without truncation! */
+            assert(be.spec_emit_counts.size() >= 2u);
+            assert(be.spec_emit_counts[0] == 4u);
+            assert(be.spec_emit_counts[1] == 4u);
+        }
+    }
+
+    printf("  PASS (33A transactional </think> stop; 33B scheduler rewind & KV parity; "
+           "33C prompt logprobs Top-8; 33D mixed B=2 conservative Top-8; 33E homogeneous B=2 <think>->Answer; "
+           "33F needs_think_phase_truncation()==false never truncates/rewinds!)\n");
+}
+
+/* ============================================================================
+ * 34. Constrained JSON Schema Decoding (Scheduler + Thinking + Budget + Mixed Batch)
+ * ============================================================================ */
+
+class MockConstrainedBackend final : public SparklesBackend {
+public:
+    static constexpr int32_t TOK_EOS         = 2;
+    static constexpr int32_t TOK_THINK_OPEN  = 34;
+    static constexpr int32_t TOK_THINK_CLOSE = 35;
+
+    std::vector<std::string> vocab;
+    std::vector<bool>        is_special;
+    std::vector<uint32_t>    pos;
+    std::vector<std::vector<uint32_t>> active_mask;
+    std::vector<bool>                  mask_enabled;
+    std::vector<int32_t>               preferred_seq; /* Preferred next token per step per slot (or fallback first allowed) */
+    std::vector<size_t>                step_idx;
+    uint64_t                           nonnull_mask_calls = 0ull;
+    uint64_t                           spec_calls         = 0ull;
+    BackendCapabilities                caps_{};
+
+    MockConstrainedBackend() {
+        vocab.resize(300u);
+        is_special.assign(300u, false);
+        for (int i = 0; i < 40; ++i) is_special[(size_t)i] = true;
+        vocab[TOK_EOS]         = "</s>";
+        vocab[TOK_THINK_OPEN]  = "[THINK]";
+        vocab[TOK_THINK_CLOSE] = "[/THINK]";
+        /* Map printable ASCII [32..126] to token IDs [100..194] */
+        for (int c = 32; c <= 126; ++c) {
+            vocab[(size_t)(100 + (c - 32))] = std::string(1, (char)c);
+        }
+        vocab[200] = "PROSE";
+        vocab[201] = "\n";
+        vocab[202] = "\"ok\"";
+        vocab[203] = "true";
+        vocab[204] = "false";
+
+        caps_.model_arch           = "mock_constrained";
+        caps_.default_model_name   = "MockConstrained";
+        caps_.max_batch            = 4u;
+        caps_.max_ctx              = 1024u;
+        caps_.vocab_size           = (uint32_t)vocab.size();
+        caps_.paged_kv             = true;
+        caps_.kv_page_tokens       = 16u;
+        caps_.kv_pool_pages        = 128u;
+        caps_.max_pages_per_seq    = 64u;
+        caps_.eos_token_ids        = {TOK_EOS};
+        caps_.has_speculation      = true;
+        caps_.has_mtp              = true;
+        caps_.has_batch_mtp        = true;
+        caps_.batch_mtp_cap        = 4u;
+        caps_.batch_mtp_depth      = 2u;
+        caps_.has_vocab_mask       = true;
+
+        pos.assign(caps_.max_batch, 0u);
+        active_mask.resize(caps_.max_batch);
+        mask_enabled.assign(caps_.max_batch, false);
+        step_idx.assign(caps_.max_batch, 0u);
+    }
+
+    static int32_t ascii_tok(char c) { return 100 + ((int32_t)(unsigned char)c - 32); }
+
+    const BackendCapabilities& caps() const override { return caps_; }
+    double gpu_allocated_gb() const override { return 0.0; }
+    void sync_stream() override {}
+    void reset_session(uint32_t s) override { pos[s] = 0u; mask_enabled[s] = false; step_idx[s] = 0u; }
+    uint32_t session_pos(uint32_t s) const override { return pos[s]; }
+    bool set_session_pages(uint32_t, const int32_t*, uint32_t) override { return true; }
+    bool copy_kv_page(int32_t, int32_t) override { return true; }
+
+    bool set_slot_vocab_mask(uint32_t sess, const uint32_t* mask_words, uint32_t num_words) override {
+        if (!mask_words || num_words == 0u) {
+            mask_enabled[sess] = false;
+            return true;
+        }
+        nonnull_mask_calls += 1ull;
+        active_mask[sess].assign(mask_words, mask_words + num_words);
+        mask_enabled[sess] = true;
+        return true;
+    }
+
+    int32_t pick_token(uint32_t sess) {
+        int32_t cand = 200; /* default prose token that MUST be blocked in JSON_BODY! */
+        if (step_idx[sess] < preferred_seq.size()) {
+            cand = preferred_seq[step_idx[sess]];
+        }
+        step_idx[sess] += 1u;
+        if (!mask_enabled[sess]) return cand;
+        auto allowed = [&](int32_t id) -> bool {
+            if (id < 0 || (uint32_t)id >= caps_.vocab_size) return false;
+            return ((active_mask[sess][(size_t)id >> 5] >> (id & 31)) & 1u) != 0u;
+        };
+        if (allowed(cand)) return cand;
+        /* Pick first allowed token in [0, V) */
+        for (uint32_t id = 0u; id < caps_.vocab_size; ++id) {
+            if (allowed((int32_t)id)) return (int32_t)id;
+        }
+        return TOK_EOS;
+    }
+
+    bool prefill_chunk(uint32_t sess, const int32_t*, uint32_t T,
+                       bool compute_next_token, const SamplingParams*,
+                       int32_t* next_token_out, bool) override {
+        pos[sess] += T;
+        if (compute_next_token && next_token_out) *next_token_out = pick_token(sess);
+        return true;
+    }
+
+    bool decode_batch(uint32_t B, const uint32_t* slot_ids, const int32_t*,
+                      const SamplingParams*, int32_t* next_tokens_out) override {
+        for (uint32_t i = 0u; i < B; ++i) {
+            uint32_t s = slot_ids[i];
+            pos[s] += 1u;
+            next_tokens_out[i] = pick_token(s);
+        }
+        return true;
+    }
+
+    uint32_t mtp_slot_pos(uint32_t sess) const override { return pos[sess] > 0u ? pos[sess] - 1u : 0u; }
+
+    bool spec_step_slot0_ex(int32_t, uint32_t, bool, bool, std::vector<int32_t>& emitted_out,
+                            uint64_t* out_drafted, uint64_t* out_accepted, const SamplingParams*, bool) override {
+        spec_calls += 1ull;
+        pos[0] += 1u;
+        emitted_out = {pick_token(0u)};
+        if (out_drafted)  *out_drafted  = 1ull;
+        if (out_accepted) *out_accepted = 1ull;
+        return true;
+    }
+    bool spec_step_batch_ex(BatchSpecMode, uint32_t, const uint32_t*, const int32_t*,
+                            const uint32_t*, bool, BatchSpecResult&, const SamplingParams*,
+                            const uint8_t*) override {
+        spec_calls += 1ull;
+        return false;
+    }
+};
+
+static void test_constrained_json_schema_decoding() {
+    printf("[Test 34] Constrained JSON Schema Decoding (Scheduler + Thinking + Budget + Mixed Batch)...\n");
+
+    MockConstrainedBackend be;
+    auto trie = VocabTrieIndex::build(
+        be.caps().vocab_size,
+        [&](int32_t id) { return be.vocab[(size_t)id]; },
+        [&](int32_t id) { return be.is_special[(size_t)id]; });
+    assert(trie != nullptr);
+
+    JsonValue sv;
+    std::string perr;
+    assert(JsonParser::parse(
+        R"({"type":"object","properties":{"ok":{"type":"boolean"}},"required":["ok"],"additionalProperties":false})",
+        sv, &perr));
+    auto grammar = JsonSchemaGrammar::compile(sv, perr);
+    assert(grammar != nullptr);
+
+    SchedulerConfig scfg{};
+    scfg.think_open_id  = MockConstrainedBackend::TOK_THINK_OPEN;
+    scfg.think_close_id = MockConstrainedBackend::TOK_THINK_CLOSE;
+    scfg.max_prefix_checkpoints = 0u;
+    SparklesScheduler sched(&be, scfg);
+
+    /* 34A: Unconstrained request incurs ZERO vocab mask calls and KEEPS speculation! */
+    {
+        be.preferred_seq = {200, 200, MockConstrainedBackend::TOK_EOS};
+        RequestSpec r{};
+        r.prompt_tokens = {50, 51, 52};
+        r.max_tokens    = 8u;
+        auto h = sched.submit(r);
+        while (sched.has_pending_work()) sched.step_once();
+        assert(be.nonnull_mask_calls == 0ull);
+        assert(be.spec_calls > 0ull);
+    }
+
+    /* 34B: Constrained request with [THINK] + thinking_budget_tokens=2 -> forces [/THINK] -> valid JSON -> EOS */
+    {
+        be.nonnull_mask_calls = 0ull;
+        be.spec_calls = 0ull;
+        /* Model wants to emit [THINK], then 5 prose tokens (budget=2 forces [/THINK]!),
+         * then prose (blocked by mask!), then exact JSON {"ok":true}, then prose (blocked -> EOS!) */
+        be.preferred_seq = {
+            MockConstrainedBackend::TOK_THINK_OPEN,
+            200, 200, 200, /* budget=2 overrides 3rd token to [/THINK] */
+            MockConstrainedBackend::ascii_tok('{'),
+            202, /* "\"ok\"" */
+            MockConstrainedBackend::ascii_tok(':'),
+            203, /* "true" */
+            MockConstrainedBackend::ascii_tok('}'),
+            200  /* prose after '}' MUST be blocked; only EOS allowed! */
+        };
+        RequestSpec r{};
+        r.prompt_tokens              = {60, 61, 62};
+        r.max_tokens                 = 32u;
+        r.thinking_budget_tokens     = 2u;
+        r.grammar                    = grammar;
+        r.vocab_trie                 = trie;
+        r.allow_think_before_grammar = true;
+        auto h = sched.submit(r);
+        while (sched.has_pending_work()) sched.step_once();
+
+        assert(be.spec_calls == 0ull);
+        assert(be.nonnull_mask_calls > 0ull);
+
+        std::string json_out;
+        bool after_think = false;
+        bool saw_think_open = false, saw_think_close = false;
+        TokenEvent ev{};
+        while (h->pop_event(ev)) {
+            if (ev.is_token) {
+                if (ev.token_id == MockConstrainedBackend::TOK_THINK_OPEN) saw_think_open = true;
+                else if (ev.token_id == MockConstrainedBackend::TOK_THINK_CLOSE) { saw_think_close = true; after_think = true; }
+                else if (after_think) json_out += be.vocab[(size_t)ev.token_id];
+            }
+            if (ev.finished) assert(ev.finish_reason == "stop");
+        }
+        assert(saw_think_open && saw_think_close);
+        assert(json_out == R"({"ok":true})");
+    }
+
+    /* 34C: Mixed concurrent B=2 batch (unconstrained + constrained) isolates masks cleanly */
+    {
+        sched.clear_caches();
+        be.preferred_seq = {
+            MockConstrainedBackend::ascii_tok('{'),
+            202, MockConstrainedBackend::ascii_tok(':'), 204, MockConstrainedBackend::ascii_tok('}'),
+            200, MockConstrainedBackend::TOK_EOS
+        };
+        RequestSpec r_free{};
+        r_free.prompt_tokens = {70, 71, 72};
+        r_free.max_tokens    = 6u;
+
+        RequestSpec r_cons{};
+        r_cons.prompt_tokens              = {80, 81, 82};
+        r_cons.max_tokens                 = 16u;
+        r_cons.grammar                    = grammar;
+        r_cons.vocab_trie                 = trie;
+        r_cons.allow_think_before_grammar = false;
+
+        auto h_free = sched.submit(r_free);
+        auto h_cons = sched.submit(r_cons);
+        while (sched.has_pending_work()) sched.step_once();
+
+        std::string cons_json;
+        TokenEvent ev{};
+        while (h_cons->pop_event(ev)) {
+            if (ev.is_token) cons_json += be.vocab[(size_t)ev.token_id];
+            if (ev.finished) assert(ev.finish_reason == "stop");
+        }
+        assert(cons_json == R"({"ok":false})");
+
+        int free_toks = 0;
+        while (h_free->pop_event(ev)) {
+            if (ev.is_token) ++free_toks;
+        }
+        assert(free_toks == 6);
+    }
+
+    printf("  PASS (34A 0-overhead unconstrained; 34B [THINK]+budget->JSON->EOS; 34C mixed B=2 isolation!)\n");
 }
 
 int main(int argc, char** argv) {
@@ -7465,6 +8494,9 @@ int main(int argc, char** argv) {
     test_qwen4_transactional_eos_truncation_and_ignore_eos();
     test_c4_srpt_decoupled_spec_and_exact_n_minus_1_replay();
     test_thinking_budget_enforcement();
+    test_srpt_fifo_equal_length_tiebreak();
+    test_think_phase_routing_and_spec_truncation();
+    test_constrained_json_schema_decoding();
     printf("=== ALL SERVING PARITY TESTS PASSED ===\n");
     return 0;
 }

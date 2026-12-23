@@ -286,6 +286,7 @@ STATE_PILLS: dict[str, str] = {
     "SKIP": f"{bg(55, 62, 76)}{fg(160, 170, 185)}{BOLD} SKIP {RESET}",
     "FAIL": f"{bg(127, 29, 29)}{fg(254, 202, 202)}{BOLD} FAIL {RESET}",
     "FAILED": f"{bg(153, 27, 27)}{fg(254, 226, 226)}{BOLD} FAILED {RESET}",
+    "ERR": f"{bg(127, 29, 29)}{fg(254, 202, 202)}{BOLD} ERR {RESET}",
     "ERROR": f"{bg(127, 29, 29)}{fg(254, 202, 202)}{BOLD} ERROR {RESET}",
 }
 
@@ -494,6 +495,85 @@ def collect_panes(node: LayoutNode) -> list[Pane]:
             out.extend(collect_panes(child))
         return out
     raise TypeError(f"Unsupported layout node: {type(node)!r}")
+
+
+def serialize_layout(node: LayoutNode) -> dict[str, Any]:
+    """Serialize a declarative `V`/`H`/`Grid`/`Pane` tree to a JSON-safe dict."""
+    if isinstance(node, Pane):
+        out: dict[str, Any] = {
+            "type": "Pane",
+            "id": node.id,
+            "title": node.title,
+            "widget": node.widget,
+        }
+        if node.cmd is not None:
+            out["cmd"] = [str(x) for x in node.cmd]
+        if node.config:
+            out["config"] = dict(node.config)
+        return out
+    if isinstance(node, V):
+        return {
+            "type": "V",
+            "ratio": float(node.ratio),
+            "before": serialize_layout(node.before),
+            "after": serialize_layout(node.after),
+        }
+    if isinstance(node, H):
+        return {
+            "type": "H",
+            "ratio": float(node.ratio),
+            "before": serialize_layout(node.before),
+            "after": serialize_layout(node.after),
+        }
+    if isinstance(node, Grid):
+        return {
+            "type": "Grid",
+            "rows": int(node.rows),
+            "cols": int(node.cols),
+            "panes": [serialize_layout(child) for child in node.panes],
+        }
+    raise TypeError(f"Unsupported layout node: {type(node)!r}")
+
+
+def deserialize_layout(data: dict[str, Any]) -> LayoutNode:
+    """Deserialize a JSON dict produced by `serialize_layout` back into a `LayoutNode` tree."""
+    if not isinstance(data, dict):
+        raise ValueError(f"Expected layout dict, got {type(data)!r}")
+    node_type = str(data.get("type") or "")
+    if node_type == "Pane":
+        cmd_raw = data.get("cmd")
+        cmd = [str(x) for x in cmd_raw] if isinstance(cmd_raw, list) else None
+        cfg_raw = data.get("config")
+        cfg = dict(cfg_raw) if isinstance(cfg_raw, dict) else {}
+        return Pane(
+            id=str(data.get("id") or ""),
+            title=str(data.get("title") or data.get("id") or ""),
+            widget=str(data.get("widget") or "stream_pane"),
+            cmd=cmd,
+            config=cfg,
+        )
+    if node_type == "V":
+        return V(
+            before=deserialize_layout(data["before"]),
+            after=deserialize_layout(data["after"]),
+            ratio=float(data.get("ratio", 0.5)),
+        )
+    if node_type == "H":
+        return H(
+            before=deserialize_layout(data["before"]),
+            after=deserialize_layout(data["after"]),
+            ratio=float(data.get("ratio", 0.5)),
+        )
+    if node_type == "Grid":
+        children_raw = data.get("panes")
+        if not isinstance(children_raw, list):
+            raise ValueError("Grid layout requires a 'panes' list")
+        return Grid(
+            rows=int(data["rows"]),
+            cols=int(data["cols"]),
+            panes=[deserialize_layout(ch) for ch in children_raw],
+        )
+    raise ValueError(f"Unknown serialized layout node type: {node_type!r}")
 
 
 def compile_layout(
@@ -1024,25 +1104,35 @@ class BoardEmitter:
         title: str = "",
         preset: str = "eval",
         panes: list[dict[str, Any]] | None = None,
+        layout: dict[str, Any] | LayoutNode | None = None,
         write_meta: bool = True,
     ) -> None:
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.title = title
         self.preset = preset
+        if isinstance(layout, LayoutNode):
+            self.layout: dict[str, Any] | None = serialize_layout(layout)
+        elif isinstance(layout, dict):
+            self.layout = dict(layout)
+        else:
+            self.layout = None
         self._t0 = time.monotonic()
         self._lock = threading.Lock()
         self._finished = False
         self._ok: bool = True
         self._seq = 0
         if write_meta:
-            self.emit_raw({
+            meta_rec: dict[str, Any] = {
                 "ev": "meta",
                 "title": title,
                 "preset": preset,
                 "panes": list(panes or []),
                 "created_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-            })
+            }
+            if self.layout is not None:
+                meta_rec["layout"] = self.layout
+            self.emit_raw(meta_rec)
 
     @property
     def finished(self) -> bool:
@@ -1285,6 +1375,7 @@ class BoardState:
         self.title = title
         self.preset = preset
         self.panes_meta: list[dict[str, Any]] = []
+        self.layout_meta: dict[str, Any] | None = None
         self.finished = False
         self.ok: bool | None = None
         self.finish_summary = ""
@@ -1357,6 +1448,8 @@ class BoardState:
                 self.preset = str(ev["preset"])
             if isinstance(ev.get("panes"), list):
                 self.panes_meta = list(ev["panes"])
+            if isinstance(ev.get("layout"), dict):
+                self.layout_meta = dict(ev["layout"])
             return "*"
 
         if kind == "hw":
@@ -1497,7 +1590,13 @@ class BoardState:
                 if self.finish_summary:
                     h["subtitle"] = self.finish_summary
             for st in self.streams.values():
-                st["state"] = "PASS" if self.ok else "FAILED"
+                cur_st = str(st.get("state") or "").upper()
+                if self.ok:
+                    if cur_st in ("RUNNING", "RUN", "LIVE", ""):
+                        st["state"] = "PASS"
+                else:
+                    if cur_st not in ("IDLE", "PASS"):
+                        st["state"] = "FAILED"
             return "*"
 
         return None
@@ -1629,6 +1728,27 @@ def render_telemetry_bar(
     return _pack_synchronized_frame(lines, w, h)
 
 
+def _scoreboard_display_badge(badge: str) -> str:
+    b = str(badge or "").upper()
+    if b == "PENDING":
+        return "PEND"
+    return b
+
+
+def _scoreboard_col_min_width(key: str, vals: list[str]) -> int:
+    kl = key.lower()
+    min_w = len(key)
+    if kl in ("agg", "tps", "tok/s", "peak") or any(v.endswith("t/s") for v in vals):
+        min_w = max(min_w, 6)
+    elif kl in ("ok", "done", "tests", "pass") or any("/" in v for v in vals):
+        min_w = max(min_w, 5)
+    elif kl in ("scale", "speedup") or any(v.endswith("x") for v in vals):
+        min_w = max(min_w, 5)
+    elif kl in ("tools", "turns"):
+        min_w = max(min_w, 5)
+    return min_w
+
+
 def render_scoreboard(
     board_state: BoardState,
     *,
@@ -1637,7 +1757,7 @@ def render_scoreboard(
     width: int = 60,
     height: int = 16,
 ) -> str:
-    """Widget 2: Multi-row progress bars + live metrics table / Pareto leaderboard."""
+    """Widget 2: Fixed-width tabular scoreboard with adaptive progress bars & zero layout shift."""
     w = max(2, int(width))
     h = max(1, int(height))
     usable_w = max(1, w - 1)
@@ -1671,58 +1791,190 @@ def render_scoreboard(
 
     if not ordered_rows and body_rows > 0:
         body_lines.append(f"{C_MUTED}Waiting for rows...{RESET}")
-    else:
-        for idx, r in enumerate(ordered_rows[:body_rows]):
+    elif body_rows > 0:
+        # Collect ordered union of dict metric keys across all rows for zero-shift alignment
+        metric_keys: list[str] = []
+        seen_keys: set[str] = set()
+        for r in ordered_rows:
+            m = r.get("metrics")
+            if isinstance(m, dict):
+                for k in m.keys():
+                    ks = str(k)
+                    if ks not in seen_keys:
+                        seen_keys.add(ks)
+                        metric_keys.append(ks)
+
+        has_rank = any(r.get("rank") is not None for r in ordered_rows)
+        rank_w = 4 if has_rank else 0
+
+        disp_badges = [_scoreboard_display_badge(str(r.get("badge") or "")) for r in ordered_rows]
+        has_badge = any(bool(b) for b in disp_badges)
+        if has_badge:
+            max_b = max(len(b) for b in disp_badges)
+            badge_w = 6 if (max_b > 4 and usable_w >= 34) else 4
+        else:
+            badge_w = 0
+
+        raw_max_lbl = max((len(str(r.get("label") or r.get("key") or "")) for r in ordered_rows), default=6)
+        lbl_cap = 16 if usable_w >= 68 else (10 if usable_w >= 40 else 8)
+        lbl_floor = 8 if usable_w >= 40 else 6
+        lbl_w = min(lbl_cap, max(lbl_floor, raw_max_lbl))
+
+        has_prog = any(r.get("progress") is not None for r in ordered_rows)
+
+        col_widths: dict[str, int] = {}
+        for k in metric_keys:
+            vals = [
+                str(r["metrics"].get(k, ""))
+                for r in ordered_rows
+                if isinstance(r.get("metrics"), dict)
+            ]
+            col_widths[k] = max(_scoreboard_col_min_width(k, vals), max((len(v) for v in vals), default=0))
+
+        prefix_w = rank_w + (badge_w + 1 if badge_w else 0) + lbl_w
+
+        # Choose the widest crisp (bar_w, show_pct, col_gap) that fits ALL metric columns cleanly
+        bar_w = 0
+        show_pct = False
+        col_gap = 1
+        selected_keys = list(metric_keys)
+
+        if has_prog:
+            candidates = (
+                [(8, True, 2), (8, False, 2), (6, False, 2), (6, False, 1), (4, False, 1), (0, False, 1)]
+                if usable_w >= 68
+                else [(8, False, 2), (6, False, 2), (6, False, 1), (4, False, 1), (0, False, 1)]
+            )
+        else:
+            candidates = [(0, False, 2), (0, False, 1)]
+
+        fit_found = False
+        for cand_bar, cand_pct, cand_gap in candidates:
+            prog_w = (1 + cand_bar + (5 if cand_pct else 0)) if cand_bar > 0 else 0
+            if metric_keys:
+                m_w = sum(col_widths[k] for k in metric_keys) + cand_gap * (len(metric_keys) - 1)
+                total_w = prefix_w + prog_w + cand_gap + m_w
+            else:
+                total_w = prefix_w + prog_w
+            if total_w <= usable_w:
+                bar_w = cand_bar
+                show_pct = cand_pct
+                col_gap = cand_gap
+                fit_found = True
+                break
+
+        if not fit_found and metric_keys:
+            # Drop trailing columns cleanly at column boundaries so no token ever clips mid-word
+            bar_w = 0
+            show_pct = False
+            col_gap = 1
+            selected_keys = []
+            used = prefix_w
+            for k in metric_keys:
+                cw = col_widths[k]
+                if used + 1 + cw <= usable_w:
+                    selected_keys.append(k)
+                    used += 1 + cw
+                else:
+                    break
+        elif not fit_found and not metric_keys and has_prog:
+            rem_bar = usable_w - prefix_w - 1
+            bar_w = max(0, min(6, rem_bar))
+
+        # Emit fixed-width column header row when tabular dict metrics are present
+        show_col_hdr = bool(selected_keys) and body_rows >= 2 and usable_w >= 30
+        if show_col_hdr:
+            is_wave_tbl = all(
+                "vibe" in str(r.get("label") or "").lower()
+                or bool(re.match(r"^\d+x\b", str(r.get("label") or "")))
+                for r in ordered_rows
+            )
+            lbl_hdr = "WAVE" if is_wave_tbl else "ITEM"
+            hdr_parts: list[str] = []
+            if has_rank:
+                hdr_parts.append(f"{'#':<4s}")
+            if badge_w:
+                hdr_parts.append(f"{'ST':<{badge_w}s} ")
+            hdr_parts.append(f"{lbl_hdr:<{lbl_w}s}")
+            if bar_w > 0:
+                prog_hdr_w = bar_w + (5 if show_pct else 0)
+                hdr_parts.append(f" {'PROG':<{prog_hdr_w}s}")
+            gap_s = " " * col_gap
+            m_hdr = gap_s.join(f"{k.upper():>{col_widths[k]}s}" for k in selected_keys)
+            hdr_line = "".join(hdr_parts) + gap_s + m_hdr
+            body_lines.append(f"{C_MUTED}{hdr_line}{RESET}")
+
+        data_slots = max(0, body_rows - len(body_lines))
+        for r in ordered_rows[:data_slots]:
             badge = str(r.get("badge") or "").upper()
+            disp_b = _scoreboard_display_badge(badge)
             rank = r.get("rank")
             hl = bool(r.get("highlight"))
             lbl = str(r.get("label") or r.get("key") or "")
             prog = r.get("progress")
             metrics = r.get("metrics")
 
-            if isinstance(metrics, dict):
-                m_str = " ".join(f"{k}={v}" for k, v in metrics.items())
-            elif isinstance(metrics, list):
-                m_str = " ".join(str(x) for x in metrics)
-            else:
-                m_str = ""
+            row_parts: list[str] = []
+            if has_rank:
+                rank_s = f"#{int(rank):<2d} " if rank is not None else "    "
+                row_parts.append(f"{C_MUTED}{rank_s}{RESET}")
 
-            rank_s = f"#{rank:<2d} " if rank is not None else ""
-            if badge in ("PASS", "PARETO", "CHAMP", "DONE"):
-                b_col = C_GREEN if badge != "PARETO" else C_PURPLE
-                b_txt = f"{b_col}{BOLD}{badge:<6s}{RESET}"
-            elif badge in ("FAIL", "FAILED", "REJ", "ERROR"):
-                b_col = C_RED if badge != "REJ" else C_AMBER
-                b_txt = f"{b_col}{BOLD}{badge:<6s}{RESET}"
-            elif badge in ("BASE", "RUN"):
-                b_col = C_CYAN if badge == "BASE" else C_AMBER
-                b_txt = f"{b_col}{BOLD}{badge:<6s}{RESET}"
-            elif badge:
-                b_txt = f"{C_MUTED}{badge:<6s}{RESET}"
-            else:
-                b_txt = ""
+            if badge_w:
+                if badge in ("PASS", "PARETO", "CHAMP", "DONE"):
+                    b_col = C_GREEN if badge != "PARETO" else C_PURPLE
+                    b_txt = f"{b_col}{BOLD}{disp_b[:badge_w]:<{badge_w}s}{RESET}"
+                elif badge in ("FAIL", "FAILED", "REJ", "ERROR", "ERR"):
+                    b_col = C_RED if badge != "REJ" else C_AMBER
+                    b_txt = f"{b_col}{BOLD}{disp_b[:badge_w]:<{badge_w}s}{RESET}"
+                elif badge in ("BASE", "RUN"):
+                    b_col = C_CYAN if badge == "BASE" else C_AMBER
+                    b_txt = f"{b_col}{BOLD}{disp_b[:badge_w]:<{badge_w}s}{RESET}"
+                elif disp_b:
+                    b_txt = f"{C_MUTED}{disp_b[:badge_w]:<{badge_w}s}{RESET}"
+                else:
+                    b_txt = " " * badge_w
+                row_parts.append(b_txt + " ")
 
             lbl_col = C_GOLD if hl else C_TEXT
-            if usable_w >= 52:
-                lbl_w = min(18, max(8, usable_w // 4))
-                bar_seg = ""
-                if prog is not None:
-                    bar_w = 8
-                    p_col = C_GREEN if prog >= 0.99 else C_CYAN
-                    bar_seg = f" {p_col}{make_progress_bar(float(prog), bar_w)}{RESET} {prog * 100:3.0f}%"
-                prefix = f"{C_MUTED}{rank_s}{RESET}{b_txt + ' ' if b_txt else ''}{lbl_col}{lbl[:lbl_w]:<{lbl_w}s}{RESET}{bar_seg}"
-                line = f"{prefix}  {C_TEXT}{m_str}{RESET}" if m_str else prefix
-            elif usable_w >= 32:
-                lbl_w = min(12, max(6, usable_w // 3))
-                b_short = f"{badge[:4]:<4s} " if badge else ""
-                b_col = C_GREEN if badge in ("PASS", "PARETO", "CHAMP") else (C_RED if badge in ("FAIL", "REJ") else C_CYAN)
-                line = f"{b_col}{b_short}{RESET}{lbl_col}{lbl[:lbl_w]:<{lbl_w}s}{RESET} {C_MUTED}{m_str}{RESET}"
-            else:
-                line = f"{lbl_col}{lbl[:10]}{RESET} {C_MUTED}{m_str}{RESET}"
-            body_lines.append(line)
+            row_parts.append(f"{lbl_col}{lbl[:lbl_w]:<{lbl_w}s}{RESET}")
 
-        if len(ordered_rows) > body_rows and body_rows >= 2:
-            body_lines[-1] = f"{C_MUTED}... +{len(ordered_rows) - body_rows + 1} more rows{RESET}"
+            if bar_w > 0:
+                if prog is not None:
+                    f_p = max(0.0, min(1.0, float(prog)))
+                    filled = int(round(f_p * bar_w))
+                    empty = bar_w - filled
+                    p_col = C_GREEN if f_p >= 0.99 else C_CYAN
+                    bar_s = f"{p_col}{'█' * filled}{RESET}" if filled > 0 else ""
+                    if empty > 0:
+                        bar_s += f"{C_RULE}{'░' * empty}{RESET}"
+                    pct_s = f" {f_p * 100:3.0f}%" if show_pct else ""
+                    row_parts.append(f" {bar_s}{pct_s}")
+                else:
+                    row_parts.append(" " * (1 + bar_w + (5 if show_pct else 0)))
+
+            gap_s = " " * col_gap
+            if selected_keys:
+                m_dict = metrics if isinstance(metrics, dict) else {}
+                cells: list[str] = []
+                for k in selected_keys:
+                    cw = col_widths[k]
+                    raw_v = str(m_dict.get(k, "--"))
+                    v_fmt = f"{raw_v[:cw]:>{cw}s}"
+                    if raw_v in ("--", "", "0t/s"):
+                        cells.append(f"{C_MUTED}{v_fmt}{RESET}")
+                    elif hl:
+                        cells.append(f"{C_GOLD}{v_fmt}{RESET}")
+                    else:
+                        cells.append(f"{C_TEXT}{v_fmt}{RESET}")
+                row_parts.append(gap_s + gap_s.join(cells))
+            elif isinstance(metrics, list) and metrics:
+                m_str = " ".join(str(x) for x in metrics)
+                row_parts.append(f" {C_MUTED}{m_str}{RESET}")
+
+            body_lines.append("".join(row_parts))
+
+        if len(ordered_rows) > data_slots and data_slots >= 2:
+            body_lines[-1] = f"{C_MUTED}... +{len(ordered_rows) - data_slots + 1} more rows{RESET}"
 
     return _pack_synchronized_frame(header_lines + body_lines, w, h)
 
@@ -1735,7 +1987,7 @@ def render_bar_chart(
     width: int = 56,
     height: int = 16,
 ) -> str:
-    """Widget 3: Compact horizontal bar chart (e.g. L00..L39 SNR or coverage)."""
+    """Widget 3: Crisp solid horizontal bar chart with right-aligned fixed-width labels."""
     w = max(2, int(width))
     h = max(1, int(height))
     usable_w = max(1, w - 1)
@@ -1747,15 +1999,24 @@ def render_bar_chart(
 
     if items:
         vals = [float(it["value"]) for it in items]
-        vmin, vmax = min(vals), max(vals)
+        vmax = max(vals)
         vmean = sum(vals) / len(vals)
         scale_max = float(bc["max_value"]) if bc.get("max_value") else max(vmax, 1e-9)
-        if usable_w >= 40:
-            stats = f"{len(items)} items · mean {vmean:.2f} · max {vmax:.2f}{unit}"
+        use_int = vmax >= 50.0 or scale_max >= 50.0
+        if usable_w >= 44:
+            if use_int:
+                stats = f"{len(items)} · avg {vmean:.0f} · max {vmax:.0f}{unit}"
+            else:
+                stats = f"{len(items)} items · mean {vmean:.2f} · max {vmax:.2f}{unit}"
         else:
-            stats = f"{len(items)} · max {vmax:.1f}{unit}"
+            if use_int:
+                stats = f"{len(items)} · max {vmax:.0f}{unit}"
+            else:
+                stats = f"{len(items)} · max {vmax:.1f}{unit}"
     else:
+        vmax = 0.0
         scale_max = 1.0
+        use_int = False
         stats = "0 items"
 
     line1 = f"{C_PURPLE}{BOLD}{title}{RESET}  {C_MUTED}{stats}{RESET}"
@@ -1787,15 +2048,29 @@ def render_bar_chart(
             if body_rows >= 3:
                 truncated_note = f"{C_MUTED}sampled {len(sampled)}/{len(items)} items (resize taller to expand){RESET}"
 
-        max_lbl = min(12, max(3, max(len(str(it["label"])) for it in sampled)))
-        val_w = 8 if usable_w >= 34 else 6
-        bar_w = max(4, usable_w - max_lbl - val_w - 4)
+        def _fmt_val(v: float) -> str:
+            if use_int:
+                return f"{v:.0f}{unit}"
+            return f"{v:.2f}{unit}" if abs(v) < 100 else f"{v:.0f}{unit}"
 
-        for it in sampled:
+        max_lbl = min(12, max(3, max(len(str(it["label"])) for it in items)))
+        val_strs = [_fmt_val(float(it["value"])) for it in sampled]
+        scale_val_s = _fmt_val(scale_max)
+        val_w = max(len(scale_val_s), max((len(s) for s in val_strs), default=4))
+
+        tags = [str(it.get("tag") or "") for it in sampled]
+        raw_max_tag = max((len(str(it.get("tag") or "")) for it in items), default=0)
+        max_tag = max(5, raw_max_tag) if raw_max_tag > 0 else 0
+        show_tag = max_tag > 0 and (usable_w - max_lbl - val_w - max_tag - 3 >= 6)
+        if show_tag:
+            bar_w = max(4, usable_w - max_lbl - val_w - max_tag - 3)
+        else:
+            bar_w = max(4, usable_w - max_lbl - val_w - 2)
+
+        for it, val_s, tag in zip(sampled, val_strs, tags):
             lbl = str(it["label"])[:max_lbl]
             val = float(it["value"])
             frac = max(0.0, min(1.0, val / max(scale_max, 1e-9)))
-            tag = str(it.get("tag") or "")
             col_name = str(it.get("color") or "").lower()
             if col_name in COLOR_MAP:
                 bar_col = COLOR_MAP[col_name]
@@ -1808,11 +2083,24 @@ def render_bar_chart(
             else:
                 bar_col = C_MUTED
 
-            val_s = f"{val:5.2f}{unit}" if abs(val) < 100 else f"{val:5.0f}{unit}"
-            tag_s = f" {C_GOLD}{tag}{RESET}" if (tag and usable_w >= max_lbl + bar_w + val_w + len(tag) + 4) else ""
-            bar_str = make_subchar_bar(frac, bar_w)
+            filled = 0 if val <= 0.0 else min(bar_w, max(1, int(round(frac * bar_w))))
+            empty = bar_w - filled
+            bar_parts = ""
+            if filled > 0:
+                bar_parts += f"{bar_col}{'█' * filled}{RESET}"
+            if empty > 0:
+                bar_parts += f"{C_RULE}{'░' * empty}{RESET}"
+
+            val_col = C_TEXT if val > 0.0 else C_MUTED
+            val_fmt = f"{val_col}{val_s:>{val_w}s}{RESET}"
+            if show_tag:
+                t_col = C_MUTED if tag in ("", "PEND") else C_GOLD
+                tag_s = f" {t_col}{tag:>{max_tag}s}{RESET}"
+            else:
+                tag_s = ""
+
             body_lines.append(
-                f"{C_TEXT}{lbl:<{max_lbl}s}{RESET} {bar_col}{bar_str}{RESET} {C_MUTED}{val_s}{RESET}{tag_s}"
+                f"{C_TEXT}{lbl:<{max_lbl}s}{RESET} {bar_parts} {val_fmt}{tag_s}"
             )
         if truncated_note and len(body_lines) < body_rows:
             body_lines.append(truncated_note)
@@ -1840,7 +2128,10 @@ def wrap_stream_segments(segments: list[tuple[str, str]], width: int, max_lines:
                     continue
                 cur_k, cur_s = raw_lines[-1]
                 if cur_k != kind:
-                    raw_lines.append((kind, sub))
+                    if cur_s == "":
+                        raw_lines[-1] = (kind, sub)
+                    else:
+                        raw_lines.append((kind, sub))
                     continue
                 if len(cur_s) >= width:
                     sp = cur_s.rfind(" ")
@@ -1851,6 +2142,9 @@ def wrap_stream_segments(segments: list[tuple[str, str]], width: int, max_lines:
                         raw_lines.append((kind, "" if sub == " " else sub))
                 else:
                     raw_lines[-1] = (cur_k, cur_s + sub)
+
+    if len(raw_lines) > 1 and raw_lines[-1][1] == "":
+        raw_lines.pop()
 
     visible = raw_lines[-max_lines:]
     out: list[str] = []
@@ -1905,9 +2199,9 @@ def render_stream_pane(
         line1 = pill
 
     header_lines: list[str] = [line1]
-    if h >= 5 and subtitle:
+    if h >= 4 and subtitle:
         header_lines.append(f"{C_MUTED}{subtitle[:usable_w]}{RESET}")
-        if h >= 6:
+        if h >= 5:
             header_lines.append(f"{C_RULE}{'─' * usable_w}{RESET}")
     elif h >= 3:
         header_lines.append(f"{C_RULE}{'─' * usable_w}{RESET}")
@@ -2118,12 +2412,14 @@ class RexBoardContext:
 
     def __enter__(self) -> BoardEmitter:
         panes_meta = [{"id": p.id, "title": p.title, "widget": p.widget} for p in self.panes]
+        layout_dict = serialize_layout(self.layout_node)
         meta_payload = {
             "name": self.name,
             "title": self.title,
             "preset": self.preset,
             "session": self.session,
             "panes": panes_meta,
+            "layout": layout_dict,
             "board_jsonl": str(self.board_jsonl),
         }
         atomic_write_json(self.board_dir / "board_meta.json", meta_payload)
@@ -2142,6 +2438,7 @@ class RexBoardContext:
             title=self.title,
             preset=self.preset,
             panes=panes_meta,
+            layout=layout_dict,
             write_meta=True,
         )
         self.emitter.emit_header(title=self.title, state="RUNNING")
@@ -2387,6 +2684,26 @@ def load_board_events(path: str | Path) -> list[dict[str, Any]]:
     return events
 
 
+def _resolve_replay_layout(
+    meta: dict[str, Any],
+    *,
+    fallback_preset: str = "eval",
+    fallback_title: str = "",
+) -> LayoutNode:
+    """Reconstruct exact custom `LayoutNode` from `meta['layout']` or fall back to preset."""
+    raw_layout = meta.get("layout")
+    if isinstance(raw_layout, dict):
+        try:
+            return deserialize_layout(raw_layout)
+        except Exception:
+            pass
+    preset = str(meta.get("preset") or fallback_preset or "eval")
+    if preset not in VALID_PRESETS:
+        preset = "eval"
+    title = str(meta.get("title") or fallback_title)
+    return build_preset_layout(preset, title=title)
+
+
 def replay_board_headless(
     board_jsonl: str | Path,
     *,
@@ -2399,8 +2716,18 @@ def replay_board_headless(
     for ev in events:
         state.apply(ev)
 
-    panes = state.panes_meta
-    if not panes:
+    reconstructed_layout: LayoutNode | None = None
+    if isinstance(state.layout_meta, dict):
+        try:
+            reconstructed_layout = deserialize_layout(state.layout_meta)
+        except Exception:
+            reconstructed_layout = None
+
+    if reconstructed_layout is not None:
+        panes = [{"id": p.id, "title": p.title, "widget": p.widget} for p in collect_panes(reconstructed_layout)]
+    elif state.panes_meta:
+        panes = state.panes_meta
+    else:
         layout = build_preset_layout(state.preset if state.preset in VALID_PRESETS else "eval", title=state.title)
         panes = [{"id": p.id, "title": p.title, "widget": p.widget} for p in collect_panes(layout)]
 
@@ -2413,7 +2740,7 @@ def replay_board_headless(
         ph = 4 if wname == "telemetry_bar" else height
         frames[pid] = render_widget(wname, state, pane_id=pid, title=str(p.get("title") or pid), width=width, height=ph)
 
-    return {
+    res: dict[str, Any] = {
         "board_jsonl": str(board_jsonl),
         "title": state.title,
         "preset": state.preset,
@@ -2424,6 +2751,9 @@ def replay_board_headless(
         "panes": panes,
         "frames": frames,
     }
+    if reconstructed_layout is not None:
+        res["layout"] = serialize_layout(reconstructed_layout)
+    return res
 
 
 def replay_board_live(
@@ -2441,14 +2771,21 @@ def replay_board_live(
 
     meta = next((e for e in events if e.get("ev") == "meta"), {})
     preset = str(meta.get("preset") or "eval")
-    if preset not in VALID_PRESETS:
-        preset = "eval"
-    title = f"REPLAY: {meta.get('title') or Path(board_jsonl).stem}"
+    eff_preset = preset if preset in VALID_PRESETS else "eval"
+    reconstructed_layout = _resolve_replay_layout(
+        meta,
+        fallback_preset=eff_preset,
+        fallback_title=Path(board_jsonl).stem,
+    )
+    meta_title = str(meta.get("title") or "").strip()
+    title = meta_title or Path(board_jsonl).stem
+    window_name = meta_title or f"replay-{eff_preset}"
     spd = max(0.05, float(speed))
 
     with RexBoardContext(
-        name=f"replay-{preset}",
-        preset=preset,
+        name=window_name,
+        preset=eff_preset,
+        layout=reconstructed_layout,
         enabled=True,
         session=session,
         title=title,

@@ -1742,6 +1742,8 @@ class GridEventBus:
             "kv_pages_total": int(hc.get("kv_pages_total") or 0),
             "kv_page_tokens": int(hc.get("kv_page_tokens") or 16),
             "df2_steps": max(0, int(hc.get("spec_dflash2_steps") or 0) - int(h0.get("spec_dflash2_steps") or 0)),
+            "solo_mtp_steps": max(0, int(hc.get("spec_solo_mtp_steps") or 0) - int(h0.get("spec_solo_mtp_steps") or 0)),
+            "suffix_steps": max(0, int(hc.get("spec_suffix_steps") or 0) - int(h0.get("spec_suffix_steps") or 0)),
             "mtp_steps": max(0, int(hc.get("spec_batch_mtp_steps") or 0) - int(h0.get("spec_batch_mtp_steps") or 0)),
             "drafted_tokens": max(0, int(hc.get("spec_drafted_tokens") or 0) - int(h0.get("spec_drafted_tokens") or 0)),
             "accepted_tokens": max(0, int(hc.get("spec_accepted_tokens") or 0) - int(h0.get("spec_accepted_tokens") or 0)),
@@ -2011,6 +2013,8 @@ class GridEventBus:
                 "kv_total": health.get("kv_pages_total"),
                 "phits": max(0, int(health.get("prefix_cache_hits") or 0) - int(h0.get("prefix_cache_hits") or 0)),
                 "df2": max(0, int(health.get("spec_dflash2_steps") or 0) - int(h0.get("spec_dflash2_steps") or 0)),
+                "solo_mtp": max(0, int(health.get("spec_solo_mtp_steps") or 0) - int(h0.get("spec_solo_mtp_steps") or 0)),
+                "suffix": max(0, int(health.get("spec_suffix_steps") or 0) - int(h0.get("spec_suffix_steps") or 0)),
                 "mtp": max(0, int(health.get("spec_batch_mtp_steps") or 0) - int(h0.get("spec_batch_mtp_steps") or 0)),
                 "drafted": max(0, int(health.get("spec_drafted_tokens") or 0) - int(h0.get("spec_drafted_tokens") or 0)),
                 "accepted": max(0, int(health.get("spec_accepted_tokens") or 0) - int(h0.get("spec_accepted_tokens") or 0)),
@@ -2205,8 +2209,10 @@ def compute_spec_cache_breakdown(
     health_before: dict[str, Any] | None,
     health_after: dict[str, Any] | None,
 ) -> dict[str, Any]:
-    """Compute per-tier or run-level speculative tier (`DFlash2` vs `Batched MTP-1`) & 2Q cache deltas."""
+    """Compute per-tier or run-level speculative tier (block-spec / solo-MTP / suffix / batch-MTP) & 2Q cache deltas."""
     df2_steps = _health_delta(health_before, health_after, "spec_dflash2_steps")
+    solo_mtp_steps = _health_delta(health_before, health_after, "spec_solo_mtp_steps")
+    suffix_steps = _health_delta(health_before, health_after, "spec_suffix_steps")
     mtp_steps = _health_delta(health_before, health_after, "spec_batch_mtp_steps")
     drafted = _health_delta(health_before, health_after, "spec_drafted_tokens")
     accepted = _health_delta(health_before, health_after, "spec_accepted_tokens")
@@ -2217,12 +2223,20 @@ def compute_spec_cache_breakdown(
     chits_delta = _health_delta(health_before, health_after, "prefix_coalesce_hits")
     ctoks_delta = _health_delta(health_before, health_after, "total_cached_tokens")
 
-    tot_steps = (df2_steps or 0) + (mtp_steps or 0)
+    any_step_metric = any(
+        v is not None for v in (df2_steps, solo_mtp_steps, suffix_steps, mtp_steps)
+    )
+    tot_steps = (
+        (df2_steps or 0)
+        + (solo_mtp_steps or 0)
+        + (suffix_steps or 0)
+        + (mtp_steps or 0)
+    )
     if drafted is not None and accepted is not None:
         accept_rate_pct: float | None = round(100.0 * accepted / drafted, 2) if drafted > 0 else 0.0
     else:
         accept_rate_pct = None
-    if accepted is not None and (df2_steps is not None or mtp_steps is not None):
+    if accepted is not None and any_step_metric:
         avg_acc_per_step: float | None = round(accepted / tot_steps, 2) if tot_steps > 0 else 0.0
     else:
         avg_acc_per_step = None
@@ -2231,7 +2245,10 @@ def compute_spec_cache_breakdown(
     kv_mode = "nvfp4" if h.get("kv_nvfp4") else ("fp8" if h.get("kv_fp8") else "bf16")
     return {
         "spec_dflash2_steps_delta": df2_steps,
+        "spec_solo_mtp_steps_delta": solo_mtp_steps,
+        "spec_suffix_steps_delta": suffix_steps,
         "spec_batch_mtp_steps_delta": mtp_steps,
+        "spec_total_steps_delta": tot_steps if any_step_metric else None,
         "spec_drafted_tokens_delta": drafted,
         "spec_accepted_tokens_delta": accepted,
         "spec_accept_rate_pct": accept_rate_pct,
@@ -2255,8 +2272,50 @@ def compute_spec_cache_breakdown(
         "kv_nvfp4": bool(h.get("kv_nvfp4")) if h else None,
         "gdn_state_bf16": bool(h.get("gdn_state_bf16")) if h else None,
         "dflash2_enabled": bool(h.get("dflash2")) if h else None,
+        "dspark_enabled": bool(h.get("dspark")) if h else None,
+        "mtp_enabled": bool(h.get("mtp_enabled") or h.get("batch_mtp")) if h else None,
         "batch_mtp_enabled": bool(h.get("batch_mtp")) if h else None,
     }
+
+
+def _format_spec_progress_str(tsum: dict[str, Any]) -> str:
+    """Format accurate backend-agnostic speculative step summary for progress logs."""
+    df2 = tsum.get("spec_dflash2_steps_delta")
+    solo_mtp = tsum.get("spec_solo_mtp_steps_delta")
+    suffix = tsum.get("spec_suffix_steps_delta")
+    batch_mtp = tsum.get("spec_batch_mtp_steps_delta")
+    if all(v is None for v in (df2, solo_mtp, suffix, batch_mtp)):
+        return ""
+
+    bd = tsum.get("spec_cache_breakdown") or {}
+    has_dflash2 = bool(bd.get("dflash2_enabled"))
+    has_dspark = bool(bd.get("dspark_enabled"))
+    has_mtp = bool(bd.get("mtp_enabled") or bd.get("batch_mtp_enabled"))
+
+    parts: list[str] = []
+    if has_dflash2 or (not has_dspark and (df2 or 0) > 0):
+        parts.append(f"df2={df2}")
+    elif has_dspark:
+        parts.append(f"dspark={df2}")
+
+    if (solo_mtp or 0) > 0 or (not has_dflash2 and not has_dspark and solo_mtp is not None and has_mtp):
+        parts.append(f"solo_mtp={solo_mtp}")
+    if (suffix or 0) > 0:
+        parts.append(f"suffix={suffix}")
+    if batch_mtp is not None and ((batch_mtp or 0) > 0 or has_mtp or not parts):
+        mtp_lbl = "bmtp" if ((solo_mtp or 0) > 0 or (not has_dflash2 and not has_dspark and has_mtp)) else "mtp1"
+        parts.append(f"{mtp_lbl}={batch_mtp}")
+
+    if not parts:
+        parts.append(f"spec={tsum.get('spec_total_steps_delta', 0)}")
+
+    avg_acc = tsum.get("spec_avg_accepted_per_step")
+    avg_s = f" ({avg_acc:.2f}/step)" if isinstance(avg_acc, (int, float)) else ""
+    return (
+        f" · {' '.join(parts)} "
+        f"acc={tsum.get('spec_accepted_tokens_delta')}/{tsum.get('spec_drafted_tokens_delta')}{avg_s} "
+        f"prot={tsum.get('protected_prefix_checkpoints_after')} phits={tsum.get('prefix_cache_hits_delta')}"
+    )
 
 
 def run_tier(
@@ -2705,7 +2764,10 @@ def run_tier(
         "proc_before": proc_before,
         "proc_after": proc_after,
         "spec_dflash2_steps_delta": spec_cache["spec_dflash2_steps_delta"],
+        "spec_solo_mtp_steps_delta": spec_cache["spec_solo_mtp_steps_delta"],
+        "spec_suffix_steps_delta": spec_cache["spec_suffix_steps_delta"],
         "spec_batch_mtp_steps_delta": spec_cache["spec_batch_mtp_steps_delta"],
+        "spec_total_steps_delta": spec_cache["spec_total_steps_delta"],
         "spec_drafted_tokens_delta": spec_cache["spec_drafted_tokens_delta"],
         "spec_accepted_tokens_delta": spec_cache["spec_accepted_tokens_delta"],
         "spec_accept_rate_pct": spec_cache["spec_accept_rate_pct"],
@@ -2899,8 +2961,14 @@ def compare_baseline_and_candidate(
             "candidate_peak_rss_mb": c.get("peak_rss_mb"),
             "baseline_spec_dflash2_steps_delta": b.get("spec_dflash2_steps_delta"),
             "candidate_spec_dflash2_steps_delta": c.get("spec_dflash2_steps_delta"),
+            "baseline_spec_solo_mtp_steps_delta": b.get("spec_solo_mtp_steps_delta"),
+            "candidate_spec_solo_mtp_steps_delta": c.get("spec_solo_mtp_steps_delta"),
+            "baseline_spec_suffix_steps_delta": b.get("spec_suffix_steps_delta"),
+            "candidate_spec_suffix_steps_delta": c.get("spec_suffix_steps_delta"),
             "baseline_spec_batch_mtp_steps_delta": b.get("spec_batch_mtp_steps_delta"),
             "candidate_spec_batch_mtp_steps_delta": c.get("spec_batch_mtp_steps_delta"),
+            "baseline_spec_total_steps_delta": b.get("spec_total_steps_delta"),
+            "candidate_spec_total_steps_delta": c.get("spec_total_steps_delta"),
             "baseline_spec_drafted_tokens_delta": b.get("spec_drafted_tokens_delta"),
             "candidate_spec_drafted_tokens_delta": c.get("spec_drafted_tokens_delta"),
             "baseline_spec_accepted_tokens_delta": b.get("spec_accepted_tokens_delta"),
@@ -3034,8 +3102,8 @@ def compare_baseline_and_candidate(
         "",
         "## 3. Speculative Decoding & 2Q Prefix Cache Breakdown",
         "",
-        "| Tier | DFlash2 Steps Δ (Base → Cand) | Batched MTP-1 Steps Δ (Base → Cand) | Cand Spec Acc / Drafted Δ (Acc %) | 2Q Protected Ckpts (After / Δ) | Prefix Cache Hits Δ (Base → Cand) |",
-        "|---|---|---|---|---|---|",
+        "| Tier | Block-Spec Steps Δ (Base → Cand) | Solo MTP+Suffix Δ (Base → Cand) | Batched MTP Steps Δ (Base → Cand) | Cand Spec Acc / Drafted Δ (Acc %) | 2Q Protected Ckpts (After / Δ) | Prefix Cache Hits Δ (Base → Cand) |",
+        "|---|---|---|---|---|---|---|",
     ]
     for tier, td in tier_diffs.items():
         if td.get("status") == "missing_in_one_run":
@@ -3054,9 +3122,16 @@ def compare_baseline_and_candidate(
             prot_cell = f"{_fmt_opt_int(c_prot_after)} ({_fmt_signed_int(c_prot_delta)})"
         else:
             prot_cell = "n/a"
+        b_solo = td.get("baseline_spec_solo_mtp_steps_delta")
+        b_suf = td.get("baseline_spec_suffix_steps_delta")
+        c_solo = td.get("candidate_spec_solo_mtp_steps_delta")
+        c_suf = td.get("candidate_spec_suffix_steps_delta")
+        b_nonblock = (b_solo or 0) + (b_suf or 0) if (b_solo is not None or b_suf is not None) else None
+        c_nonblock = (c_solo or 0) + (c_suf or 0) if (c_solo is not None or c_suf is not None) else None
         lines.append(
             f"| `{tier}` "
             f"| {_fmt_opt_int(td.get('baseline_spec_dflash2_steps_delta'))} → {_fmt_opt_int(td.get('candidate_spec_dflash2_steps_delta'))} "
+            f"| {_fmt_opt_int(b_nonblock)} → {_fmt_opt_int(c_nonblock)} "
             f"| {_fmt_opt_int(td.get('baseline_spec_batch_mtp_steps_delta'))} → {_fmt_opt_int(td.get('candidate_spec_batch_mtp_steps_delta'))} "
             f"| {spec_tok_cell} "
             f"| {prot_cell} "
@@ -3220,13 +3295,7 @@ def run_suite_against_url(
             )
             tier_summaries[tier] = tsum
             all_traces.extend(traces)
-            spec_str = ""
-            if tsum.get("spec_dflash2_steps_delta") is not None or tsum.get("spec_batch_mtp_steps_delta") is not None:
-                spec_str = (
-                    f" · df2={tsum.get('spec_dflash2_steps_delta')} mtp1={tsum.get('spec_batch_mtp_steps_delta')} "
-                    f"acc={tsum.get('spec_accepted_tokens_delta')}/{tsum.get('spec_drafted_tokens_delta')} "
-                    f"prot={tsum.get('protected_prefix_checkpoints_after')} phits={tsum.get('prefix_cache_hits_delta')}"
-                )
+            spec_str = _format_spec_progress_str(tsum)
             progress.emit(
                 f"=== [{tier}] DONE {tsum['elapsed_s']}s · "
                 f"pass={tsum['sessions_passed']}/{tsum['sessions_total']} · "
@@ -3397,12 +3466,42 @@ def run_cpu_selftest() -> int:
         sc_bd = compute_spec_cache_breakdown(hb_mock, ha_mock)
         assert sc_bd["spec_dflash2_steps_delta"] == 120
         assert sc_bd["spec_batch_mtp_steps_delta"] == 40
+        assert sc_bd["spec_total_steps_delta"] == 160
         assert sc_bd["spec_drafted_tokens_delta"] == 1000
         assert sc_bd["spec_accepted_tokens_delta"] == 600
         assert sc_bd["spec_accept_rate_pct"] == 60.0
+        assert sc_bd["spec_avg_accepted_per_step"] == 3.75
         assert sc_bd["protected_prefix_checkpoints_delta"] == 4
         assert sc_bd["protected_prefix_checkpoints_after"] == 6
         assert sc_bd["prefix_cache_hits_delta"] == 42
+
+        # M5-style non-DFlash2 backend (solo MTP + suffix + batched MTP, zero df2 steps)
+        hb_m5 = {
+            "kv_fp8": True, "mtp_enabled": True,
+            "spec_dflash2_steps": 0, "spec_solo_mtp_steps": 10,
+            "spec_suffix_steps": 2, "spec_batch_mtp_steps": 5,
+            "spec_drafted_tokens": 80, "spec_accepted_tokens": 50,
+            "protected_prefix_checkpoints": 1, "prefix_checkpoints": 2,
+            "prefix_cache_hits": 2,
+        }
+        ha_m5 = {
+            "kv_fp8": True, "mtp_enabled": True,
+            "spec_dflash2_steps": 0, "spec_solo_mtp_steps": 190,
+            "spec_suffix_steps": 26, "spec_batch_mtp_steps": 55,
+            "spec_drafted_tokens": 1280, "spec_accepted_tokens": 812,
+            "protected_prefix_checkpoints": 4, "prefix_checkpoints": 6,
+            "prefix_cache_hits": 22,
+        }
+        sc_m5 = compute_spec_cache_breakdown(hb_m5, ha_m5)
+        assert sc_m5["spec_dflash2_steps_delta"] == 0
+        assert sc_m5["spec_solo_mtp_steps_delta"] == 180
+        assert sc_m5["spec_suffix_steps_delta"] == 24
+        assert sc_m5["spec_batch_mtp_steps_delta"] == 50
+        assert sc_m5["spec_total_steps_delta"] == 254
+        assert sc_m5["spec_avg_accepted_per_step"] == round(762 / 254, 2)  # 3.0
+        m5_log = _format_spec_progress_str({**sc_m5, "spec_cache_breakdown": sc_m5})
+        assert "df2=" not in m5_log, f"Non-DFlash2 backend must not print df2=: {m5_log}"
+        assert "solo_mtp=180" in m5_log and "suffix=24" in m5_log and "bmtp=50" in m5_log, m5_log
 
         base_bundle = {
             "format_version": 1, "url": "http://base:8000", "model": "Qwen4-35B-A3B", "seed": 42,

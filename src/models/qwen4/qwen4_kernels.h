@@ -160,7 +160,7 @@ struct ServingBatchMtpInput {
     int32_t  rope_delta[MAX_BATCH_MTP];
     uint32_t draft_vocab_limit;
     uint32_t ignore_eos_mask;
-    uint32_t pad1;
+    int32_t  spec_stop_tok;
     uint32_t pad2;
 };
 
@@ -170,6 +170,7 @@ struct BatchMtpCycleState {
     uint32_t pos0[MAX_BATCH_MTP];                              /* starting trunk pos per session */
     uint32_t n_acc[MAX_BATCH_MTP];                             /* accepted draft count per session (0..kd) */
     uint32_t ignore_eos_mask;                                  /* bit s set => slot s ignores EOS during spec accept */
+    int32_t  spec_stop_tok;                                    /* >= 0 => stop spec accept inclusively (e.g. </think>) */
 };
 
 struct MtpCycleInput {
@@ -178,6 +179,7 @@ struct MtpCycleInput {
     int32_t  rope_delta;
     uint32_t draft_vocab_limit;
     uint32_t ignore_eos;
+    int32_t  spec_stop_tok;
 };
 
 struct MtpCycleState {
@@ -187,6 +189,7 @@ struct MtpCycleState {
     uint32_t n_acc;         /* accepted draft count [0..kd] */
     int32_t  rope_delta;
     uint32_t ignore_eos;    /* 1 = do not truncate speculative acceptance on EOS */
+    int32_t  spec_stop_tok; /* >= 0 => stop spec accept inclusively (e.g. </think>) */
 };
 
 struct RopeArgs {
@@ -344,12 +347,12 @@ void launch_batch_mtp_prep_verify_ctrl(
     const BatchMtpCycleState* st, uint32_t B, cudaStream_t stream);
 
 void launch_batch_mtp_ple_hash_gather_verify(
-    bool ple_is_fp8, float* d_ple_emb, int32_t* d_ple_prev_all, int32_t* d_snap_prev_all,
-    const void* ngram_table, const __half* ngram_scales,
+    int ple_fmt, float* d_ple_emb, int32_t* d_ple_prev_all, int32_t* d_snap_prev_all,
+    const void* ngram_table, const void* ngram_scales,
     const int32_t* d_vtoks, const int64_t* d_multipliers, const int64_t* d_head_offsets,
     const int64_t* d_head_vocabs, uint32_t B, uint32_t ple_prev_stride,
     uint32_t ngram_size, uint32_t heads_per_ngram, uint32_t row_dim, int32_t ple_eos_id,
-    cudaStream_t stream);
+    cudaStream_t stream, const float* q4_lut = nullptr);
 
 void launch_batch_mtp_ple_conv_verify(
     float* R_buf, const float* d_ple_gated, const float* d_ple_normed,
@@ -404,10 +407,19 @@ void launch_moe_router_topk(
     int32_t* d_selected, float* d_weights, const float* d_router,
     uint32_t T, uint32_t NE, uint32_t NS, cudaStream_t stream);
 
+void launch_moe_router_topk_ex(
+    int32_t* d_selected, float* d_weights, const float* d_router,
+    uint32_t T, uint32_t NE, uint32_t NS, int topk_norm_mode, cudaStream_t stream);
+
 void launch_moe_router_bf16_topk_fused(
     int32_t* d_selected, float* d_weights, float* d_router, uint32_t* d_done,
     const __nv_bfloat16* router_w, const float* d_mixed,
     uint32_t T, uint32_t NE, uint32_t NS, uint32_t E, cudaStream_t stream);
+
+void launch_moe_router_bf16_topk_fused_ex(
+    int32_t* d_selected, float* d_weights, float* d_router, uint32_t* d_done,
+    const __nv_bfloat16* router_w, const float* d_mixed,
+    uint32_t T, uint32_t NE, uint32_t NS, uint32_t E, int topk_norm_mode, cudaStream_t stream);
 
 bool launch_moe_pack_and_gate_up_batch(
     float* d_mid, const float* d_mixed,
@@ -552,6 +564,13 @@ void launch_ple_conv(
     const float* conv1d_w, uint32_t T, uint32_t hc_dim, uint32_t conv_k, uint32_t dilation,
     float* h0, float* h1, float* h2, cudaStream_t stream);
 
+bool launch_ple_gate_conv_fused_prefill(
+    float* R_buf, float* ple_hist, float* scratch_scalars,
+    const float* ple_key, const float* ple_val,
+    const float* norm_key, const float* norm_query, const float* norm_conv,
+    const float* conv1d_w, uint32_t E, uint32_t hc, uint32_t T,
+    uint32_t conv_k, uint32_t dilation, float eps, cudaStream_t stream);
+
 void launch_ple_hash_gather_batch_decode(
     bool is_fp8, float* ple_emb, int32_t* ple_prev,
     const void* ple_table, const __half* ple_scales, const BatchDecodeControl* bctrl,
@@ -684,6 +703,34 @@ void launch_gdn_out_norm_gate_quant_nvfp4_prefill_strip(
     const __half* lin_o_strip, const void* z_raw, const float* z_w_scales, const float* norm_w,
     uint32_t dst_t0, uint32_t st_T, float eps, float g_x, cudaStream_t stream,
     const float* z_x_scales = nullptr);
+
+bool launch_gdn_out_norm_gate_quant_nvfp4_1term_strip(
+    bool z_is_bf16,
+    uint8_t* X_q_hi, uint2* X_sf_1t_T, float* X_scale2,
+    const __half* lin_o_strip, const void* z_raw,
+    const float* z_wscales, const float* z_xscales, const float* norm_w,
+    uint32_t dst_t0, uint32_t st_T, uint32_t M_total, float eps, cudaStream_t stream);
+
+bool launch_gdn_out_norm_gate_quant_nvfp4_1term(
+    bool z_is_bf16, bool o_is_f16,
+    uint8_t* X_q_hi, uint2* X_sf_1t_T, float* X_scale2,
+    const void* lin_o, const void* z_raw,
+    const float* z_wscales, const float* z_xscales, const float* norm_w,
+    uint32_t T, float eps, cudaStream_t stream);
+
+bool launch_gdn_out_norm_gate_quant_nvfp4_2term_v2_strip(
+    bool z_is_bf16,
+    uint8_t* X_q_hi, uint8_t* X_q_lo, uint4* X_sf_2t_T, float* X_scale2,
+    const __half* lin_o_strip, const void* z_raw,
+    const float* z_wscales, const float* z_xscales, const float* norm_w,
+    uint32_t dst_t0, uint32_t st_T, uint32_t M_total, float eps, cudaStream_t stream);
+
+bool launch_gdn_out_norm_gate_quant_nvfp4_2term_v2(
+    bool z_is_bf16, bool o_is_f16,
+    uint8_t* X_q_hi, uint8_t* X_q_lo, uint4* X_sf_2t_T, float* X_scale2,
+    const void* lin_o, const void* z_raw,
+    const float* z_wscales, const float* z_xscales, const float* norm_w,
+    uint32_t T, float eps, cudaStream_t stream);
 
 void launch_gdn_zero_pad_nvfp4_rows(
     uint8_t* dst_q, uint8_t* dst_sf, uint32_t T, uint32_t Tp128, cudaStream_t stream);
@@ -842,6 +889,18 @@ bool launch_qsa_attention_prefill_sparse_f16(
     cudaStream_t stream, const int32_t* page_table = nullptr,
     bool kv_nvfp4 = false, const uint8_t* k_bscale = nullptr, const uint8_t* v_bscale = nullptr);
 
+bool launch_qsa_attention_prefill_sparse_nvfp4_omma(
+    __half* d_attn_o_f16,
+    const __half* d_q_f16, const __half* d_gate_f16,
+    const void* k_cache, const void* v_cache,
+    const float* k_scale, const float* v_scale,
+    const uint8_t* k_bscale, const uint8_t* v_bscale,
+    const int32_t* d_sel_blocks,
+    uint32_t k_blocks, uint32_t H, uint32_t Hkv, uint32_t D,
+    uint32_t pos0, uint32_t t_off, uint32_t T_sparse,
+    bool q_2term, cudaStream_t stream,
+    const int32_t* page_table = nullptr);
+
 bool launch_qsa_attention(
     bool kv_fp8, float* d_attn_o, float* d_attn_part,
     const float* d_q, const float* d_gate,
@@ -934,6 +993,44 @@ bool launch_qsa_attention_batch_verify_k1(
     const void* k_cache, const void* v_cache, const float* k_scale, const float* v_scale,
     const uint32_t* d_union_packed, const uint32_t* d_union_cnt,
     uint32_t H, uint32_t Hkv, uint32_t D, uint32_t B, uint32_t K1,
+    const BatchDecodeControl* bctrl0, uint32_t ratio, uint32_t union_stride,
+    uint32_t splits, float scale,
+    uint64_t kv_stride_b, uint64_t kv_scale_stride, cudaStream_t stream,
+    const int32_t* page_tables = nullptr, uint32_t page_table_stride = 0u,
+    bool kv_nvfp4 = false, const uint8_t* k_bscale = nullptr, const uint8_t* v_bscale = nullptr, uint64_t kv_bscale_stride = 0ull);
+
+/* Sprint 34B: Batched W*B & c1-Tree QSA Verify Fusion (1x block_key & 1x KV DRAM stream for W <= 8) */
+void launch_qsa_idx_score_batch_verify(
+    bool idx_fp8, float* d_idx_scores, const float* d_iqn,
+    const void* block_key, const float* block_key_scale, const BatchDecodeControl* bctrl0,
+    uint32_t score_blocks, uint32_t B, uint32_t W, uint32_t n_block_cap,
+    uint32_t Hi, uint32_t Di, uint32_t ratio, uint32_t k_blocks,
+    uint64_t bk_stride_b, uint64_t bk_scale_stride, cudaStream_t stream,
+    const int32_t* page_tables = nullptr, uint32_t page_table_stride = 0u,
+    bool tree_single_session = false);
+
+void launch_qsa_idx_select_expand_batch_verify(
+    int32_t* d_sel_tokens, uint32_t* d_n_sel, uint32_t* d_is_sparse,
+    const float* d_idx_scores, uint32_t B, uint32_t W,
+    uint32_t n_block_cap, uint32_t k_blocks, uint32_t ratio,
+    const BatchDecodeControl* bctrl0, uint32_t sel_stride, cudaStream_t stream,
+    bool tree_single_session = false);
+
+void launch_qsa_idx_select_union_batch_verify(
+    uint32_t* d_union_packed, uint32_t* d_union_cnt,
+    int32_t* d_sel_blocks, uint32_t* d_is_sparse,
+    const float* d_idx_scores,
+    const BatchDecodeControl* bctrl0,
+    uint32_t B, uint32_t W, uint32_t n_block_cap,
+    uint32_t k_blocks, uint32_t ratio, uint32_t union_stride,
+    cudaStream_t stream);
+
+bool launch_qsa_attention_batch_verify(
+    bool kv_fp8, float* d_attn_o, float* d_attn_part,
+    const float* d_q, const float* d_gate,
+    const void* k_cache, const void* v_cache, const float* k_scale, const float* v_scale,
+    const uint32_t* d_union_packed, const uint32_t* d_union_cnt,
+    uint32_t H, uint32_t Hkv, uint32_t D, uint32_t B, uint32_t W,
     const BatchDecodeControl* bctrl0, uint32_t ratio, uint32_t union_stride,
     uint32_t splits, float scale,
     uint64_t kv_stride_b, uint64_t kv_scale_stride, cudaStream_t stream,
@@ -1070,6 +1167,18 @@ void launch_hc_up_scale_mix_fused(
     uint32_t T, uint32_t Tp, cudaStream_t stream);
 
 bool launch_hc_up_mix_prefill_fp8_tc(
+    const uint8_t* lo_fp8, const float* lo_sc,
+    const uint8_t* up_w_data, const float* up_w_scales,
+    const uint8_t* xn_fp8, const float* xn_scales,
+    uint8_t* dst_fp8, float* dst_fp8_sc,
+    __nv_bfloat16* dst_bf16,
+    uint8_t* dst_nvfp4_q, uint8_t* dst_nvfp4_sf, float* dst_nvfp4_gsc,
+    const __nv_bfloat16* sh_gate_w, float* dst_sh_gate_logit,
+    float* dst_mixed_f32,
+    __nv_bfloat16* tmp_bf16,
+    uint32_t T, uint32_t Tp, uint32_t E, uint32_t rank, uint32_t hc, cudaStream_t stream);
+
+bool launch_hc_up_mix_prefill_fp8_tc_v2(
     const uint8_t* lo_fp8, const float* lo_sc,
     const uint8_t* up_w_data, const float* up_w_scales,
     const uint8_t* xn_fp8, const float* xn_scales,

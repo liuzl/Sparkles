@@ -3391,6 +3391,437 @@ static void test_tui_active_first_sort_filter_and_scroll(void) {
     CHECK(sparkles_tui_handle_input(&view, &snap, 1, "q", 1, NULL, NULL, NULL) == 1);
 }
 
+/* Strip ANSI CSI escape sequences from src[0..len) into dst (NUL-terminated). */
+static size_t strip_ansi_escapes(const char *src, size_t len, char *dst, size_t dst_cap) {
+    size_t w = 0;
+    size_t i = 0;
+    while (i < len && w + 1 < dst_cap) {
+        if ((unsigned char)src[i] == 0x1bu && i + 1 < len && src[i + 1] == '[') {
+            i += 2;
+            while (i < len) {
+                unsigned char b = (unsigned char)src[i++];
+                if (b >= 0x40u && b <= 0x7eu) {
+                    break;
+                }
+            }
+            continue;
+        }
+        dst[w++] = src[i++];
+    }
+    dst[w] = '\0';
+    return w;
+}
+
+/* Return visible UTF-8 character column of byte offset `byte_off` in ANSI-stripped text. */
+static int plain_col_at_byte(const char *plain, size_t byte_off) {
+    int col = 0;
+    size_t i = 0;
+    while (i < byte_off && plain[i] != '\0') {
+        unsigned char c = (unsigned char)plain[i];
+        if ((c & 0xc0u) != 0x80u) {
+            col++;
+        }
+        i++;
+    }
+    return col;
+}
+
+/* Return byte offset of visible UTF-8 character column `target_col` in ANSI-stripped text,
+ * or strlen(plain) if out of range. */
+static size_t plain_byte_at_col(const char *plain, int target_col) {
+    int col = 0;
+    size_t i = 0;
+    while (plain[i] != '\0') {
+        if (col == target_col) {
+            return i;
+        }
+        unsigned char c = (unsigned char)plain[i++];
+        if ((c & 0xc0u) != 0x80u) {
+            col++;
+        }
+    }
+    return i;
+}
+
+/* Return 0-based visible column of the rightmost non-space character in plain[0..len),
+ * or -1 if the line is all spaces. */
+static int plain_last_nonspace_col(const char *plain) {
+    int col = 0;
+    int last = -1;
+    size_t i = 0;
+    while (plain[i] != '\0') {
+        unsigned char c = (unsigned char)plain[i];
+        if (c != ' ') {
+            last = col;
+        }
+        i++;
+        while (plain[i] != '\0' && (((unsigned char)plain[i] & 0xc0u) == 0x80u)) {
+            i++;
+        }
+        col++;
+    }
+    return last;
+}
+
+static void test_tui_column_alignment_no_shift(void) {
+    SparklesSnapshot snap;
+    make_full_snapshot(&snap);
+    snap.max_batch = 8;
+    snap.active_slots = 5;
+    snap.decoding_slots = 2;
+    snap.prefilling_slots = 3;
+    snap.idle_warm_slots = 1;
+    snap.num_slots = 6;
+
+    /* Row 0: short prefill (1024/128008, 0/64, 64 kv_pg) */
+    memset(&snap.slots[0], 0, sizeof(snap.slots[0]));
+    snap.slots[0].slot_id = 0;
+    snap.slots[0].state = SLOT_PREFILL;
+    snap.slots[0].request_id = 42;
+    snap.slots[0].prefill_done = 1024;
+    snap.slots[0].prompt_tokens = 128008;
+    snap.slots[0].cached_tokens = 1024;
+    snap.slots[0].generated_tokens = 0;
+    snap.slots[0].max_tokens = 64;
+    snap.slots[0].kv_pages = 64;
+    snap.slots[0].elapsed_ms = 240.0;
+    snap.slots[0].ttft_ms = 0.0;
+    snap.slots[0].decode_tok_s = 0.0;
+
+    /* Row 1: 128K mid-prefill (86016/128003, 5376 kv_pg) */
+    memset(&snap.slots[1], 0, sizeof(snap.slots[1]));
+    snap.slots[1].slot_id = 1;
+    snap.slots[1].state = SLOT_PREFILL;
+    snap.slots[1].request_id = 10042;
+    snap.slots[1].prefill_done = 86016;
+    snap.slots[1].prompt_tokens = 128003;
+    snap.slots[1].cached_tokens = 65536;
+    snap.slots[1].generated_tokens = 0;
+    snap.slots[1].max_tokens = 4096;
+    snap.slots[1].kv_pages = 5376;
+    snap.slots[1].elapsed_ms = 18500.0;
+    snap.slots[1].ttft_ms = 12345.0;
+    snap.slots[1].decode_tok_s = 0.0;
+
+    /* Row 2: 128K full-prefill (128003/128003) */
+    memset(&snap.slots[2], 0, sizeof(snap.slots[2]));
+    snap.slots[2].slot_id = 2;
+    snap.slots[2].state = SLOT_PREFILL;
+    snap.slots[2].request_id = 10043;
+    snap.slots[2].prefill_done = 128003;
+    snap.slots[2].prompt_tokens = 128003;
+    snap.slots[2].cached_tokens = 128003;
+    snap.slots[2].generated_tokens = 0;
+    snap.slots[2].max_tokens = 16384;
+    snap.slots[2].kv_pages = 8001;
+    snap.slots[2].elapsed_ms = 45240000.0; /* 12h34m */
+    snap.slots[2].ttft_ms = 999.0;
+    snap.slots[2].decode_tok_s = 0.0;
+
+    /* Row 3: extreme 1M prefill/decode counts */
+    memset(&snap.slots[3], 0, sizeof(snap.slots[3]));
+    snap.slots[3].slot_id = 3;
+    snap.slots[3].state = SLOT_PREFILL;
+    snap.slots[3].request_id = 999999;
+    snap.slots[3].prefill_done = 1048576;
+    snap.slots[3].prompt_tokens = 1048576;
+    snap.slots[3].cached_tokens = 1048576;
+    snap.slots[3].generated_tokens = 16384;
+    snap.slots[3].max_tokens = 131072;
+    snap.slots[3].kv_pages = 2097152;
+    snap.slots[3].elapsed_ms = 1234500.0;
+    snap.slots[3].ttft_ms = 123456.0;
+    snap.slots[3].decode_tok_s = 12345.6;
+
+    /* Row 4: extreme decode with huge req_id & tok/s */
+    memset(&snap.slots[4], 0, sizeof(snap.slots[4]));
+    snap.slots[4].slot_id = 4;
+    snap.slots[4].state = SLOT_DECODE;
+    snap.slots[4].request_id = 999999999ULL;
+    snap.slots[4].prefill_done = 1048576;
+    snap.slots[4].prompt_tokens = 1048576;
+    snap.slots[4].cached_tokens = 1048576;
+    snap.slots[4].generated_tokens = 131072;
+    snap.slots[4].max_tokens = 131072;
+    snap.slots[4].kv_pages = 2097152;
+    snap.slots[4].elapsed_ms = 98765432.0;
+    snap.slots[4].ttft_ms = 42.0;
+    snap.slots[4].decode_tok_s = 123456.7;
+
+    /* Row 5: idle WARM slot */
+    memset(&snap.slots[5], 0, sizeof(snap.slots[5]));
+    snap.slots[5].slot_id = 5;
+    snap.slots[5].state = SLOT_WARM;
+    snap.slots[5].kv_pages = 16;
+
+    /* Throughput tracker with extreme peak values (17066.7 & 999999.9) */
+    SparklesMetricsTracker tr;
+    metrics_init(&tr);
+    tr.decode_tok_s = 1234.5;
+    tr.decode_tok_s_ema = 17066.7;
+    tr.peak_decode_tok_s = 17066.7;
+    tr.prefill_tok_s = 888888.8;
+    tr.prefill_tok_s_ema = 999999.9;
+    tr.peak_prefill_tok_s = 999999.9;
+    for (int i = 0; i < 64; i++) {
+        ring_push(&tr.hist_decode_tps, 100.0 + (double)(i % 10) * 50.0);
+        ring_push(&tr.hist_prefill_tps, 5000.0 + (double)(i % 7) * 2000.0);
+    }
+
+    SparklesSysMetrics sys;
+    memset(&sys, 0, sizeof(sys));
+    sys.mem_valid = true;
+    sys.mem_total_gb = 128.0;
+    sys.mem_used_gb = 64.0;
+    sys.gpu_valid = true;
+    sys.gpu_util_pct = 95;
+    sys.gpu_temp_c = 66;
+    sys.gpu_power_w = 50.0;
+    sys.gpu_clock_mhz = 2400;
+    snprintf(sys.gpu_name, sizeof(sys.gpu_name), "NVIDIA GB10");
+
+    SparklesSession sess;
+    make_full_session(&sess);
+
+    const int widths[] = { 80, 120, 160, 200 };
+    for (size_t wi = 0; wi < sizeof(widths) / sizeof(widths[0]); wi++) {
+        int cols = widths[wi];
+        int rows = 36;
+
+        SparklesTuiView view;
+        memset(&view, 0, sizeof(view));
+        view.cols        = cols;
+        view.rows        = rows;
+        view.color       = true;
+        view.ascii       = false;
+        view.interval_ms = 250;
+        view.current_idx = 0;
+
+        FILE *fp = tmpfile();
+        CHECK(fp != NULL);
+        if (!fp) continue;
+        sparkles_render_interactive_frame(fp, &snap, &tr, &sys, &sess, 1, &view);
+        size_t len = 0;
+        char  *out = read_all_file(fp, &len);
+        fclose(fp);
+        CHECK(out != NULL && len > 0);
+        if (!out) continue;
+
+        char *parsed[64];
+        memset(parsed, 0, sizeof(parsed));
+        int n = parse_interactive_frame_rows(out, len, rows, cols, parsed, 64);
+        CHECK(n == rows);
+
+        /* 1. Verify no line exceeds cols and top-panel vertical divider '│'
+         *    sits at the exact same visible column across every two-col row,
+         *    and both Decode/Prefill peak sparklines start at the exact same col. */
+        int divider_col = -1;
+        int divider_rows = 0;
+        int peak_spark_col = -1;
+        int peak_rows = 0;
+
+        int hdr_row = -1;
+        int prog_col = -1;
+        int kvpg_right_col = -1;
+        int elapsed_right_col = -1;
+
+        for (int r = 0; r < n; r++) {
+            if (!parsed[r]) continue;
+            char plain[1024];
+            strip_ansi_escapes(parsed[r], strlen(parsed[r]), plain, sizeof(plain));
+            int vis = sparkles_tui_visible_width(plain, strlen(plain));
+            CHECK_MSG(vis <= cols,
+                      "cols=%d row=%d visible width %d > %d", cols, r + 1, vis, cols);
+
+            if (cols >= 96) {
+                const char *div = strstr(plain, "\xe2\x94\x82"); /* UTF-8 '│' */
+                if (div) {
+                    int dc = plain_col_at_byte(plain, (size_t)(div - plain));
+                    if (divider_col < 0) {
+                        divider_col = dc;
+                    } else {
+                        CHECK_MSG(dc == divider_col,
+                                  "cols=%d row=%d divider '│' shifted: got col %d expected %d (%s)",
+                                  cols, r + 1, dc, divider_col, plain);
+                    }
+                    divider_rows++;
+                }
+                if (strstr(plain, "    peak  ")) {
+                    /* First sparkline block glyph (U+2581..U+2588: E2 96 81..88) */
+                    const char *sp = strstr(plain, "\xe2\x96");
+                    CHECK_MSG(sp != NULL, "cols=%d peak row missing sparkline: %s", cols, plain);
+                    if (sp) {
+                        int sc = plain_col_at_byte(plain, (size_t)(sp - plain));
+                        if (peak_spark_col < 0) {
+                            peak_spark_col = sc;
+                        } else {
+                            CHECK_MSG(sc == peak_spark_col,
+                                      "cols=%d peak sparkline shifted: got col %d expected %d",
+                                      cols, sc, peak_spark_col);
+                        }
+                        peak_rows++;
+                    }
+                }
+            }
+
+            if (hdr_row < 0 && strstr(plain, "SLOT") && strstr(plain, "ELAPSED")) {
+                hdr_row = r;
+                const char *p_el = strstr(plain, "ELAPSED");
+                CHECK(p_el != NULL);
+                if (p_el) {
+                    elapsed_right_col = plain_col_at_byte(plain, (size_t)(p_el - plain)) + 6;
+                }
+                const char *p_kv = strstr(plain, "KV_PG");
+                if (p_kv) {
+                    kvpg_right_col = plain_col_at_byte(plain, (size_t)(p_kv - plain)) + 4;
+                }
+                const char *p_pr = strstr(plain, "PROGRESS");
+                if (p_pr) {
+                    prog_col = plain_col_at_byte(plain, (size_t)(p_pr - plain));
+                }
+            }
+        }
+
+        if (cols >= 96) {
+            CHECK_MSG(divider_rows >= 5, "cols=%d expected >=5 two-col divider rows, got %d",
+                      cols, divider_rows);
+            CHECK_MSG(peak_rows == 2, "cols=%d expected 2 peak sparkline rows, got %d",
+                      cols, peak_rows);
+        }
+
+        CHECK_MSG(hdr_row >= 0, "cols=%d missing slot table header", cols);
+        if (hdr_row >= 0) {
+            bool saw_86k_verbatim = false;
+            bool saw_128k_verbatim = false;
+
+            for (int si = 0; si < snap.num_slots && (hdr_row + 1 + si) < n; si++) {
+                int r = hdr_row + 1 + si;
+                char plain[1024];
+                strip_ansi_escapes(parsed[r], strlen(parsed[r]), plain, sizeof(plain));
+
+                if (strstr(plain, "86016/128003"))  { saw_86k_verbatim = true; }
+                if (strstr(plain, "128003/128003")) { saw_128k_verbatim = true; }
+
+                /* ELAPSED right edge must match header on EVERY row */
+                int row_end_col = plain_last_nonspace_col(plain);
+                CHECK_MSG(row_end_col == elapsed_right_col,
+                          "cols=%d slot row %d ELAPSED right edge=%d != header=%d | '%s'",
+                          cols, si, row_end_col, elapsed_right_col, plain);
+
+                /* PROGRESS bar start column (wide tier): must be '█' (E2 96 88) or '░' (E2 96 91)
+                 * at exact prog_col, preceded by a space at prog_col - 1 */
+                if (prog_col >= 0) {
+                    size_t b_prev = plain_byte_at_col(plain, prog_col - 1);
+                    size_t b_prog = plain_byte_at_col(plain, prog_col);
+                    bool is_bar = (memcmp(plain + b_prog, "\xe2\x96\x88", 3) == 0) ||
+                                  (memcmp(plain + b_prog, "\xe2\x96\x91", 3) == 0);
+                    CHECK_MSG(plain[b_prev] == ' ' && is_bar,
+                              "cols=%d slot row %d PROGRESS bar shifted at col %d | '%s'",
+                              cols, si, prog_col, plain);
+                }
+
+                /* KV_PG right edge: non-space digit/suffix at kvpg_right_col, space at kvpg_right_col + 1 */
+                if (kvpg_right_col >= 0) {
+                    size_t b_kv   = plain_byte_at_col(plain, kvpg_right_col);
+                    size_t b_next = plain_byte_at_col(plain, kvpg_right_col + 1);
+                    CHECK_MSG(plain[b_kv] != ' ' && plain[b_kv] != '\0' && plain[b_next] == ' ',
+                              "cols=%d slot row %d KV_PG right edge shifted at col %d (got '%c','%c') | '%s'",
+                              cols, si, kvpg_right_col, plain[b_kv], plain[b_next], plain);
+                }
+            }
+
+            if (cols >= 120) {
+                CHECK_MSG(saw_86k_verbatim,
+                          "cols=%d should render 86016/128003 verbatim without abbreviation", cols);
+                CHECK_MSG(saw_128k_verbatim,
+                          "cols=%d should render 128003/128003 verbatim without abbreviation", cols);
+            }
+        }
+
+        for (int r = 0; r < 64; r++) { free(parsed[r]); }
+        free(out);
+    }
+
+    /* 2. Session Picker overlay column alignment with extreme host/model/slots */
+    {
+        SparklesSession sessions[2];
+        memset(sessions, 0, sizeof(sessions));
+        sessions[0].pid = 1234;
+        snprintf(sessions[0].host, sizeof(sessions[0].host), "127.0.0.1");
+        sessions[0].port = 8000;
+        snprintf(sessions[0].model, sizeof(sessions[0].model), "ShortModel");
+        sessions[0].active_slots = 1;
+        sessions[0].max_batch = 8;
+        sessions[0].kv_pages_used = 50;
+        sessions[0].kv_pages_total = 100;
+        sessions[0].alive = true;
+        sessions[0].reachable = true;
+
+        sessions[1].pid = 4194304;
+        snprintf(sessions[1].host, sizeof(sessions[1].host),
+                 "very-long-internal-cluster-hostname.example.local");
+        sessions[1].port = 65535;
+        snprintf(sessions[1].model, sizeof(sessions[1].model),
+                 "Extremely-Long-Model-Name-With-Quant-Suffix-NVFP4");
+        sessions[1].active_slots = 1024;
+        sessions[1].max_batch = 1024;
+        sessions[1].kv_pages_used = 2000;
+        sessions[1].kv_pages_total = 1000; /* >100% clamped to 100% */
+        sessions[1].alive = true;
+        sessions[1].reachable = true;
+
+        SparklesTuiView view;
+        memset(&view, 0, sizeof(view));
+        view.cols = 100;
+        view.rows = 20;
+        view.color = true;
+        view.ascii = false;
+        view.show_picker = true;
+        view.picker_sel = 0;
+
+        FILE *fp = tmpfile();
+        CHECK(fp != NULL);
+        if (fp) {
+            sparkles_render_interactive_frame(fp, &snap, &tr, &sys,
+                                              sessions, 2, &view);
+            size_t len = 0;
+            char  *out = read_all_file(fp, &len);
+            fclose(fp);
+            CHECK(out != NULL && len > 0);
+            if (out) {
+                char *parsed[64];
+                memset(parsed, 0, sizeof(parsed));
+                int n = parse_interactive_frame_rows(out, len, 20, 100, parsed, 64);
+                CHECK(n == 20);
+                int status_col = -1;
+                int checked_rows = 0;
+                for (int r = 0; r < n; r++) {
+                    if (!parsed[r]) continue;
+                    char plain[512];
+                    strip_ansi_escapes(parsed[r], strlen(parsed[r]), plain, sizeof(plain));
+                    const char *st = strstr(plain, "STATUS");
+                    if (st) {
+                        status_col = plain_col_at_byte(plain, (size_t)(st - plain));
+                    } else if (status_col >= 0 && strstr(plain, "LIVE")) {
+                        const char *dot = strstr(plain, "\xe2\x97\x8f"); /* '●' */
+                        CHECK(dot != NULL);
+                        if (dot) {
+                            int dc = plain_col_at_byte(plain, (size_t)(dot - plain));
+                            CHECK_MSG(dc == status_col,
+                                      "picker row %d STATUS col=%d != header=%d | '%s'",
+                                      r + 1, dc, status_col, plain);
+                            checked_rows++;
+                        }
+                    }
+                }
+                CHECK(checked_rows == 2);
+                for (int r = 0; r < 64; r++) { free(parsed[r]); }
+                free(out);
+            }
+        }
+    }
+}
+
 /* ========================================================================== */
 /* main                                                                       */
 /* ========================================================================== */
@@ -3741,6 +4172,7 @@ int main(void) {
     RUN_SUITE(test_tui_strict_height_budget_and_zero_overflow);
     RUN_SUITE(test_tui_wide_terminal_scaling);
     RUN_SUITE(test_tui_active_first_sort_filter_and_scroll);
+    RUN_SUITE(test_tui_column_alignment_no_shift);
     RUN_SUITE(test_discovery_badges_session_dir_and_completed_total);
     RUN_SUITE(test_print_snapshot_json);
     RUN_SUITE(test_print_snapshot_json_escaping);

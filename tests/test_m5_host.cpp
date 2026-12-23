@@ -18,6 +18,7 @@
 #include "sparkles_protocol_adapters.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -26,6 +27,7 @@
 #include <fstream>
 #include <set>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include <sys/stat.h>
@@ -155,10 +157,13 @@ int test_sharded_safetensors(const std::string& tmp_dir) {
     const std::string st_dir = tmp_dir + "/st_sharded";
     ::mkdir(st_dir.c_str(), 0755);
 
-    /* Shard 1: BF16 tensor under VLM prefix `model.language_model.norm.weight` */
+    /* Shard 1: BF16 language-model and projector norms under separate prefixes. */
     {
-        uint16_t vals[4] = {f32_to_bf16(1.0f), f32_to_bf16(-2.5f), f32_to_bf16(0.25f), f32_to_bf16(4.0f)};
-        const std::string hdr = R"({"model.language_model.norm.weight":{"dtype":"BF16","shape":[4],"data_offsets":[0,8]}})";
+        uint16_t vals[6] = {f32_to_bf16(1.0f), f32_to_bf16(-2.5f), f32_to_bf16(0.25f), f32_to_bf16(4.0f)};
+        const std::string hdr = R"({
+            "model.language_model.norm.weight":{"dtype":"BF16","shape":[4],"data_offsets":[0,8]},
+            "model.multi_modal_projector.norm.weight":{"dtype":"BF16","shape":[2],"data_offsets":[8,12]}
+        })";
         uint64_t hlen = hdr.size();
         std::vector<uint8_t> buf(8u + hlen + sizeof(vals));
         std::memcpy(buf.data(), &hlen, 8u);
@@ -180,6 +185,7 @@ int test_sharded_safetensors(const std::string& tmp_dir) {
     const std::string idx = R"({
         "weight_map": {
             "model.language_model.norm.weight": "shard-01.safetensors",
+            "model.multi_modal_projector.norm.weight": "shard-01.safetensors",
             "model.residual_readout.logit": "shard-02.safetensors"
         }
     })";
@@ -188,11 +194,13 @@ int test_sharded_safetensors(const std::string& tmp_dir) {
     sparkles::m5::M5SafetensorsReader r;
     std::string err;
     CHECK(r.open(st_dir, err), err.c_str());
-    CHECK(r.num_shards() == 2u && r.num_tensors() == 2u, "shard/tensor count mismatch");
+    CHECK(r.num_shards() == 2u && r.num_tensors() == 3u, "shard/tensor count mismatch");
 
     const auto* t1 = r.find_lm("norm.weight");
     const auto* t2 = r.find_lm("residual_readout.logit");
     CHECK(t1 != nullptr && t2 != nullptr, "prefix-normalized lookup failed");
+    const auto* projector_norm = r.find_vision("multi_modal_projector.norm.weight");
+    CHECK(projector_norm && projector_norm->numel() == 2u, "HF projector norm lookup failed");
     std::vector<float> v1, v2;
     CHECK(r.read_as_f32(t1, v1) && v1.size() == 4u && std::fabs(v1[1] - (-2.5f)) < 1e-3f, "BF16->F32 decode failed");
     CHECK(r.read_as_f32(t2, v2) && v2.size() == 3u && std::fabs(v2[2] - 0.3f) < 1e-6f, "F32 decode failed");
@@ -595,6 +603,31 @@ int test_tekken_tokenizer_and_v15_chat(const std::string& tmp_dir) {
         CHECK(tok2.decode(rc2.token_ids, false) ==
               R"(<s>[MODEL_SETTINGS]{"reasoning_effort": "none"}[/MODEL_SETTINGS][INST]Hi[/INST])",
               "enable_thinking=0 must emit reasoning_effort='none' when 'none' is in builder values");
+    }
+
+    /* Official Mistral V15 [MODEL_SETTINGS] "json_schema" serialization parity */
+    {
+        CHECK(tok.has_model_settings_json_schema(),
+              "tekken.json with model_settings_builder.json_schema must set has_model_settings_json_schema()");
+        sparkles::ChatMessage u1{}; u1.role = "user"; u1.content = "Hi";
+
+        /* 1. reasoning_effort + json_schema together (Python json.dumps spacing) */
+        sparkles::ChatTemplateOptions js_opts{};
+        js_opts.reasoning_effort = "low";
+        js_opts.response_format_json_schema = R"({"type":"object","properties":{"a":{"type":"integer"}},"required":["a"]})";
+        const auto rc_js = tok.apply_chat_template({u1}, js_opts);
+        CHECK(tok.decode(rc_js.token_ids, false) ==
+              R"(<s>[MODEL_SETTINGS]{"reasoning_effort": "low", "json_schema": {"type": "object", "properties": {"a": {"type": "integer"}}, "required": ["a"]}}[/MODEL_SETTINGS][INST]Hi[/INST])",
+              "MODEL_SETTINGS must emit both reasoning_effort and Python-spaced json_schema");
+
+        /* 2. json_schema with thinking disabled (no reasoning_effort emitted, json_schema preserved + [THINK][/THINK] closed) */
+        sparkles::ChatTemplateOptions js_nothink{};
+        js_nothink.enable_thinking = 0;
+        js_nothink.response_format_json_schema = R"({"type": "object"})";
+        const auto rc_js_nt = tok.apply_chat_template({u1}, js_nothink);
+        CHECK(tok.decode(rc_js_nt.token_ids, false) ==
+              R"(<s>[MODEL_SETTINGS]{"json_schema": {"type": "object"}}[/MODEL_SETTINGS][INST]Hi[/INST][THINK][/THINK])",
+              "MODEL_SETTINGS with enable_thinking=0 must emit json_schema alone and close [THINK][/THINK]");
     }
 
     std::printf("[PASS] Tekken n4-v6 BPE + Mistral v15 chat template + is_control + M5StreamDecoder\n");
@@ -1264,7 +1297,8 @@ int test_packed_mxfp4_converted_format(const std::string& tmp_dir) {
         "\"layers.1.ffn.ffn.w1.weight\":{\"dtype\":\"F8_E4M3\",\"shape\":[1,32],\"data_offsets\":[0,32]},"
         "\"layers.1.ffn.ffn.w1.qscale_weight\":{\"dtype\":\"F32\",\"shape\":[1,1],\"data_offsets\":[32,36]},"
         "\"layers.5.experts.0.w1.weight\":{\"dtype\":\"U8\",\"shape\":[1,16],\"data_offsets\":[36,52]},"
-        "\"layers.5.experts.0.w1.weight_scale\":{\"dtype\":\"U8\",\"shape\":[1,1],\"data_offsets\":[52,53]}"
+        "\"layers.5.experts.0.w1.weight_scale\":{\"dtype\":\"U8\",\"shape\":[1,1],\"data_offsets\":[52,53]},"
+        "\"norm.weight\":{\"dtype\":\"BF16\",\"shape\":[4],\"data_offsets\":[54,62]}"
         "}";
     {
         std::ofstream sf(rc_dir + "/consolidated.safetensors", std::ios::binary);
@@ -1276,6 +1310,9 @@ int test_packed_mxfp4_converted_format(const std::string& tmp_dir) {
 
     sparkles::m5::M5SafetensorsReader reader;
     CHECK(reader.open(rc_dir, err), err.c_str());
+    CHECK(reader.find_lm("norm.weight") != nullptr, "native text norm lookup failed");
+    CHECK(reader.find_vision("multi_modal_projector.norm.weight") == nullptr,
+          "projector norm lookup must reject the bare language-model norm");
     CHECK(reader.find_vision("multi_modal_projector.pre_mm_projector_norm.weight") != nullptr,
           "unprefixed pre_mm_projector_norm.weight lookup failed");
     CHECK(reader.find_vision("multi_modal_projector.patch_merger.merging_layer.weight") != nullptr,
@@ -1999,6 +2036,670 @@ int test_m5_protocol_hardening(const std::string& tmp_dir) {
     return 0;
 }
 
+int test_m5_completion_bos_and_tool_arg_type_guard(const std::string& tmp_dir) {
+    const std::string tok_dir = tmp_dir + "/tekken_polish";
+    ::mkdir(tok_dir.c_str(), 0755);
+
+    std::string json = R"({"config":{"default_num_special_tokens":1000,"default_vocab_size":1300,"version":"v15"},"special_tokens":[)";
+    json += R"({"rank":0,"token_str":"<unk>","is_control":true},)";
+    json += R"({"rank":1,"token_str":"<s>","is_control":true},)";
+    json += R"({"rank":2,"token_str":"</s>","is_control":true},)";
+    json += R"({"rank":3,"token_str":"[INST]","is_control":true},)";
+    json += R"({"rank":4,"token_str":"[/INST]","is_control":true},)";
+    json += R"({"rank":9,"token_str":"[TOOL_CALLS]","is_control":true},)";
+    json += R"({"rank":32,"token_str":"[ARGS]","is_control":true},)";
+    json += R"({"rank":34,"token_str":"[THINK]","is_control":false},)";
+    json += R"({"rank":35,"token_str":"[/THINK]","is_control":false})";
+    json += R"(],"vocab":[)";
+
+    auto b64_enc = [](const std::string& in) -> std::string {
+        static const char* kTab = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        std::string out;
+        size_t i = 0u;
+        while (i < in.size()) {
+            uint32_t v = ((uint32_t)(uint8_t)in[i++]) << 16;
+            const bool has1 = (i < in.size());
+            if (has1) v |= ((uint32_t)(uint8_t)in[i++]) << 8;
+            const bool has2 = (i < in.size());
+            if (has2) v |= ((uint32_t)(uint8_t)in[i++]);
+            out.push_back(kTab[(v >> 18) & 63u]);
+            out.push_back(kTab[(v >> 12) & 63u]);
+            out.push_back(has1 ? kTab[(v >> 6) & 63u] : '=');
+            out.push_back(has2 ? kTab[v & 63u] : '=');
+        }
+        return out;
+    };
+
+    for (int b = 0; b < 256; ++b) {
+        if (b > 0) json += ",";
+        std::string s(1u, (char)b);
+        json += "{\"rank\":" + std::to_string(b) + ",\"token_bytes\":\"" + b64_enc(s) + "\"}";
+    }
+    json += "]}";
+    CHECK(write_text(tok_dir + "/tekken.json", json), "write polish tekken.json");
+
+    sparkles::M5Tokenizer tok;
+    CHECK(tok.load(tok_dir), "load polish tekken.json");
+
+    /* 1. format_m5_tool_arg_value_json primitive-looking string guard vs real JSON primitives */
+    {
+        const std::vector<std::pair<std::string, std::string>> string_cases = {
+            {"123",              R"("123")"},
+            {"true",             R"("true")"},
+            {"false",            R"("false")"},
+            {"null",             R"("null")"},
+            {"3.14",             R"("3.14")"},
+            {"{}",               R"("{}")"},
+            {"[]",               R"("[]")"},
+            {"hello \"world\"",  R"("hello \"world\"")"},
+            {"\"already\"",      R"("\"already\"")"},
+            {"café\n日本語",      "\"café\\n日本語\""},
+        };
+        for (const auto& sc : string_cases) {
+            /* Explicit string-typed overload (force_string=true) */
+            const std::string got_forced = sparkles::format_m5_tool_arg_value_json(sc.first, /*force_string=*/true);
+            CHECK(got_forced == sc.second, "force_string=true must keep primitive-looking string JSON-quoted");
+
+            /* JSON-quoted string passed through single-arg formatter (as from server preserve_json_strings=true) */
+            const std::string got_quoted = sparkles::format_m5_tool_arg_value_json(sc.second);
+            CHECK(got_quoted == sc.second, "JSON-quoted primitive-looking string must remain JSON-quoted");
+        }
+
+        /* Whitespace-padded raw strings looking like primitives must NOT be trimmed/coerced */
+        CHECK(sparkles::format_m5_tool_arg_value_json(" 123") == R"(" 123")", "leading-space number stays string");
+        CHECK(sparkles::format_m5_tool_arg_value_json("123 ") == R"("123 ")", "trailing-space number stays string");
+        CHECK(sparkles::format_m5_tool_arg_value_json(" true ") == R"(" true ")", "padded bool stays string");
+        CHECK(sparkles::format_m5_tool_arg_value_json("\nnull\n") == R"("\nnull\n")", "newline-padded null stays string");
+        CHECK(sparkles::format_m5_tool_arg_value_json(" {} ") == R"(" {} ")", "padded object stays string");
+        CHECK(sparkles::format_m5_tool_arg_value_json(" [] ") == R"(" [] ")", "padded array stays string");
+
+        /* Normal bare string with quotes/escapes/UTF-8 */
+        CHECK(sparkles::format_m5_tool_arg_value_json("hello \"world\"") == R"("hello \"world\"")",
+              "bare string with quotes must be escaped");
+        CHECK(sparkles::format_m5_tool_arg_value_json("café\t日本語") == "\"café\\t日本語\"",
+              "bare UTF-8 string with tab must be escaped with ensure_ascii=False");
+
+        /* Genuine non-string JSON values must stay unquoted primitives / containers */
+        CHECK(sparkles::format_m5_tool_arg_value_json("123") == "123", "real JSON int");
+        CHECK(sparkles::format_m5_tool_arg_value_json("3.14") == "3.14", "real JSON float");
+        CHECK(sparkles::format_m5_tool_arg_value_json("true") == "true", "real JSON true");
+        CHECK(sparkles::format_m5_tool_arg_value_json("false") == "false", "real JSON false");
+        CHECK(sparkles::format_m5_tool_arg_value_json("null") == "null", "real JSON null");
+        CHECK(sparkles::format_m5_tool_arg_value_json("{}") == "{}", "real JSON empty object");
+        CHECK(sparkles::format_m5_tool_arg_value_json("[]") == "[]", "real JSON empty array");
+        CHECK(sparkles::format_m5_tool_arg_value_json(R"({"a":1,"b":[2,3]})") == R"({"a": 1, "b": [2, 3]})",
+              "real JSON nested object/array canonical spacing");
+    }
+
+    /* 2. End-to-end ToolReplayCache-miss apply_chat_template replay with OpenAI JSON args */
+    {
+        const std::string openai_args_json =
+            R"({"s_num":"123","s_true":"true","s_false":"false","s_null":"null","s_pi":"3.14","s_obj":"{}","s_arr":"[]","s_quotes":"hello \"world\"","s_inner_q":"\"already\"","s_utf8":"café\n日本語","n_int":123,"n_pi":3.14,"b_true":true,"b_false":false,"v_null":null,"v_obj":{"k":1},"v_arr":[1,2]})";
+        sparkles::JsonValue args_obj;
+        CHECK(sparkles::JsonParser::parse(openai_args_json, args_obj) && args_obj.is_object(),
+              "parse synthetic OpenAI tool arguments object");
+
+        sparkles::ChatMessage u1{}; u1.role = "user"; u1.content = "Call tool";
+        sparkles::ChatMessage a1{}; a1.role = "assistant";
+        sparkles::ChatToolCall tc{};
+        tc.id   = "call_miss_0";
+        tc.name = "typed_echo";
+        /* Mirror sparkles_server.cpp preserve_json_strings=true for M5 on ToolReplayCache miss */
+        for (const auto& k : args_obj.obj_keys) {
+            const auto it = args_obj.obj.find(k);
+            CHECK(it != args_obj.obj.end(), "missing obj key");
+            tc.arguments.emplace_back(k, it->second.to_json(/*python_spacing=*/true));
+        }
+        a1.tool_calls = {tc};
+
+        sparkles::ChatTemplateOptions no_think{};
+        no_think.enable_thinking = 0;
+        const auto rc = tok.apply_chat_template({u1, a1}, no_think);
+
+        /* Extract decoded [ARGS] payload */
+        std::string args_payload;
+        for (size_t i = 0u; i < rc.token_ids.size(); ++i) {
+            if (rc.token_ids[i] == tok.id_args) {
+                std::vector<int32_t> span;
+                for (size_t j = i + 1u; j < rc.token_ids.size(); ++j) {
+                    if (rc.token_ids[j] == tok.id_tool_calls || rc.token_ids[j] == tok.id_eos) break;
+                    span.push_back(rc.token_ids[j]);
+                }
+                args_payload = tok.decode(span, false);
+                break;
+            }
+        }
+        sparkles::JsonValue replayed;
+        CHECK(sparkles::JsonParser::parse(args_payload, replayed) && replayed.is_object(),
+              "replayed [ARGS] payload must parse as valid JSON object");
+
+        auto check_str = [&](const char* key, const std::string& exp) -> bool {
+            const auto* v = replayed.get(key);
+            return v && v->is_string() && v->sval == exp;
+        };
+        CHECK(check_str("s_num", "123"),               "s_num must remain JSON string \"123\"");
+        CHECK(check_str("s_true", "true"),             "s_true must remain JSON string \"true\"");
+        CHECK(check_str("s_false", "false"),           "s_false must remain JSON string \"false\"");
+        CHECK(check_str("s_null", "null"),             "s_null must remain JSON string \"null\"");
+        CHECK(check_str("s_pi", "3.14"),               "s_pi must remain JSON string \"3.14\"");
+        CHECK(check_str("s_obj", "{}"),                "s_obj must remain JSON string \"{}\"");
+        CHECK(check_str("s_arr", "[]"),                "s_arr must remain JSON string \"[]\"");
+        CHECK(check_str("s_quotes", "hello \"world\""),"s_quotes must preserve escaped quotes");
+        CHECK(check_str("s_inner_q", "\"already\""),   "s_inner_q must preserve literal surrounding quotes");
+        CHECK(check_str("s_utf8", "café\n日本語"),      "s_utf8 must preserve UTF-8 and newline");
+
+        const auto* n_int = replayed.get("n_int");
+        int64_t iv = 0;
+        CHECK(n_int && n_int->is_number() && n_int->try_int64(iv) && iv == 123, "n_int must remain JSON int 123");
+        const auto* n_pi = replayed.get("n_pi");
+        double dv = 0.0;
+        CHECK(n_pi && n_pi->is_number() && n_pi->try_double(dv) && std::fabs(dv - 3.14) < 1e-9,
+              "n_pi must remain JSON float 3.14");
+        const auto* b_true = replayed.get("b_true");
+        CHECK(b_true && b_true->is_bool() && b_true->bval == true, "b_true must remain JSON true");
+        const auto* b_false = replayed.get("b_false");
+        CHECK(b_false && b_false->is_bool() && b_false->bval == false, "b_false must remain JSON false");
+        const auto* v_null = replayed.get("v_null");
+        CHECK(v_null && v_null->is_null(), "v_null must remain JSON null");
+        const auto* v_obj = replayed.get("v_obj");
+        int64_t kv = 0;
+        CHECK(v_obj && v_obj->is_object() && v_obj->get("k") && v_obj->get("k")->try_int64(kv) && kv == 1,
+              "v_obj must remain JSON object");
+        const auto* v_arr = replayed.get("v_arr");
+        CHECK(v_arr && v_arr->is_array() && v_arr->arr.size() == 2u, "v_arr must remain JSON array");
+    }
+
+    /* 3. M5 raw-string /v1/completions BOS prepending (encode_completion_bounded) */
+    {
+        const std::string raw = "Hello, world!";
+        const auto raw_no_bos = tok.encode(raw, /*allow_special=*/false);
+        const auto raw_allow_sp = tok.encode(raw, /*allow_special=*/true);
+        CHECK(!raw_no_bos.empty() && raw_no_bos.front() != tok.id_bos,
+              "low-level encode(raw, false) must NOT prepend BOS");
+        CHECK(raw_allow_sp == raw_no_bos,
+              "low-level encode(raw, true) without <s> must NOT prepend BOS");
+
+        /* 3a. Normal raw string with add_bos=true -> [id_bos, ...raw_no_bos] */
+        std::vector<int32_t> comp_bos;
+        CHECK(tok.encode_completion_bounded(raw, /*add_bos=*/true, 0u, comp_bos),
+              "encode_completion_bounded(raw, add_bos=true) failed");
+        CHECK(comp_bos.size() == raw_no_bos.size() + 1u && comp_bos.front() == tok.id_bos,
+              "normal raw completion prompt must prepend single BOS <s>");
+        CHECK(std::equal(raw_no_bos.begin(), raw_no_bos.end(), comp_bos.begin() + 1),
+              "completion payload tokens after BOS must match encode(raw, false)");
+
+        /* 3b. Prompt already starting with "<s>" -> single BOS (no double-BOS!) */
+        std::vector<int32_t> comp_prefixed;
+        CHECK(tok.encode_completion_bounded("<s>" + raw, /*add_bos=*/true, 0u, comp_prefixed),
+              "encode_completion_bounded(\"<s>\" + raw, add_bos=true) failed");
+        CHECK(comp_prefixed == comp_bos,
+              "prompt already starting with <s> must emit single BOS without double-BOS");
+
+        /* 3c. Bare "<s>" -> single [id_bos] */
+        std::vector<int32_t> comp_only_bos;
+        CHECK(tok.encode_completion_bounded("<s>", /*add_bos=*/true, 0u, comp_only_bos),
+              "encode_completion_bounded(\"<s>\", add_bos=true) failed");
+        CHECK(comp_only_bos.size() == 1u && comp_only_bos[0] == tok.id_bos,
+              "bare \"<s>\" prompt must emit single BOS token");
+
+        /* 3d. Double "<s><s>Hello" -> single leading BOS, second "<s>" encoded as literal text */
+        std::vector<int32_t> comp_double_str;
+        CHECK(tok.encode_completion_bounded("<s><s>Hello", /*add_bos=*/true, 0u, comp_double_str),
+              "encode_completion_bounded(\"<s><s>Hello\", add_bos=true) failed");
+        CHECK(comp_double_str.size() >= 2u && comp_double_str[0] == tok.id_bos &&
+              comp_double_str[1] != tok.id_bos,
+              "leading <s> must be consumed at most once (no double-BOS)");
+
+        /* 3e. Empty string -> empty token vector (preserves HTTP 400 empty-prompt semantics) */
+        std::vector<int32_t> comp_empty_bos;
+        CHECK(tok.encode_completion_bounded("", /*add_bos=*/true, 0u, comp_empty_bos) && comp_empty_bos.empty(),
+              "empty string with add_bos=true must produce empty tokens");
+        std::vector<int32_t> comp_empty_no_bos;
+        CHECK(tok.encode_completion_bounded("", /*add_bos=*/false, 0u, comp_empty_no_bos) && comp_empty_no_bos.empty(),
+              "empty string with add_bos=false must produce empty tokens");
+
+        /* 3f. add_bos=false -> identical to encode(..., false) (no BOS prepended) */
+        std::vector<int32_t> comp_no_bos;
+        CHECK(tok.encode_completion_bounded(raw, /*add_bos=*/false, 0u, comp_no_bos) &&
+              comp_no_bos == raw_no_bos,
+              "add_bos=false must match encode(raw, false) without BOS");
+        std::vector<int32_t> comp_no_bos_s;
+        CHECK(tok.encode_completion_bounded("<s>" + raw, /*add_bos=*/false, 0u, comp_no_bos_s) &&
+              comp_no_bos_s == tok.encode("<s>" + raw, false),
+              "add_bos=false on \"<s>...\" must encode literally without special BOS");
+
+        /* 3g. max_tokens enforcement inclusive of prepended BOS */
+        std::vector<int32_t> cap_exact;
+        CHECK(tok.encode_completion_bounded(raw, /*add_bos=*/true, comp_bos.size(), cap_exact) &&
+              cap_exact == comp_bos,
+              "encode_completion_bounded must succeed at exact max_tokens cap inclusive of BOS");
+        std::vector<int32_t> cap_short;
+        CHECK(!tok.encode_completion_bounded(raw, /*add_bos=*/true, comp_bos.size() - 1u, cap_short),
+              "encode_completion_bounded must fail when BOS + payload exceeds max_tokens");
+    }
+
+    std::printf("[PASS] M5 raw-string completion BOS prepending & tool-arg primitive-string guard\n");
+    return 0;
+}
+
+int test_m5_parallel_memoized_bpe_parity_and_speed(const std::string& tmp_dir) {
+    /* 1. Build a rich synthetic Tekken tokenizer with multi-byte ASCII/UTF-8 merges + special tokens. */
+    const std::string tok_dir = tmp_dir + "/tekken_par_bpe";
+    ::mkdir(tok_dir.c_str(), 0755);
+
+    auto b64_enc = [](const std::string& in) -> std::string {
+        static const char* kTab = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        std::string out;
+        size_t i = 0u;
+        while (i < in.size()) {
+            uint32_t v = ((uint32_t)(uint8_t)in[i++]) << 16;
+            const bool has1 = (i < in.size());
+            if (has1) v |= ((uint32_t)(uint8_t)in[i++]) << 8;
+            const bool has2 = (i < in.size());
+            if (has2) v |= ((uint32_t)(uint8_t)in[i++]);
+            out.push_back(kTab[(v >> 18) & 63u]);
+            out.push_back(kTab[(v >> 12) & 63u]);
+            out.push_back(has1 ? kTab[(v >> 6) & 63u] : '=');
+            out.push_back(has2 ? kTab[v & 63u] : '=');
+        }
+        return out;
+    };
+
+    std::string json = R"({"config":{"default_num_special_tokens":1000,"default_vocab_size":1400,"version":"v15"},"special_tokens":[)";
+    json += R"({"rank":0,"token_str":"<unk>","is_control":true},)";
+    json += R"({"rank":1,"token_str":"<s>","is_control":true},)";
+    json += R"({"rank":2,"token_str":"</s>","is_control":true},)";
+    json += R"({"rank":3,"token_str":"[INST]","is_control":true},)";
+    json += R"({"rank":4,"token_str":"[/INST]","is_control":true},)";
+    json += R"({"rank":34,"token_str":"[THINK]","is_control":false},)";
+    json += R"({"rank":35,"token_str":"[/THINK]","is_control":false})";
+    json += R"(],"vocab":[)";
+    for (int b = 0; b < 256; ++b) {
+        if (b > 0) json += ",";
+        std::string s(1u, (char)b);
+        json += "{\"rank\":" + std::to_string(b) + ",\"token_bytes\":\"" + b64_enc(s) + "\"}";
+    }
+    const std::vector<std::string> merges = {
+        "th", "he", "the", " the", "in", "ng", "ing", "er", "re", "on", "at", "en",
+        "es", "or", "te", "ti", "al", "an", "de", "co", "ro", "st", "li", "ri",
+        " function", " return", " const", " uint32", " value", " cache", " token",
+        "123", "456", "789", "000", "    ", "\r\n", "\n\n", "///", "café", "日本", "語", "🚀"
+    };
+    for (size_t i = 0u; i < merges.size(); ++i) {
+        json += ",{\"rank\":" + std::to_string(256u + i) + ",\"token_bytes\":\"" + b64_enc(merges[i]) + "\"}";
+    }
+    json += "]}";
+    CHECK(write_text(tok_dir + "/tekken.json", json), "write synthetic par BPE tekken.json");
+
+    sparkles::M5Tokenizer syn_tok;
+    CHECK(syn_tok.load(tok_dir), "load synthetic par BPE tokenizer");
+
+    /* Construct an adversarial corpus covering every regex boundary & UTF-8 edge case:
+     * CRLF, \n/, \n//, trailing spaces, right-grouped digits, contractions, emojis, CJK,
+     * accented Latin, invalid UTF-8 bytes, and special tokens. */
+    const std::string block =
+        "The quick brown fox jumps over 1234567890 lazy dogs! don't can't we're I've they'll\n"
+        "/leading/slash/after/newline\r\n"
+        "//double/slash\n"
+        "   indented    spaces   \n\n"
+        "café naïve résumé — 日本語テスト漢字カタカナひらがな 🚀🔥⚡👨‍👩‍👧‍👦\n"
+        "const uint32_t value = compute_cache_token(idx + 42, \"[INST]literal[/INST]\");\n"
+        "0 12 123 1234 12345 123456 1234567 123456789 98765432101234567890\n"
+        "...\n---\n///\n\t\t\r\n"
+        "InvalidUTF8:\x80\xFE\xFF\xC0\xAF end.\n";
+
+    std::string multi_line;
+    multi_line.reserve(block.size() * 120u);
+    for (int i = 0; i < 120; ++i) {
+        if (i % 25 == 0) multi_line += "<s>[INST]";
+        multi_line += block;
+        if (i % 25 == 0) multi_line += "[/INST][THINK]ok[/THINK]</s>\n";
+    }
+
+    /* Single-line corpus (ZERO newlines -> forces Path B: serial pretokenize + parallel BPE). */
+    std::string single_line;
+    single_line.reserve(64u * 1024u);
+    for (int i = 0; i < 400; ++i) {
+        single_line += "{\"id\":" + std::to_string(i * 12345 + 67) +
+                       ",\"text\":\"the quick café 日本語 🚀 function return const value\"}, ";
+    }
+
+    auto verify_exact = [&](const sparkles::M5Tokenizer& t, std::string_view s, bool allow_sp, const char* label) -> bool {
+        const auto ref = t.encode_single_thread(s, allow_sp);
+        const auto par1 = t.encode(s, allow_sp);
+        const auto par2 = t.encode(s, allow_sp); /* warm memoization cache */
+        if (ref != par1 || ref != par2) {
+            std::fprintf(stderr, "[FAIL] %s mismatch: ref=%zu par1=%zu par2=%zu\n",
+                         label, ref.size(), par1.size(), par2.size());
+            return false;
+        }
+        /* Also verify encode_bounded exact cap & overflow truncation */
+        if (ref.size() > 1200u) {
+            std::vector<int32_t> capped;
+            if (!t.encode_bounded(s, allow_sp, ref.size(), capped) || capped != ref) {
+                std::fprintf(stderr, "[FAIL] %s exact max_tokens cap failed\n", label);
+                return false;
+            }
+            std::vector<int32_t> trunc;
+            if (t.encode_bounded(s, allow_sp, 1111u, trunc) || trunc.size() != 1111u ||
+                !std::equal(trunc.begin(), trunc.end(), ref.begin())) {
+                std::fprintf(stderr, "[FAIL] %s truncated max_tokens=1111 failed\n", label);
+                return false;
+            }
+        }
+        return true;
+    };
+
+    CHECK(verify_exact(syn_tok, multi_line, false, "synthetic multi_line allow_special=false"),
+          "synthetic multi_line allow_special=false parity failed");
+    CHECK(verify_exact(syn_tok, multi_line, true, "synthetic multi_line allow_special=true"),
+          "synthetic multi_line allow_special=true parity failed");
+    CHECK(verify_exact(syn_tok, single_line, false, "synthetic single_line allow_special=false"),
+          "synthetic single_line allow_special=false parity failed");
+    CHECK(verify_exact(syn_tok, single_line, true, "synthetic single_line allow_special=true"),
+          "synthetic single_line allow_special=true parity failed");
+
+    /* Cache-isolation check: second tokenizer with shifted rank order must NEVER reuse first's cache! */
+    {
+        const std::string tok2_dir = tmp_dir + "/tekken_par_bpe2";
+        ::mkdir(tok2_dir.c_str(), 0755);
+        std::string j2 = R"({"config":{"default_num_special_tokens":1000,"default_vocab_size":1400,"version":"v15"},"special_tokens":[{"rank":0,"token_str":"<unk>","is_control":true}],"vocab":[)";
+        for (int b = 0; b < 256; ++b) {
+            if (b > 0) j2 += ",";
+            std::string s(1u, (char)b);
+            j2 += "{\"rank\":" + std::to_string(b) + ",\"token_bytes\":\"" + b64_enc(s) + "\"}";
+        }
+        /* Reversed merge ranks */
+        for (size_t i = 0u; i < merges.size(); ++i) {
+            j2 += ",{\"rank\":" + std::to_string(256u + i) + ",\"token_bytes\":\"" +
+                  b64_enc(merges[merges.size() - 1u - i]) + "\"}";
+        }
+        j2 += "]}";
+        CHECK(write_text(tok2_dir + "/tekken.json", j2), "write tok2 tekken.json");
+        sparkles::M5Tokenizer tok2;
+        CHECK(tok2.load(tok2_dir), "load tok2");
+        CHECK(verify_exact(tok2, multi_line, false, "tok2 cache isolation"),
+              "thread-local cache isolation across tokenizer instances failed");
+    }
+
+    /* Concurrent multi-thread stress test (4 caller threads simultaneously encoding 32K+ prompts) */
+    {
+        const auto ref_ml = syn_tok.encode_single_thread(multi_line, false);
+        const auto ref_sl = syn_tok.encode_single_thread(single_line, false);
+        std::vector<int> errs(4, 0);
+        std::vector<std::thread> threads;
+        for (int ti = 0; ti < 4; ++ti) {
+            threads.emplace_back([&, ti]() {
+                for (int r = 0; r < 4; ++r) {
+                    const auto got_ml = syn_tok.encode(multi_line, false);
+                    const auto got_sl = syn_tok.encode(single_line, false);
+                    if (got_ml != ref_ml || got_sl != ref_sl) {
+                        errs[ti] = 1;
+                        return;
+                    }
+                }
+            });
+        }
+        for (auto& th : threads) th.join();
+        for (int e : errs) CHECK(e == 0, "concurrent multi-thread BPE encode parity failed");
+    }
+
+    /* 2. Real Mistral-5-Nano 262,144-vocab Tekken benchmark + 128K-token bit-exact parity (if present) */
+    const char* env_model_dir = std::getenv("M5_MODEL_DIR");
+    const std::string real_model_dir =
+        (env_model_dir && *env_model_dir) ? std::string(env_model_dir) : std::string("models/Mistral-5-Nano");
+    struct stat st{};
+    if (::stat((real_model_dir + "/tekken.json").c_str(), &st) == 0 && S_ISREG(st.st_mode)) {
+        sparkles::M5Tokenizer real_tok;
+        CHECK(real_tok.load(real_model_dir), "load real Mistral-5-Nano tekken.json");
+
+        /* Build realistic ~32K-token and ~128K-token prompts (code + prose + JSON + Unicode) */
+        const std::string unit =
+            "Section 4.2: Distributed KV-cache radix prefix routing for NemotronShortcut-Nano.\n"
+            "When evaluating long-context reasoning trajectories (32,768 to 262,144 tokens), each "
+            "request executes 32 Gated DeltaProduct layers interleaved with 12 NoPE MQA + DSA "
+            "sparse attention layers and 28 Shortcut Latent MoE blocks (512 experts, top-10).\n"
+            "  const uint32_t page_id = page_table[pos / 16u]; // 16-token paged KV layout\n"
+            "  float score = dot_fp8(q_idx, k_idx, 128) * scale_k; // café 日本語 🚀 1234567890\n\n";
+
+        auto build_target_tokens = [&](size_t target_toks) -> std::string {
+            const size_t unit_toks = std::max<size_t>(1u, real_tok.encode_single_thread(unit, false).size());
+            const size_t reps = (target_toks + unit_toks - 1u) / unit_toks;
+            std::string s;
+            s.reserve(reps * unit.size() + reps * 24u);
+            for (size_t i = 0u; i < reps; ++i) {
+                s += "[Item " + std::to_string(i) + "] ";
+                s += unit;
+            }
+            return s;
+        };
+
+        const std::string p32k  = build_target_tokens(32768u);
+        const std::string p128k = build_target_tokens(131072u);
+
+        CHECK(verify_exact(real_tok, multi_line, true, "real tekken adversarial allow_special=true"),
+              "real tekken adversarial parity failed");
+        CHECK(verify_exact(real_tok, single_line, false, "real tekken single_line allow_special=false"),
+              "real tekken single_line parity failed");
+
+        auto bench_ms = [&](const std::string& s, bool parallel, std::vector<int32_t>& out_ids) -> double {
+            const auto t0 = std::chrono::steady_clock::now();
+            out_ids = parallel ? real_tok.encode(s, false) : real_tok.encode_single_thread(s, false);
+            const auto t1 = std::chrono::steady_clock::now();
+            return std::chrono::duration<double, std::milli>(t1 - t0).count();
+        };
+
+        /* Warm thread pool & memoization cache once, then measure median of 3 runs */
+        std::vector<int32_t> ref32, par32, ref128, par128;
+        const double ser32_ms  = bench_ms(p32k, false, ref32);
+        (void)bench_ms(p32k, true, par32); /* warmup */
+        double par32_ms = 1e9;
+        for (int r = 0; r < 3; ++r) par32_ms = std::min(par32_ms, bench_ms(p32k, true, par32));
+        CHECK(ref32 == par32 && ref32.size() >= 32000u, "real tekken 32K bit-exact parity failed");
+
+        const double ser128_ms = bench_ms(p128k, false, ref128);
+        double par128_ms = 1e9;
+        for (int r = 0; r < 3; ++r) par128_ms = std::min(par128_ms, bench_ms(p128k, true, par128));
+        CHECK(ref128 == par128 && ref128.size() >= 128000u, "real tekken 128K bit-exact parity failed");
+
+        std::printf("[BENCH] M5Tokenizer Tekken 262K BPE: 32K (%zu toks) serial=%.2f ms -> parallel+memo=%.2f ms (%.2fx); "
+                    "128K (%zu toks) serial=%.2f ms -> parallel+memo=%.2f ms (%.2fx)\n",
+                    ref32.size(), ser32_ms, par32_ms, ser32_ms / std::max(par32_ms, 1e-6),
+                    ref128.size(), ser128_ms, par128_ms, ser128_ms / std::max(par128_ms, 1e-6));
+    }
+
+    std::printf("[PASS] Parallel + memoized M5Tokenizer BPE 100%% bit-exact parity & long-prompt throughput\n");
+    return 0;
+}
+
+int test_m5_json_depth_tool_call_guard(const std::string& tmp_dir) {
+    auto b64_enc = [](const std::string& in) -> std::string {
+        static const char* kTab = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        std::string out;
+        size_t i = 0u;
+        while (i < in.size()) {
+            uint32_t v = ((uint32_t)(uint8_t)in[i++]) << 16;
+            const bool has1 = (i < in.size());
+            if (has1) v |= ((uint32_t)(uint8_t)in[i++]) << 8;
+            const bool has2 = (i < in.size());
+            if (has2) v |= ((uint32_t)(uint8_t)in[i++]);
+            out.push_back(kTab[(v >> 18) & 63u]);
+            out.push_back(kTab[(v >> 12) & 63u]);
+            out.push_back(has1 ? kTab[(v >> 6) & 63u] : '=');
+            out.push_back(has2 ? kTab[v & 63u] : '=');
+        }
+        return out;
+    };
+
+    /* Test BOTH is_control=true and is_control=false on [THINK]/[/THINK] (matching Tekken v15!). */
+    for (int think_ctrl = 0; think_ctrl <= 1; ++think_ctrl) {
+        const std::string tok_dir = tmp_dir + "/tekken_json_depth_" + std::to_string(think_ctrl);
+        ::mkdir(tok_dir.c_str(), 0755);
+
+        const std::string tc_bool = think_ctrl ? "true" : "false";
+        std::string json = R"({"config":{"default_num_special_tokens":1000,"default_vocab_size":1300,"version":"v15"},"special_tokens":[)";
+        json += R"({"rank":0,"token_str":"<unk>","is_control":true},)";
+        json += R"({"rank":1,"token_str":"<s>","is_control":true},)";
+        json += R"({"rank":2,"token_str":"</s>","is_control":true},)";
+        json += R"({"rank":3,"token_str":"[INST]","is_control":true},)";
+        json += R"({"rank":4,"token_str":"[/INST]","is_control":true},)";
+        json += R"({"rank":9,"token_str":"[TOOL_CALLS]","is_control":true},)";
+        json += R"({"rank":32,"token_str":"[ARGS]","is_control":true},)";
+        json += R"({"rank":33,"token_str":"[CALL_ID]","is_control":true},)";
+        json += R"({"rank":34,"token_str":"[THINK]","is_control":)" + tc_bool + "},";
+        json += R"({"rank":35,"token_str":"[/THINK]","is_control":)" + tc_bool + "}";
+        json += R"(],"vocab":[)";
+        for (int b = 0; b < 256; ++b) {
+            if (b > 0) json += ",";
+            std::string s(1u, (char)b);
+            json += "{\"rank\":" + std::to_string(b) + ",\"token_bytes\":\"" + b64_enc(s) + "\"}";
+        }
+        json += "]}";
+        CHECK(write_text(tok_dir + "/tekken.json", json), "write json_depth tekken.json");
+
+        sparkles::M5Tokenizer tok;
+        CHECK(tok.load(tok_dir), "load json_depth tekken.json");
+
+        auto append_text = [&](std::vector<int32_t>& seq, std::string_view text) {
+            auto ids = tok.encode(text, false);
+            seq.insert(seq.end(), ids.begin(), ids.end());
+        };
+
+        struct DecOut {
+            std::string reasoning;
+            std::string content;
+            std::vector<sparkles::CompletedToolCall> calls;
+            bool has_error = false;
+        };
+        auto run_dec = [&](const std::vector<int32_t>& toks) -> DecOut {
+            sparkles::StreamDecoderOptions o{};
+            o.start_in_think       = false;
+            o.split_think          = true;
+            o.parse_tool_calls     = true;
+            o.skip_special_in_text = true;
+            o.call_id_seed         = 42ull;
+            auto dec = tok.create_stream_decoder(o);
+            DecOut r{};
+            for (int32_t tid : toks) {
+                auto d = dec->push_token(tid);
+                r.reasoning += d.reasoning;
+                r.content   += d.content;
+            }
+            auto fin = dec->finish();
+            r.reasoning += fin.reasoning;
+            r.content   += fin.content;
+            r.calls     = dec->completed_tool_calls();
+            r.has_error = dec->has_tool_error();
+            return r;
+        };
+
+        /* 1. Single tool call whose JSON string argument contains literal [THINK], [/THINK],
+         * [TOOL_CALLS], [ARGS], escaped quotes, and nested object braces. */
+        {
+            std::vector<int32_t> seq;
+            seq.push_back(tok.id_tool_calls);
+            append_text(seq, "write_file");
+            seq.push_back(tok.id_args);
+            append_text(seq, R"({"path":"t.cpp","nested":{"code":"a \"q\" )");
+            seq.push_back(tok.id_begin_think);
+            append_text(seq, "inner");
+            seq.push_back(tok.id_end_think);
+            append_text(seq, " and ");
+            seq.push_back(tok.id_tool_calls);
+            append_text(seq, "fake");
+            seq.push_back(tok.id_args);
+            append_text(seq, R"J({}"}})J");
+
+            const DecOut r = run_dec(seq);
+            CHECK(!r.has_error && r.content.empty() && r.reasoning.empty(),
+                  "literal [THINK]/[TOOL_CALLS] inside JSON string must not leak or error");
+            CHECK(r.calls.size() == 1u && r.calls[0].name == "write_file",
+                  "literal [THINK]/[TOOL_CALLS] inside JSON string must produce single tool call");
+
+            sparkles::JsonValue parsed;
+            CHECK(sparkles::JsonParser::parse(r.calls[0].arguments_json, parsed) && parsed.is_object(),
+                  "parsed tool arguments must be valid JSON object");
+            const sparkles::JsonValue* nested = parsed.get("nested");
+            CHECK(nested && nested->is_object() &&
+                  nested->str_or("code") == "a \"q\" [THINK]inner[/THINK] and [TOOL_CALLS]fake[ARGS]{}",
+                  "exact literal control tokens must be preserved inside JSON string payload");
+
+            /* Prefix-cache visible-key parity for Turn 1 -> Turn 2 replay */
+            sparkles::ChatMessage u1{}; u1.role = "user"; u1.content = "Write t.cpp";
+            sparkles::ChatTemplateOptions no_think{}; no_think.enable_thinking = 0;
+            const auto rc_t1 = tok.apply_chat_template({u1}, no_think);
+            std::vector<int32_t> gen_eos = seq;
+            gen_eos.push_back(tok.id_eos);
+            const std::string vis_t1 = tok.build_completed_turn_visible_key(
+                rc_t1.visible_prefix_before_gen, gen_eos, false);
+
+            sparkles::ChatMessage a1{}; a1.role = "assistant";
+            sparkles::ChatToolCall tc_rep{};
+            tc_rep.id               = r.calls[0].id;
+            tc_rep.name             = r.calls[0].name;
+            tc_rep.raw_xml_override = r.calls[0].raw_xml_body;
+            a1.tool_calls           = {tc_rep};
+            const auto rc_t2 = tok.apply_chat_template({u1, a1}, no_think);
+            CHECK(rc_t2.visible_bytes == vis_t1,
+                  "M5 visible_bytes must match Turn-1 visible key when [THINK]/[TOOL_CALLS] appear inside JSON string");
+        }
+
+        /* 2. Back-to-back [TOOL_CALLS] after closed JSON object (including escaped trailing '\\')
+         * plus post-call real [THINK]...[/THINK] block still work cleanly. */
+        {
+            std::vector<int32_t> seq;
+            seq.push_back(tok.id_tool_calls);
+            append_text(seq, "write_file");
+            seq.push_back(tok.id_args);
+            append_text(seq, R"({"s":"ok )");
+            seq.push_back(tok.id_tool_calls);
+            append_text(seq, R"( tail\\"})");
+            /* Object is now closed -> real second [TOOL_CALLS]! */
+            seq.push_back(tok.id_tool_calls);
+            append_text(seq, "ping");
+            seq.push_back(tok.id_args);
+            append_text(seq, "{}");
+            /* Object is now closed -> real [THINK]...[/THINK] block! */
+            seq.push_back(tok.id_begin_think);
+            append_text(seq, "done thinking");
+            seq.push_back(tok.id_end_think);
+
+            const DecOut r = run_dec(seq);
+            CHECK(!r.has_error && r.content.empty() && r.calls.size() == 2u,
+                  "back-to-back [TOOL_CALLS] after closed JSON object must emit 2 calls");
+            CHECK(r.calls[0].name == "write_file" && r.calls[1].name == "ping" &&
+                  r.calls[1].arguments_json == "{}",
+                  "back-to-back tool call names/args mismatch");
+            sparkles::JsonValue j0;
+            CHECK(sparkles::JsonParser::parse(r.calls[0].arguments_json, j0) &&
+                  j0.str_or("s") == "ok [TOOL_CALLS] tail\\",
+                  "escaped backslash before closing quote must properly close JSON string");
+            CHECK(r.reasoning == "done thinking",
+                  "real [THINK] after closed JSON object must route to reasoning");
+        }
+
+        /* 3. Legacy JSON array format with literal [THINK] / [TOOL_CALLS] inside string */
+        {
+            std::vector<int32_t> seq;
+            seq.push_back(tok.id_tool_calls);
+            append_text(seq, R"([{"name":"echo","arguments":{"text":"arr )");
+            seq.push_back(tok.id_begin_think);
+            append_text(seq, " ");
+            seq.push_back(tok.id_tool_calls);
+            append_text(seq, R"("}}])");
+
+            const DecOut r = run_dec(seq);
+            CHECK(!r.has_error && r.content.empty() && r.calls.size() == 1u &&
+                  r.calls[0].name == "echo" &&
+                  r.calls[0].arguments_json == R"({"text":"arr [THINK] [TOOL_CALLS]"})",
+                  "legacy JSON array format must preserve literal [THINK]/[TOOL_CALLS] inside string");
+        }
+    }
+
+    std::printf("[PASS] M5 JSON-depth tool-call guard (literal [THINK]/[TOOL_CALLS] inside strings, escapes, back-to-back, visible key)\n");
+    return 0;
+}
+
 } /* anonymous namespace */
 
 int main() {
@@ -2020,6 +2721,9 @@ int main() {
     if (rc == 0 && test_fp64_m5_math_invariants() != 0)               rc = 1;
     if (rc == 0 && test_m5_svec_validation_and_wide_residual_math(tmp_dir) != 0) rc = 1;
     if (rc == 0 && test_m5_protocol_hardening(tmp_dir) != 0)          rc = 1;
+    if (rc == 0 && test_m5_completion_bos_and_tool_arg_type_guard(tmp_dir) != 0) rc = 1;
+    if (rc == 0 && test_m5_parallel_memoized_bpe_parity_and_speed(tmp_dir) != 0) rc = 1;
+    if (rc == 0 && test_m5_json_depth_tool_call_guard(tmp_dir) != 0)             rc = 1;
 
     std::error_code ec;
     std::filesystem::remove_all(tmp_dir, ec);

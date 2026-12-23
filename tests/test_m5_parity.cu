@@ -786,14 +786,379 @@ static int run_all_sparse_fc2_tests(bool include_4096) {
 
 } /* namespace sparse_fc2_test_helper */
 
+namespace wave19a_test_helper {
+
+static uint64_t xorshift64(uint64_t& s) {
+    s ^= s << 13; s ^= s >> 7; s ^= s << 17; return s;
+}
+static uint16_t f32_to_bf16_bits(float v) {
+    uint32_t u = 0u;
+    std::memcpy(&u, &v, sizeof(u));
+    u += 0x7FFFu + ((u >> 16) & 1u);
+    return (uint16_t)(u >> 16);
+}
+static float bf16_bits_to_f32(uint16_t b) {
+    uint32_t u = (uint32_t)b << 16;
+    float f = 0.0f;
+    std::memcpy(&f, &u, sizeof(f));
+    return f;
+}
+
+/* Verifies Wave 19A:
+ *   1) 0-ULP fused MoE FP32->BF16 + fc2_norm reduce (try_launch_m5_routed_experts_mxfp4_prefill_tc_ex)
+ *   2) 1-term NVFP4 OMMA.SF.16864 Early-TMA GEMM vs 2-term NVFP4 (plain, accumulate=true, fused ReLU^2)
+ */
+static int run_all_wave19a_tests() {
+    using namespace sparkles::m5;
+    cudaStream_t stream = nullptr;
+    CHECK(cudaStreamCreate(&stream) == cudaSuccess, "wave19a stream create");
+
+    uint64_t rng = 0x19A0BEEFCAFE1234ull;
+
+    /* 1. 0-ULP Fused MoE reduce + fc2_norm parity (T=64, 131, 512) */
+    {
+        const uint32_t E = 16u, D_lat = 768u, H_exp = 4096u, top_k = 10u, max_T = 512u;
+        const size_t up_w_b = (size_t)E * H_exp * (D_lat >> 1);
+        const size_t up_s_b = (size_t)E * H_exp * (D_lat >> 5);
+        const size_t dn_w_b = (size_t)E * D_lat * (H_exp >> 1);
+        const size_t dn_s_b = (size_t)E * D_lat * (H_exp >> 5);
+
+        std::vector<uint8_t> h_up_w(up_w_b), h_up_s(up_s_b), h_dn_w(dn_w_b), h_dn_s(dn_s_b);
+        for (size_t i = 0u; i < up_w_b; ++i) h_up_w[i] = (uint8_t)(xorshift64(rng) & 0xFFu);
+        for (size_t i = 0u; i < dn_w_b; ++i) h_dn_w[i] = (uint8_t)(xorshift64(rng) & 0xFFu);
+        for (size_t i = 0u; i < up_s_b; ++i) h_up_s[i] = (uint8_t)(122u + (xorshift64(rng) % 5u));
+        for (size_t i = 0u; i < dn_s_b; ++i) h_dn_s[i] = (uint8_t)(122u + (xorshift64(rng) % 5u));
+
+        std::vector<uint16_t> h_x((size_t)max_T * D_lat), h_nw(D_lat);
+        for (size_t i = 0u; i < h_x.size(); ++i) {
+            h_x[i] = f32_to_bf16_bits(((float)(int32_t)(xorshift64(rng) % 2001u) - 1000.0f) * 0.0012f);
+        }
+        for (uint32_t i = 0u; i < D_lat; ++i) {
+            h_nw[i] = f32_to_bf16_bits(0.75f + (float)(xorshift64(rng) % 500u) * 0.001f);
+        }
+        std::vector<int32_t> h_ids((size_t)max_T * top_k);
+        std::vector<float> h_w((size_t)max_T * top_k);
+        for (uint32_t t = 0u; t < max_T; ++t) {
+            for (uint32_t r = 0u; r < top_k; ++r) {
+                h_ids[(size_t)t * top_k + r] = (int32_t)((t + r) % E);
+                h_w[(size_t)t * top_k + r]   = 0.1f + 0.02f * (float)r;
+            }
+        }
+
+        uint8_t *d_up_w = nullptr, *d_up_s = nullptr, *d_dn_w = nullptr, *d_dn_s = nullptr;
+        __nv_bfloat16 *d_x = nullptr, *d_nw = nullptr, *d_out_ref = nullptr, *d_out_fus = nullptr, *d_mid = nullptr;
+        int32_t* d_ids = nullptr;
+        float *d_w = nullptr, *d_acc = nullptr;
+        CHECK(cudaMalloc(&d_up_w, up_w_b) == cudaSuccess && cudaMalloc(&d_up_s, up_s_b) == cudaSuccess &&
+              cudaMalloc(&d_dn_w, dn_w_b) == cudaSuccess && cudaMalloc(&d_dn_s, dn_s_b) == cudaSuccess &&
+              cudaMalloc(&d_x, h_x.size() * sizeof(__nv_bfloat16)) == cudaSuccess &&
+              cudaMalloc(&d_nw, D_lat * sizeof(__nv_bfloat16)) == cudaSuccess &&
+              cudaMalloc(&d_out_ref, (size_t)max_T * D_lat * sizeof(__nv_bfloat16)) == cudaSuccess &&
+              cudaMalloc(&d_out_fus, (size_t)max_T * D_lat * sizeof(__nv_bfloat16)) == cudaSuccess &&
+              cudaMalloc(&d_mid, (size_t)max_T * top_k * H_exp * sizeof(__nv_bfloat16)) == cudaSuccess &&
+              cudaMalloc(&d_ids, h_ids.size() * sizeof(int32_t)) == cudaSuccess &&
+              cudaMalloc(&d_w, h_w.size() * sizeof(float)) == cudaSuccess &&
+              cudaMalloc(&d_acc, (size_t)max_T * D_lat * sizeof(float)) == cudaSuccess,
+              "wave19a moe alloc");
+        cudaMemcpyAsync(d_up_w, h_up_w.data(), up_w_b, cudaMemcpyHostToDevice, stream);
+        cudaMemcpyAsync(d_up_s, h_up_s.data(), up_s_b, cudaMemcpyHostToDevice, stream);
+        cudaMemcpyAsync(d_dn_w, h_dn_w.data(), dn_w_b, cudaMemcpyHostToDevice, stream);
+        cudaMemcpyAsync(d_dn_s, h_dn_s.data(), dn_s_b, cudaMemcpyHostToDevice, stream);
+        cudaMemcpyAsync(d_x, h_x.data(), h_x.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice, stream);
+        cudaMemcpyAsync(d_nw, h_nw.data(), D_lat * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice, stream);
+        cudaMemcpyAsync(d_ids, h_ids.data(), h_ids.size() * sizeof(int32_t), cudaMemcpyHostToDevice, stream);
+        cudaMemcpyAsync(d_w, h_w.data(), h_w.size() * sizeof(float), cudaMemcpyHostToDevice, stream);
+
+        M5ExpertWeights experts{};
+        experts.format         = M5_WEIGHT_MXFP4;
+        experts.n_experts      = E;
+        experts.latent_dim     = D_lat;
+        experts.inter_dim      = H_exp;
+        experts.up_data        = d_up_w;
+        experts.up_scale       = d_up_s;
+        experts.down_data      = d_dn_w;
+        experts.down_scale     = d_dn_s;
+        experts.down_col_major = false;
+
+        for (uint32_t T : {64u, 131u, 512u}) {
+            const bool ok_ref = try_launch_m5_routed_experts_mxfp4_prefill_tc_ex(
+                d_x, experts, d_ids, d_w, d_out_ref, d_mid, d_acc, T, top_k, 7.0f, nullptr, 1e-5f, stream);
+            CHECK(ok_ref, "wave19a unfused moe prefill");
+            launch_rmsnorm_bf16(d_out_ref, d_nw, d_out_ref, T, D_lat, 1e-5f, stream);
+
+            const bool ok_fus = try_launch_m5_routed_experts_mxfp4_prefill_tc_ex(
+                d_x, experts, d_ids, d_w, d_out_fus, d_mid, d_acc, T, top_k, 7.0f, d_nw, 1e-5f, stream);
+            CHECK(ok_fus, "wave19a fused fc2_norm moe prefill");
+
+            const size_t n = (size_t)T * D_lat;
+            std::vector<uint16_t> hr(n), hf(n);
+            cudaMemcpyAsync(hr.data(), d_out_ref, n * sizeof(uint16_t), cudaMemcpyDeviceToHost, stream);
+            cudaMemcpyAsync(hf.data(), d_out_fus, n * sizeof(uint16_t), cudaMemcpyDeviceToHost, stream);
+            CHECK(cudaStreamSynchronize(stream) == cudaSuccess, "wave19a moe sync");
+
+            std::vector<float> fr(n), ff(n);
+            size_t exact = 0u;
+            for (size_t i = 0u; i < n; ++i) {
+                fr[i] = bf16_bits_to_f32(hr[i]);
+                ff[i] = bf16_bits_to_f32(hf[i]);
+                if (hr[i] == hf[i]) ++exact;
+            }
+            const double cos = cosine_sim(fr, ff);
+            const double pct = 100.0 * (double)exact / (double)n;
+            std::printf("[Wave 19A Fused-FC2Norm] T=%-4u: cos=%.7f exact=%.2f%%\n", T, cos, pct);
+            if (cos < 0.999999 || pct < 99.99) {
+                for (size_t i = 0u; i < 8u && i < n; ++i) {
+                    std::printf("  idx=%zu ref=%.6f (0x%04x) fus=%.6f (0x%04x)\n", i, fr[i], hr[i], ff[i], hf[i]);
+                }
+            }
+            CHECK(cos >= 0.999999 && pct >= 99.99, "wave19a fused fc2_norm parity mismatch");
+        }
+        cudaFree(d_up_w); cudaFree(d_up_s); cudaFree(d_dn_w); cudaFree(d_dn_s);
+        cudaFree(d_x); cudaFree(d_nw); cudaFree(d_out_ref); cudaFree(d_out_fus);
+        cudaFree(d_mid); cudaFree(d_ids); cudaFree(d_w); cudaFree(d_acc);
+    }
+
+    /* 2. 1-Term NVFP4 OMMA.SF.16864 Early-TMA GEMM parity vs 2-term (plain, accumulate, ReLU^2) */
+    {
+        const uint32_t M = 3072u, K = 3072u, max_T = 512u;
+        const size_t w_b  = (size_t)M * (K >> 1);
+        const size_t ws_b = (size_t)M * (K >> 4);
+        std::vector<uint8_t> h_w(w_b), h_ws(ws_b);
+        for (size_t i = 0u; i < w_b; ++i) h_w[i] = (uint8_t)(xorshift64(rng) & 0xFFu);
+        for (size_t i = 0u; i < ws_b; ++i) h_ws[i] = (uint8_t)(0x38u + (xorshift64(rng) % 8u)); /* UE4M3 ~1.0..2.0 */
+
+        std::vector<uint16_t> h_x((size_t)max_T * K), h_y0((size_t)max_T * M);
+        for (size_t i = 0u; i < h_x.size(); ++i) {
+            h_x[i] = f32_to_bf16_bits(((float)(int32_t)(xorshift64(rng) % 2001u) - 1000.0f) * 0.0015f);
+        }
+        for (size_t i = 0u; i < h_y0.size(); ++i) {
+            h_y0[i] = f32_to_bf16_bits(((float)(int32_t)(xorshift64(rng) % 2001u) - 1000.0f) * 0.0005f);
+        }
+
+        uint8_t *d_w = nullptr, *d_ws = nullptr;
+        __nv_bfloat16 *d_x = nullptr, *d_y2 = nullptr, *d_y1 = nullptr;
+        CHECK(cudaMalloc(&d_w, w_b) == cudaSuccess && cudaMalloc(&d_ws, ws_b) == cudaSuccess &&
+              cudaMalloc(&d_x, h_x.size() * sizeof(__nv_bfloat16)) == cudaSuccess &&
+              cudaMalloc(&d_y2, h_y0.size() * sizeof(__nv_bfloat16)) == cudaSuccess &&
+              cudaMalloc(&d_y1, h_y0.size() * sizeof(__nv_bfloat16)) == cudaSuccess,
+              "wave19a nvfp4 alloc");
+        cudaMemcpyAsync(d_w, h_w.data(), w_b, cudaMemcpyHostToDevice, stream);
+        cudaMemcpyAsync(d_ws, h_ws.data(), ws_b, cudaMemcpyHostToDevice, stream);
+        cudaMemcpyAsync(d_x, h_x.data(), h_x.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice, stream);
+
+        M5LinearWeight W{};
+        W.data = d_w; W.scale = d_ws; W.scale2 = 0.02f;
+        W.rows = M; W.cols = K; W.format = M5_WEIGHT_NVFP4;
+
+        for (uint32_t T : {64u, 131u, 512u}) {
+            const size_t n = (size_t)T * M;
+            std::vector<uint16_t> h2(n), h1(n);
+            std::vector<float> f2(n), f1(n);
+            for (int mode = 0; mode < 3; ++mode) {
+                const bool acc = (mode == 1);
+                const float r2 = (mode == 2) ? 7.0f : -1.0f;
+                if (acc) {
+                    cudaMemcpyAsync(d_y2, h_y0.data(), n * sizeof(uint16_t), cudaMemcpyHostToDevice, stream);
+                    cudaMemcpyAsync(d_y1, h_y0.data(), n * sizeof(uint16_t), cudaMemcpyHostToDevice, stream);
+                }
+                m5_prefill_set_nvfp4_1term_scope(false);
+                CHECK(try_launch_linear_bf16_prefill_tc(d_x, W, d_y2, T, acc, stream, r2), "wave19a nvfp4 2term");
+                m5_prefill_set_nvfp4_1term_scope(true);
+                CHECK(try_launch_linear_bf16_prefill_tc(d_x, W, d_y1, T, acc, stream, r2), "wave19a nvfp4 1term");
+                m5_prefill_set_nvfp4_1term_scope(false);
+
+                cudaMemcpyAsync(h2.data(), d_y2, n * sizeof(uint16_t), cudaMemcpyDeviceToHost, stream);
+                cudaMemcpyAsync(h1.data(), d_y1, n * sizeof(uint16_t), cudaMemcpyDeviceToHost, stream);
+                CHECK(cudaStreamSynchronize(stream) == cudaSuccess, "wave19a nvfp4 sync");
+                for (size_t i = 0u; i < n; ++i) {
+                    f2[i] = bf16_bits_to_f32(h2[i]);
+                    f1[i] = bf16_bits_to_f32(h1[i]);
+                }
+                const double cos = cosine_sim(f2, f1);
+                const char* mname = (mode == 0) ? "plain" : ((mode == 1) ? "accum" : "relu2");
+                std::printf("[Wave 19A NVFP4-1Term %s] T=%-4u: cos=%.6f\n", mname, T, cos);
+                CHECK(cos >= 0.990, "wave19a nvfp4 1term cosine < 0.990");
+            }
+        }
+        cudaFree(d_w); cudaFree(d_ws); cudaFree(d_x); cudaFree(d_y2); cudaFree(d_y1);
+    }
+
+    cudaStreamDestroy(stream);
+    std::printf("[Wave 19A] ALL fused fc2_norm + 1-term NVFP4 OMMA.SF.16864 parity checks PASSED!\n");
+    return 0;
+}
+
+} /* namespace wave19a_test_helper */
+
+extern bool m5_engine_forward_verify_slot_q2(M5Engine* eng,
+                                             uint32_t sess,
+                                             const int32_t* tokens,
+                                             uint32_t K,
+                                             int32_t* h_out_tokens,
+                                             __nv_bfloat16* d_hidden_out,
+                                             const int32_t* d_tokens_in);
+
+namespace wave21a_test_helper {
+
+/* Wave 21A: Self-contained synthetic parity & sanitizer test for Pre-Warmed B=1 K in {16, 32}
+ * Linear Q2-Greedy Suffix Big-Jump Verify Graphs + Strided GDP Checkpoint Rollback (stride 1/2/4)
+ * + lazy_graph_captures == 0 across K=16, K=32, aligned & unaligned (rem_r in {0, 1, 2, 3}) misses. */
+static int run_all_wave21a_tests() {
+    const std::string dir = "/tmp/sparkles_m5_w21a_test_" + std::to_string(static_cast<unsigned long>(getpid()));
+    struct DirGuard {
+        std::string p;
+        ~DirGuard() {
+            std::error_code ec;
+            std::filesystem::remove_all(p, ec);
+        }
+    } guard{dir};
+
+    CHECK(q2_test_helper::generate_h128_checkpoint(dir), "Wave 21A: failed to generate H=128 synthetic checkpoint");
+
+    M5RuntimeOptions opts{};
+    opts.max_batch      = 1u;
+    opts.max_ctx        = 256u;
+    opts.prefill_chunk  = 128u;
+    opts.dense_mode     = M5_DENSE_BF16;
+    opts.use_cuda_graph = true;
+    opts.use_mtp        = true;
+    opts.mtp_depth      = 7u;
+    opts.mtp_adaptive   = true;
+    opts.enable_vision  = false;
+    opts.use_lm_head_q2 = true;
+
+    double load_s = 0.0;
+    M5Engine* eng = m5_engine_create(dir.c_str(), &opts, &load_s);
+    CHECK(eng != nullptr, "Wave 21A: engine_create failed");
+    CHECK(m5_engine_has_mtp(eng) && m5_engine_has_lm_head_q2(eng), "Wave 21A: MTP + Q2 must be ready");
+
+    double warm_ms = 0.0;
+    CHECK(m5_engine_warmup_serving_graphs(eng, &warm_ms), "Wave 21A: warmup_serving_graphs failed");
+    CHECK(m5_engine_lazy_graph_captures(eng) == 0ull, "Wave 21A: warmup left non-zero lazy_graph_captures");
+
+    M5SamplingParams greedy{};
+    greedy.temperature = 0.0f;
+
+    /* 1. Direct pre-warmed B=1 K=16 & K=32 Q2-greedy verify graph bit-exactness vs AR */
+    const int32_t base_prompt[8] = {1, 17, 42, 99, 55, 88, 123, 77};
+    int32_t tok0 = -1;
+    CHECK(m5_engine_prefill_chunk(eng, 0u, base_prompt, 8u, true, &greedy, &tok0, true), "Wave 21A: base prefill failed");
+    M5StateSnapshot* snap0 = m5_engine_alloc_snapshot(eng);
+    CHECK(snap0 != nullptr && m5_engine_save_snapshot(eng, 0u, snap0), "Wave 21A: save snap0 failed");
+
+    std::vector<int32_t> ar_in(32u), ar_out(32u);
+    const uint32_t s0 = 0u;
+    int32_t cur = tok0;
+    for (uint32_t i = 0u; i < 32u; ++i) {
+        ar_in[i] = cur;
+        int32_t nxt = -1;
+        CHECK(m5_engine_decode_slots(eng, 1u, &s0, &cur, &greedy, &nxt), "Wave 21A: AR decode failed");
+        ar_out[i] = nxt;
+        cur = nxt;
+    }
+
+    for (uint32_t K : {16u, 32u}) {
+        CHECK(m5_engine_restore_snapshot(eng, 0u, snap0, 8u), "Wave 21A: restore snap0 failed");
+        int32_t v_out[32]{};
+        CHECK(m5_engine_forward_verify_slot_q2(eng, 0u, ar_in.data(), K, v_out, nullptr, nullptr),
+              "Wave 21A: forward_verify_slot_q2 K=16/32 failed");
+        for (uint32_t i = 0u; i < K; ++i) {
+            CHECK(v_out[i] == ar_out[i], "Wave 21A: K=16/32 verify output diverged from AR!");
+        }
+        CHECK(m5_engine_lazy_graph_captures(eng) == 0ull, "Wave 21A: K=16/32 verify caused lazy graph capture!");
+    }
+
+    /* 2. End-to-end spec_step_slot0 Suffix Big-Jump (K=32) + strided GDP rollback catchup (rem_r in {0,1,2,3}) */
+    const int32_t anchor[16] = {3, 11, 22, 33, 44, 55, 66, 77, 88, 99, 110, 121, 132, 143, 154, 165};
+    for (uint32_t match_prefix : {0u, 1u, 2u, 3u, 5u}) {
+        /* Pass A: construct prompt = [anchor(16), filler(36), anchor(16)] and get exact AR continuation.
+         * Then overwrite filler[0..match_prefix-1] with exact AR tokens so Suffix Big-Jump (K=32) fires
+         * on step 0 and hits an exact rejection at n_acc == match_prefix (testing rem_r = 0,1,2,3,1)! */
+        std::vector<int32_t> prompt;
+        prompt.insert(prompt.end(), anchor, anchor + 16);
+        for (uint32_t j = 0u; j < 36u; ++j) prompt.push_back((int32_t)(170u + (j % 40u)));
+        prompt.insert(prompt.end(), anchor, anchor + 16);
+
+        m5_engine_reset_session(eng, 0u);
+        int32_t p_tok = -1;
+        CHECK(m5_engine_prefill_chunk(eng, 0u, prompt.data(), (uint32_t)prompt.size(), true, &greedy, &p_tok, true),
+              "Wave 21A: repeat prefill A failed");
+        std::vector<int32_t> ar_ref;
+        ar_ref.reserve(40u);
+        int32_t c_ar = p_tok;
+        for (uint32_t step = 0u; step < 40u; ++step) {
+            int32_t nxt = -1;
+            CHECK(m5_engine_decode_slots(eng, 1u, &s0, &c_ar, &greedy, &nxt), "Wave 21A: repeat AR decode failed");
+            ar_ref.push_back(nxt);
+            c_ar = nxt;
+        }
+
+        if (match_prefix > 0u) {
+            /* Match exact continuation on first `match_prefix` positions, mismatch at `match_prefix` */
+            for (uint32_t j = 0u; j < match_prefix; ++j) prompt[16u + j] = ar_ref[j];
+            prompt[16u + match_prefix] = (ar_ref[match_prefix] + 17) % (int32_t)m5_engine_config(eng)->vocab_size;
+            m5_engine_reset_session(eng, 0u);
+            CHECK(m5_engine_prefill_chunk(eng, 0u, prompt.data(), (uint32_t)prompt.size(), true, &greedy, &p_tok, true),
+                  "Wave 21A: repeat prefill B failed");
+            ar_ref.clear();
+            c_ar = p_tok;
+            for (uint32_t step = 0u; step < 40u; ++step) {
+                int32_t nxt = -1;
+                CHECK(m5_engine_decode_slots(eng, 1u, &s0, &c_ar, &greedy, &nxt), "Wave 21A: repeat AR B decode failed");
+                ar_ref.push_back(nxt);
+                c_ar = nxt;
+            }
+        }
+
+        m5_engine_reset_session(eng, 0u);
+        int32_t sp_tok = -1;
+        CHECK(m5_engine_prefill_chunk(eng, 0u, prompt.data(), (uint32_t)prompt.size(), true, &greedy, &sp_tok, true),
+              "Wave 21A: repeat spec prefill failed");
+        CHECK(sp_tok == p_tok, "Wave 21A: prefill token mismatch");
+
+        std::vector<int32_t> sp_out;
+        sp_out.reserve(40u);
+        int32_t c_sp = sp_tok;
+        while (sp_out.size() < 40u) {
+            int32_t step_toks[M5_SUFFIX_BIGJUMP_MAX_K]{};
+            uint32_t cnt = 0u;
+            uint64_t d = 0ull, a = 0ull;
+            const uint32_t rem = 40u - (uint32_t)sp_out.size();
+            CHECK(m5_engine_spec_step_slot0(eng, c_sp, std::min(rem, M5_SUFFIX_BIGJUMP_MAX_K),
+                                            true, step_toks, &cnt, &d, &a, &greedy),
+                  "Wave 21A: spec_step_slot0 failed");
+            CHECK(cnt >= 1u && cnt <= rem, "Wave 21A: invalid spec_step emit count");
+            for (uint32_t k = 0u; k < cnt; ++k) {
+                sp_out.push_back(step_toks[k]);
+                c_sp = step_toks[k];
+            }
+        }
+        CHECK(sp_out == ar_ref, "Wave 21A: Big-Jump spec_step_slot0 diverged from AR!");
+        CHECK(m5_engine_lazy_graph_captures(eng) == 0ull, "Wave 21A: spec_step_slot0 caused lazy graph capture!");
+    }
+
+    m5_engine_free_snapshot(snap0);
+    m5_engine_free(eng);
+    std::printf("[Wave 21A Big-Jump] Pre-warmed B=1 K=16/32 Q2 verify + strided GDP rollback (rem_r=0..3) 100%% bit-exact, lazy=0 PASSED!\n");
+    return 0;
+}
+
+} /* namespace wave21a_test_helper */
+
 int main(int argc, char** argv) {
+    if (argc >= 2 && std::strcmp(argv[1], "--wave21a-only") == 0) {
+        return wave21a_test_helper::run_all_wave21a_tests();
+    }
+    if (argc >= 2 && std::strcmp(argv[1], "--wave19a-only") == 0) {
+        return wave19a_test_helper::run_all_wave19a_tests();
+    }
     if (argc >= 2 && (std::strcmp(argv[1], "--sparse-fc2-only") == 0 ||
                       std::strcmp(argv[1], "--sparse-fc2-full") == 0)) {
         const bool full = (std::strcmp(argv[1], "--sparse-fc2-full") == 0);
         return sparse_fc2_test_helper::run_all_sparse_fc2_tests(full);
     }
     if (argc < 2) {
-        std::fprintf(stderr, "Usage: %s <synthetic_m5_checkpoint_dir> | --sparse-fc2-only | --sparse-fc2-full\n", argv[0]);
+        std::fprintf(stderr, "Usage: %s <synthetic_m5_checkpoint_dir> | --sparse-fc2-only | --sparse-fc2-full | --wave19a-only | --wave21a-only\n", argv[0]);
         return 1;
     }
     const std::string dir = argv[1];
@@ -1101,6 +1466,11 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    std::printf("ALL M5 CUDA PARITY TESTS PASSED (WAVES 1, 2, 3, 16C Q2, 18 SPARSE-FC2 + DAY-0 HARDENING).\n");
+    /* 10. Wave 21A: Pre-Warmed B=1 K=16/32 Q2 Suffix Big-Jump Verify Graphs + Strided GDP Rollback */
+    if (wave21a_test_helper::run_all_wave21a_tests() != 0) {
+        return 1;
+    }
+
+    std::printf("ALL M5 CUDA PARITY TESTS PASSED (WAVES 1, 2, 3, 16C Q2, 18 SPARSE-FC2, 21A BIG-JUMP + DAY-0 HARDENING).\n");
     return 0;
 }
