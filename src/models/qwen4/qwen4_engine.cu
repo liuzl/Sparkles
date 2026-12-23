@@ -14381,14 +14381,14 @@ Qwen4Engine* qwen4_engine_load(const char* model_path,
         if (const auto* owner = eng->opts.ple_owner) {
             // Borrow only the resident table and scales. Keep projections, recurrent
             // history, scratch, and the allocation ownership lists model-local.
-            ok = eng->opts.ple_q4_file.empty() && owner->opts.ple_q4_file.empty() && !eng->opts.ple_disk && !owner->opts.ple_disk && owner->ple.ple_is_fp8 &&
+            ok = eng->opts.ple_q4_file.empty() && owner->opts.ple_q4_file.empty() && !eng->opts.ple_disk && !owner->opts.ple_disk && owner->ple.ple_fmt == (int)PLE_FP8 &&
                  !eng->opts.ple_fp8_file.empty() && eng->opts.ple_fp8_file == owner->opts.ple_fp8_file &&
                  owner->ple.ngram_table && owner->ple.ngram_row_scales &&
                  owner->cfg.ple_row_dim == eng->cfg.ple_row_dim &&
                  owner->ple.ngram_total_rows == eng->cfg.ple_total_rows;
             if (!ok) fprintf(stderr, "Clef-2 requires a matching resident FP8 PLE table and path\n");
             if (ok) {
-                eng->ple.ple_is_fp8 = true;
+                eng->ple.ple_fmt = (int)PLE_FP8;
                 eng->ple.ngram_table = owner->ple.ngram_table;
                 eng->ple.ngram_row_scales = owner->ple.ngram_row_scales;
                 eng->ple.ngram_total_rows = owner->ple.ngram_total_rows;
