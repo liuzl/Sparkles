@@ -418,7 +418,7 @@ static __global__ void __launch_bounds__(32) moe_router_topk_warp_kernel(
         v[i] = ev;
         ps += ev;
     }
-    const float inv_tot = fast_rcp_f32(warp_sum(ps));
+    const float inv_tot = (NS <= 8u ? 1.0f / warp_sum(ps) : fast_rcp_f32(warp_sum(ps)));
     #pragma unroll
     for (uint32_t i = 0; i < 8u; ++i) {
         const uint32_t e = lane + i * 32u;
@@ -6974,7 +6974,7 @@ void launch_moe_router_topk_ex(
     uint32_t T, uint32_t NE, uint32_t NS, int topk_norm_mode, cudaStream_t stream)
 {
     if (NE <= 256u && NS <= 16u) {
-        if (T >= 64u) {
+        if (T >= 64u && NS > 8u) {
             moe_router_topk_warp4_kernel<<<(T + 3u) / 4u, 128, 0, stream>>>(
                 d_selected, d_weights, d_router, T, NE, NS, topk_norm_mode);
         } else {

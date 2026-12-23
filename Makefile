@@ -156,7 +156,7 @@ $(CORE_BUILD)/json_schema_grammar.o: src/core/json_schema_grammar.cpp src/core/j
 $(BUILD_DIR)/sparkles_scheduler.o: src/sparkles_scheduler.cpp src/sparkles_scheduler.h src/core/sparkles_types.h src/core/sparkles_backend.h src/core/json_schema_grammar.h src/core/kv_disk_store.h Makefile | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
-SPARKLES_VERSION  ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo "dev")
+SPARKLES_VERSION  ?= 3.16.0-gdn
 SPARKLES_COMMIT   ?= $(shell git rev-parse --short=12 HEAD 2>/dev/null || echo "unknown")
 SPARKLES_CUDA_VER ?= $(shell $(NVCC) --version 2>/dev/null | sed -n 's/.*release \([0-9.]*\).*/\1/p' | head -n 1)
 SPARKLES_VERSION_DEFS := \

@@ -1,3 +1,33 @@
+#define launch_gemv_basic parity_launch_gemv_basic
+#define launch_gemv_tuned parity_launch_gemv_tuned
+#define launch_hc_down_act_inject_tc_batch parity_launch_hc_down_act_inject_tc_batch
+#define launch_hc_up_mix_fp8_tc_v8 parity_launch_hc_up_mix_fp8_tc_v8
+#define launch_gdn_prep parity_launch_gdn_prep
+#define launch_gdn_scan parity_launch_gdn_scan
+#define launch_gdn_out_norm_gate parity_launch_gdn_out_norm_gate
+#define launch_gdn_conv_silu parity_launch_gdn_conv_silu
+#define launch_gdn_conv_silu_prefill_k4 parity_launch_gdn_conv_silu_prefill_k4
+#define launch_gdn_conv_update_hist_k4_scaled_any parity_launch_gdn_conv_update_hist_k4_scaled_any
+#define launch_gdn_out_norm_gate_quant_prefill parity_launch_gdn_out_norm_gate_quant_prefill
+#define launch_gdn_out_norm_gate_quant_nvfp4_prefill parity_launch_gdn_out_norm_gate_quant_nvfp4_prefill
+#define launch_gdn_out_norm_gate_quant_nvfp4_prefill_strip parity_launch_gdn_out_norm_gate_quant_nvfp4_prefill_strip
+#define launch_gdn_out_norm_gate_quant_fp8_prefill_strip parity_launch_gdn_out_norm_gate_quant_fp8_prefill_strip
+#define launch_gdn_conv_silu_prefill_k4_scaled parity_launch_gdn_conv_silu_prefill_k4_scaled
+#define launch_gdn_conv_silu_prefill_k4_scaled_ragged parity_launch_gdn_conv_silu_prefill_k4_scaled_ragged
+#define launch_gdn_conv_silu_prep_f16_scaled parity_launch_gdn_conv_silu_prep_f16_scaled
+#define launch_gdn_conv_silu_prep_f16_scaled_ragged parity_launch_gdn_conv_silu_prep_f16_scaled_ragged
+#define launch_gdn_conv_silu_prep_f16_scaled_strip parity_launch_gdn_conv_silu_prep_f16_scaled_strip
+#define launch_gdn_wy_tc_f16 parity_launch_gdn_wy_tc_f16
+#define launch_gdn_wy_tc_f16_ragged parity_launch_gdn_wy_tc_f16_ragged
+#define launch_hc_norm_quant_inject_prefill parity_launch_hc_norm_quant_inject_prefill
+#define launch_hc_up_mix_prefill_fp8_tc parity_launch_hc_up_mix_prefill_fp8_tc
+#define launch_hc_up_scale_mix parity_launch_hc_up_scale_mix
+#define launch_hc_up_scale_mix_fused parity_launch_hc_up_scale_mix_fused
+#define launch_ple_conv parity_launch_ple_conv
+#define launch_ple_gate parity_launch_ple_gate
+#define launch_qsa_attention_prefill_mq4 parity_launch_qsa_attention_prefill_mq4
+#define launch_qsa_attention_prefill_sparse_f16 parity_launch_qsa_attention_prefill_sparse_f16
+#define launch_qsa_attn_prep_prefill_f16 parity_launch_qsa_attn_prep_prefill_f16
 /*
  * Standalone, CUDA-Graph-ready C/CUDA inference engine for Qwen/Qwen4-35B-A3B
  * on NVIDIA GB10 (sm_121a, CUDA 13.0).
@@ -2605,7 +2635,7 @@ static bool run_hc_mix(
     } else if (can_fuse_down_inj) {
         const __nv_bfloat16* inj_w = want_inject ? (const __nv_bfloat16*)hc_w.inject.data : nullptr;
         float* inj_o = want_inject ? eng->d_inj : nullptr;
-        if (T >= 2u && (hc_dim & 255u) == 0u && hc_dim >= 1024u && rank <= 512u && hc <= 16u &&
+        if (T >= 4u && (hc_dim & 255u) == 0u && hc_dim >= 1024u && rank <= 512u && hc <= 16u &&
             eng->d_splitk_part != nullptr && (((uintptr_t)eng->d_xn & 15u) == 0u)) {
             if (!launch_hc_down_act_inject_tc_batch(
                     eng->d_lo, inj_o, (const uint8_t*)hc_w.down.data, hc_w.down.scales, inj_w,
@@ -2723,7 +2753,7 @@ static bool run_hc_mix(
                 eng->d_mixed, (const uint8_t*)hc_w.up.data, hc_w.up.scales,
                 eng->d_lo, eng->d_xn, T, E, rank, hc, eng->stream);
             CUDA_CHECK(cudaGetLastError());
-        } else if (T >= 2u && T <= 32u && hc == 4u && rank == 256u &&
+        } else if (T >= 3u && T <= 32u && hc == 4u && rank == 256u &&
                    hc_w.up.dtype == Q4GB10_DTYPE_FP8_ROW && !hc_w.up.diag_scale &&
                    (((uintptr_t)hc_w.up.data & 31u) == 0u) && (((uintptr_t)eng->d_lo & 15u) == 0u)) {
             if (!launch_hc_up_mix_fp8_tc_v8(

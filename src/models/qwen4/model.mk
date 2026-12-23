@@ -70,8 +70,19 @@ QWEN4_KERNEL_SRCS := \
 	$(QWEN4_DIR)/kernels_lm_head_q2.cu \
 	$(QWEN4_DIR)/kernels_sampler.cu
 
+# The deployment profile needs four pinned translation units, also for tests
+# that link qwen4_engine.o directly. They have their own headers and symbols.
+GDN_REF := $(QWEN4_BUILD)/compat
+GDN_OBJECTS := $(addprefix $(GDN_REF)/,decode.o prefill_hc.o gdn_ple.o qsa.o)
+$(GDN_REF)/.ready: tools/gdn_reference.py $(QWEN4_MK)
+	python3 -B $< $(GDN_REF)
+	touch $@
+
+$(GDN_REF)/%.o: $(GDN_REF)/.ready Makefile
+	$(NVCC) -I$(GDN_REF) $(NVCCFLAGS) -c $(GDN_REF)/kernels_$*.cu -o $@
+
 QWEN4_KERNEL_OBJS    := $(patsubst $(QWEN4_DIR)/%.cu,$(QWEN4_BUILD)/%.o,$(QWEN4_KERNEL_SRCS))
-QWEN4_ENGINE_OBJS    := $(QWEN4_BUILD)/qwen4_engine.o $(QWEN4_BUILD)/dflash2.o $(QWEN4_BUILD)/dspark16.o $(QWEN4_BUILD)/qwen4_vision.o $(QWEN4_KERNEL_OBJS)
+QWEN4_ENGINE_OBJS    := $(QWEN4_BUILD)/qwen4_engine.o $(QWEN4_BUILD)/dflash2.o $(QWEN4_BUILD)/dspark16.o $(QWEN4_BUILD)/qwen4_vision.o $(QWEN4_KERNEL_OBJS) $(GDN_OBJECTS)
 QWEN4_TOKENIZER_OBJS := $(QWEN4_BUILD)/qwen4_bpe.o
 QWEN4_ADAPTER_OBJS   := $(QWEN4_BUILD)/qwen4_backend.o
 
