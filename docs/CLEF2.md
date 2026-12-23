@@ -315,3 +315,31 @@ This can increase token gaps during a cold load. It does not extend the
 request deadline. No delay is added for a released or resident head.
 When the greedy peer is enabled with disk PLE it opens a third private
 reader, validates the same immutable file and borrows the primary scales.
+
+## Greedy generation in the shared server
+
+Set `SPARKLES_STABLE_GREEDY=1` to run each greedy generation (temperature
+zero or top-k one) alone on slot zero. A queued greedy request waits for
+active generations to drain and blocks later admissions until it completes.
+New arrivals cannot change its decode path. Sampled requests can batch between
+greedy requests. Prefix reuse stays enabled. This trades concurrent throughput
+and time to first token for repeatability. Cache history, hardware and builds
+can still affect results. Unset the variable or set it to `0` for normal
+continuous batching.
+
+**Experimental second greedy worker.** Set `SPARKLES_GREEDY_PEER=1` together
+with `SPARKLES_STABLE_GREEDY=1` for Qwen4 with resident or disk FP8 PLE, paged KV,
+DFlash2, CUDA graphs and a context of at least 32768. A second engine borrows
+the primary's read-only model weights. It has its own CUDA streams, drafter,
+KV pool and up to eight prefix checkpoints, with disk caching disabled.
+Budget extra GPU memory and benchmark before opting in. Invalid configurations
+fail startup. Omit the peer setting to keep a single scheduler.
+
+When the primary is busy, one additional unsteered text-only greedy request
+(up to 8192 prompt and 4096 requested output tokens) can use the peer.
+Other requests stay on the primary. Queue order is local to each worker.
+The primary serves Clef. Health aggregates active and waiting counts and exposes
+`greedy_peer_requests`, `greedy_peer_active` and `greedy_peer_kv_pages_used`.
+KV capacity and cache counters describe the primary. On an idle isolated
+listener, run `python3 tests/test_greedy_peer.py --port PORT` to check
+overlapping streams against single-request output.
