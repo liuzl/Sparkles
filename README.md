@@ -74,10 +74,7 @@ Endpoints include OpenAI (`/v1/chat/completions`, `/v1/completions`, `/v1/respon
 
 ## Quality and testing
 
-Sparkles validates changes across five tiers. See [TESTING.md](docs/TESTING.md) for Compute Sanitizer rules and release checklists.
-
-Qwen4 builds also support an optional [native Clef-2 decision endpoint](docs/CLEF2.md).
-It is disabled by default and requires separate Clef-2 weights.
+[Testing and release checks](docs/TESTING.md) · [Optional Clef-2 decision endpoint](docs/CLEF2.md)
 
 ```bash
 make test-cpu && make test-cli                                    # Tier 1: CPU, docs, CLI
