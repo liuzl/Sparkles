@@ -239,7 +239,7 @@ public:
     bool is_definitively_complete(const ParserState& st) const;
 
     /* True iff the parser is unambiguously in a single unbounded, regex-free JSON string
-     * body at UTF-8 boundary 0 — enables O(1) plain-string bitmask fast-path in VocabTrieIndex. */
+     * or arbitrary object key body at UTF-8 boundary 0 — enables O(1) plain-string bitmask fast-path in VocabTrieIndex. */
     bool is_unbounded_plain_string(const ParserState& st) const;
 
     /* Compute 256-bit mask of bytes `b` for which advance_byte(st, b) could possibly succeed

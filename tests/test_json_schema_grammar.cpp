@@ -508,6 +508,18 @@ static void test_vocab_trie_exact_equivalence_and_sessions() {
         [&](int32_t id) { return special[(size_t)id]; });
     CHECK(trie != nullptr && trie->num_indexed_tokens() > 256u, "build synthetic trie");
 
+    /* Arbitrary keys use the plain-string fast path but still reject duplicates at the quote. */
+    {
+        std::string err;
+        auto any = JsonSchemaGrammar::compile_json_object(err);
+        for (const char* p : {"{\"", "{\"na", "{\"name", "{\"\xC3", "{\"caf\xC3\xA9", "{\"a\\", "{\"name\": 1, \"",
+                              "{\"name\": 1, \"name", "{\"x\": [{\"name\": \"Al", "{\"x\": [{\"name\": 1, \"name"}) {
+            auto st = any->initial_state();
+            CHECK(any->advance_bytes(st, p), p);
+            assert_trie_matches_bruteforce(*trie, *any, st, p);
+        }
+    }
+
     auto g = must_compile(R"({
         "type": "object",
         "properties": {

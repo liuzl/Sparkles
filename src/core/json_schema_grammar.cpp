@@ -3104,6 +3104,8 @@ bool JsonSchemaGrammar::is_unbounded_plain_string(const ParserState& st) const {
     const Branch& br = st.branches[0];
     if (br.root_done || br.stack.empty()) return false;
     const Frame& f = br.stack.back();
+    /* Arbitrary keys accept the same body bytes; duplicates are only rejected at the closing quote. */
+    if (f.kind == FK_OBJECT && f.phase == OBJ_KEY_ANY_BODY) return true;
     if (f.kind != FK_STRING || f.phase != STR_BODY) return false;
     if (nodes_[f.node_id].kind == NodeKind::ANY) return true;
     const StringSpec& spec = strings_[nodes_[f.node_id].spec_idx];
