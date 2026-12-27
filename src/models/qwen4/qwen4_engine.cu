@@ -6159,29 +6159,6 @@ static bool init_pruned_lm_head(Qwen4Engine* eng) {
     }
     const uint32_t V = eng->cfg.vocab_size;
     const uint64_t pcap = eng->pruned_cap;
-    if (!dev_alloc(eng, &eng->d_pruned_est2,    pcap * V, false)) return false;
-    if (!dev_alloc(eng, &eng->d_pruned_est3,    pcap * V, false)) return false;
-    if (!dev_alloc(eng, &eng->d_pruned_surv2,   pcap * V, false)) return false;
-    if (!dev_alloc(eng, &eng->d_pruned_surv3,   pcap * V, false)) return false;
-    if (!dev_alloc(eng, &eng->d_pruned_surv4,   pcap * V, false)) return false;
-    if (!dev_alloc(eng, &eng->d_pruned_state,   pcap, true))  return false;
-
-    // Greedy peers borrow the immutable index for the same FP8 matrix.
-    // Only the owning engine tracks those allocations for destruction.
-    const auto* owner = eng->opts.ple_owner;
-    if (owner && owner->pruned_ready && owner->lm_head.data == eng->lm_head.data &&
-        owner->lm_head.scales == eng->lm_head.scales && owner->cfg.vocab_size == V &&
-        owner->cfg.hidden_size == eng->cfg.hidden_size) {
-        eng->d_pruned_mu = owner->d_pruned_mu;
-        eng->d_pruned_plane01 = owner->d_pruned_plane01;
-        eng->d_pruned_plane2 = owner->d_pruned_plane2;
-        eng->d_pruned_plane3 = owner->d_pruned_plane3;
-        eng->d_pruned_meta01 = owner->d_pruned_meta01;
-        eng->d_pruned_meta23 = owner->d_pruned_meta23;
-        eng->d_pruned_r2_wn = owner->d_pruned_r2_wn;
-        eng->pruned_ready = true;
-        return true;
-    }
     if (!dev_alloc(eng, &eng->d_pruned_mu,      PRUNED_D, false)) return false;
     if (!dev_alloc(eng, &eng->d_pruned_plane01, (size_t)V * 32ull, false)) return false;
     if (!dev_alloc(eng, &eng->d_pruned_plane2,  (size_t)V * 32ull, false)) return false;
@@ -6189,6 +6166,13 @@ static bool init_pruned_lm_head(Qwen4Engine* eng) {
     if (!dev_alloc(eng, &eng->d_pruned_meta01,  V, false)) return false;
     if (!dev_alloc(eng, &eng->d_pruned_meta23,  V, false)) return false;
     if (!dev_alloc(eng, &eng->d_pruned_r2_wn,   V, false)) return false;
+    if (!dev_alloc(eng, &eng->d_pruned_est2,    pcap * V, false)) return false;
+    if (!dev_alloc(eng, &eng->d_pruned_est3,    pcap * V, false)) return false;
+    if (!dev_alloc(eng, &eng->d_pruned_surv2,   pcap * V, false)) return false;
+    if (!dev_alloc(eng, &eng->d_pruned_surv3,   pcap * V, false)) return false;
+    if (!dev_alloc(eng, &eng->d_pruned_surv4,   pcap * V, false)) return false;
+    if (!dev_alloc(eng, &eng->d_pruned_state,   pcap, true))  return false;
+
     double* d_mu_f64 = nullptr;
     CUDA_CHECK(cudaMalloc(&d_mu_f64, PRUNED_D * sizeof(double)));
     cudaError_t err = cudaMemsetAsync(d_mu_f64, 0, PRUNED_D * sizeof(double), eng->stream);
@@ -11815,7 +11799,7 @@ static bool init_engine_arenas(Qwen4Engine* eng) {
                 1.0f,
                 64u,
                 2048u,
-                eng->stream, eng->opts.ple_owner ? &eng->opts.ple_owner->lm_head_q2 : nullptr);
+                eng->stream);
         } else if (eng->lm_head.dtype == Q4GB10_DTYPE_BF16) {
             q2_ok = qwen4_lm_head_q2_init_bf16(
                 &eng->lm_head_q2,
@@ -14559,24 +14543,6 @@ Qwen4Engine* qwen4_engine_load(const char* model_path,
     return loading.release();
 }
 
-// Only immutable weights are borrowed. KV, graphs, streams and the drafter
-// are private to this engine. Its caller must keep the primary alive.
-Qwen4Engine* qwen4_engine_greedy_peer(const Qwen4Engine* owner) {
-    if (!owner || !owner->owns_weights || owner->ple.ple_fmt != (int)PLE_FP8 ||
-        !owner->opts.paged_kv || !owner->dflash2 || !owner->opts.use_cuda_graph ||
-        owner->opts.max_ctx < 32768u || owner->opts.hidden_out) return nullptr;
-
-    auto opts = owner->opts;
-    if (opts.ple_disk != owner->ple_disk.is_open()) return nullptr;
-    if (opts.ple_disk) opts.ple_owner = owner;
-    opts.max_batch = 2;
-    opts.kv_pool_pages = 4096;
-    opts.max_ctx = 32768;
-    opts.vision_weights_path.clear();
-    return qwen4_engine_create_custom(owner->cfg, opts, owner->embed_tokens, owner->lm_head,
-                                     owner->final_hc, owner->ple, owner->layers, owner->mtp);
-}
-
 Qwen4Engine* qwen4_engine_create_custom(const Qwen4Config& cfg,
                                         const Qwen4RuntimeOptions& opts,
                                         WeightTensor embed_tokens,
@@ -14612,17 +14578,6 @@ Qwen4Engine* qwen4_engine_create_custom(const Qwen4Config& cfg,
         mix64((uint64_t)layers.size());
         mix64((uint64_t)mtp.present);
         eng->checkpoint_header_hash = (h == 0ull) ? 1ull : h;
-    }
-    // The reader must be open before allocating private callback and staging buffers.
-    if (opts.ple_disk) {
-        const auto* owner = opts.ple_owner;
-        if (!owner || !owner->ple_disk.is_open() || ple.ple_fmt != (int)PLE_FP8 || ple.ngram_table ||
-            !ple.ngram_row_scales || ple.ngram_row_scales != owner->ple.ngram_row_scales ||
-            ple.ngram_total_rows != cfg.ple_total_rows ||
-            cfg.ple_total_rows != owner->ple_disk.total_rows() ||
-            cfg.ple_row_dim != owner->ple_disk.row_dim() ||
-            opts.ple_fp8_file != owner->opts.ple_fp8_file ||
-            !eng->ple_disk.open_peer(opts.ple_fp8_file.c_str(), owner->ple_disk)) return nullptr;
     }
     if (!init_engine_arenas(eng)) return nullptr;
     return loading.release();
@@ -28897,9 +28852,6 @@ bool qwen4_engine_warmup_serving_graphs(Qwen4Engine* eng, double* out_warmup_ms)
             e->in_warmup_capture     = false;
         }
     } warmup_guard(eng);
-    // The disk-backed greedy peer admits one job. Leave batched dispatch
-    // available on demand, but do not prebuild its unused verification graphs.
-    const bool greedy_peer = eng->opts.ple_owner && !eng->opts.hidden_out;
     const double t0 = now_sec();
     if (!flush_gdn_pending_mask(eng, ~0ull)) return false;
     CUDA_CHECK(cudaStreamSynchronize(eng->stream));
@@ -28949,7 +28901,7 @@ bool qwen4_engine_warmup_serving_graphs(Qwen4Engine* eng, double* out_warmup_ms)
                     return false;
                 }
             }
-            if (!greedy_peer && eng->batch_df_ready && eng->df_batch_cap >= 1u) {
+            if (eng->batch_df_ready && eng->df_batch_cap >= 1u) {
                 const int32_t zero_anchors[DFLASH2_MAX_BATCH] = {};
                 const int64_t zero_pfx[DFLASH2_MAX_BATCH]     = {};
                 const uint32_t min_warm_b = serving_df_solo_switch_enabled() ? 1u : 2u;
@@ -28998,7 +28950,7 @@ bool qwen4_engine_warmup_serving_graphs(Qwen4Engine* eng, double* out_warmup_ms)
         if (eng->opts.suffix_spec && eng->d_df_vst64 != nullptr && dflash2_suffix_bigjump_enabled()) {
             if (!ensure_df_linear64_graph_captured(eng, true)) return false;
         }
-        if (!greedy_peer && eng->batch_df_ready && eng->df_batch_cap >= 1u) {
+        if (eng->batch_df_ready && eng->df_batch_cap >= 1u) {
             for (uint32_t b = 1u; b <= eng->df_batch_cap; ++b) {
                 /* Pre-capture greedy zero-sync GPU SWITCH graph (lm_head_q2 + chained kd<=14/9/7 for B=2..4)
                  * AND mixed/stochastic SWITCH graph so both greedy & T>0 C2..C4 hit 0 lazy captures! */
@@ -29195,7 +29147,7 @@ bool qwen4_engine_warmup_serving_graphs(Qwen4Engine* eng, double* out_warmup_ms)
                     if (!ensure_df_verify_logits_graph_captured(eng, kd, false, false)) return false;
                 }
             }
-            if (!greedy_peer && eng->batch_df_ready && eng->df_batch_cap >= 1u) {
+            if (eng->batch_df_ready && eng->df_batch_cap >= 1u) {
                 for (uint32_t b = 1u; b <= eng->df_batch_cap; ++b) {
                     if (!ensure_serving_batch_df_logits_switch_graph_captured(eng, b, false, false)) return false;
                     if (eng->lm_head_affq4.initialized) {
@@ -29230,7 +29182,7 @@ bool qwen4_engine_warmup_serving_graphs(Qwen4Engine* eng, double* out_warmup_ms)
                 }
             }
         }
-        if (!greedy_peer && eng->batch_df_ready && eng->df_batch_cap >= 1u) {
+        if (eng->batch_df_ready && eng->df_batch_cap >= 1u) {
             for (uint32_t b = 1u; b <= eng->df_batch_cap; ++b) {
                 if (!ensure_serving_batch_df_logits_switch_graph_captured(eng, b, false)) return false;
                 if (!eng->serving_batch_df_logits_switch_graph_captured[engine_ns_idx(eng)][0u][b]) {

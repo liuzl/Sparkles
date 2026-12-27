@@ -95,85 +95,52 @@ struct Chat final : SparklesBackend {
     }
     bool decode_batch(uint32_t n, const uint32_t*, const int32_t*, const SamplingParams*,
                       int32_t* out) override {
-        assert(n == 1);
+        assert(n >= 1 && n <= std::max(1u, c.max_batch));
         trace += 'D';
         ++pos;
-        *out = 8;
+        std::fill_n(out, n, 8);
         return true;
     }
 };
 
-static void check_peer_admission() {
-    Chat primary, extra;
-    SchedulerConfig cfg;
-    cfg.stable_greedy = true;
-    cfg.pin_pcores = false;
-    SparklesScheduler a(&primary, cfg), b(&extra, cfg);
-    GreedyDispatcher dispatch;
-    dispatch.peer = &b;
-    RequestSpec req;
-    req.prompt_tokens = {1, 2, 3};
-    req.max_tokens = 4;
-    auto x = dispatch.submit(a, req);
-    auto y = dispatch.submit(a, req);
-    auto z = dispatch.submit(a, req);
-    assert(a.stats().waiting_requests == 2 && b.stats().waiting_requests == 1);
-    y->cancel();
-    b.step_once();
-    assert(y->done);
-    req.sampling.temperature = 0.7f;
-    auto sampled = dispatch.submit(a, req);
-    req.sampling.top_k = 1;
-    req.max_tokens = 4097;
-    auto large = dispatch.submit(a, req);
-    assert(b.stats().waiting_requests == 0);
-    req.max_tokens = 4;
-    auto next = dispatch.submit(a, req);
-    assert(b.stats().waiting_requests == 1);
-    large->cancel();
-    int limit = 32;
-    while (a.has_pending_work() || b.has_pending_work()) {
-        assert(--limit > 0);
-        a.step_once();
-        b.step_once();
-    }
-    assert(x->done && z->done && sampled->done && large->done && next->done);
-    assert(next->completion_tokens == 4 && sampled->completion_tokens == 4);
-    trace.clear();
-}
-
-static void check_greedy_barrier() {
+static void check_greedy_batching() {
     Chat chat;
     chat.c.max_batch = 3;
     SchedulerConfig cfg;
     cfg.pin_pcores = false;
-    cfg.stable_greedy = true;
     SparklesScheduler scheduler(&chat, cfg);
-    auto submit = [&](float temp, uint32_t k) {
+    std::vector<std::shared_ptr<RequestHandle>> jobs;
+    for (float temp : {0.f, 0.f, 0.7f}) {
         RequestSpec req;
         req.sampling.temperature = temp;
-        req.sampling.top_k = k;
         req.prompt_tokens = {1, 2, 3};
         req.max_tokens = 4;
-        return scheduler.submit(std::move(req));
-    };
-    trace.clear();
-    auto a = submit(0, 0), b = submit(0.7f, 8), c = submit(0.7f, 1);
+        jobs.push_back(scheduler.submit(std::move(req)));
+    }
     scheduler.step_once();
-    assert(trace == "P" && scheduler.stats().waiting_requests == 2);
-    scheduler.step_once();
-    assert(trace == "PD");
-    a->cancel();
-    int limit = 16;
+    assert(scheduler.stats().active_slots == 3 && scheduler.stats().waiting_requests == 0);
+    jobs[0]->cancel();
+    int limit = 32;
     while (scheduler.has_pending_work()) {
         assert(--limit > 0);
         scheduler.step_once();
     }
-    assert(trace == "PDPDDDPDDD");
-    assert(a->done && b->done && c->done);
-    assert(a->completion_tokens == 2 && b->completion_tokens == 4 && c->completion_tokens == 4);
-    assert(scheduler.stats().active_slots == 0);
+    assert(jobs[0]->done && jobs[0]->completion_tokens < 4);
+    assert(jobs[1]->completion_tokens == 4 && jobs[2]->completion_tokens == 4);
     trace.clear();
+}
+
+static void check_disconnect() {
+    int fd[2];
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, fd) == 0);
+    assert(!is_client_disconnected(fd[0]));
+    // Unread bytes must not hide the close.
+    assert(write(fd[1], "x", 1) == 1 && !is_client_disconnected(fd[0]));
+    shutdown(fd[1], SHUT_WR);
+    assert(is_client_disconnected(fd[0]));
+    close(fd[1]);
+    assert(is_client_disconnected(fd[0]));
+    close(fd[0]);
 }
 
 static std::string post(ServerContext& ctx, std::string body, int status, int budget = 5000,
@@ -239,8 +206,8 @@ int main(int argc, char** argv) {
         assert(!failed && ended == 6);
     }
     check_webp();
-    check_greedy_barrier();
-    check_peer_admission();
+    check_greedy_batching();
+    check_disconnect();
     assert(argc >= 2 && bpe.load(argv[1]));
     joint::Lane lane(std::make_unique<MockHead>());
     auto make = [&](const std::string& body) {

@@ -1720,16 +1720,15 @@ static bool alloc_common_buffers(
         return false;
     }
 
-    if (!st->borrowed_tables) {
-        if (cudaMalloc(&st->d_q2_codes, codes_bytes) != cudaSuccess) return false;
-        if (cudaMalloc(&st->d_q2_meta, meta_bytes) != cudaSuccess) return false;
-    }
+    if (cudaMalloc(&st->d_q2_codes, codes_bytes) != cudaSuccess) return false;
+    if (cudaMalloc(&st->d_q2_meta,  meta_bytes)  != cudaSuccess) return false;
     if (cudaMalloc(&st->d_ws_buf,   ws_bytes)    != cudaSuccess) return false;
     if (cudaMalloc(&st->d_aux_buf,  aux_bytes)   != cudaSuccess) return false;
 
     st->ws_bytes  = ws_bytes;
     st->aux_bytes = aux_bytes;
-    st->allocated_bytes = (st->borrowed_tables ? 0ull : codes_bytes + meta_bytes) +
+    st->allocated_bytes = static_cast<uint64_t>(codes_bytes) +
+                          static_cast<uint64_t>(meta_bytes) +
                           static_cast<uint64_t>(ws_bytes) +
                           static_cast<uint64_t>(aux_bytes);
 
@@ -1916,8 +1915,7 @@ bool qwen4_lm_head_q2_init_fp8(
     float          global_scale,
     uint32_t       max_T,
     uint32_t       max_candidates,
-    cudaStream_t   stream,
-    const Qwen4LmHeadQ2* owner)
+    cudaStream_t   stream)
 {
     if (!st || !d_w_fp8 || V == 0u || H == 0u || (H & 127u) != 0u) return false;
     if (max_T == 0u) max_T = 16u;
@@ -1934,21 +1932,12 @@ bool qwen4_lm_head_q2_init_fp8(
     st->w_global_scale = global_scale;
     st->is_fp8_row     = true;
     st->use_b64        = ((H & 255u) == 0u) && qwen4_lm_head_q2_b64_enabled();
-    // The packed index is immutable. Candidate buffers and counters remain per stream.
-    if (owner && owner->use_b64 == st->use_b64 && owner->initialized && owner->is_fp8_row && owner->V == V && owner->H == H &&
-        owner->w_data == d_w_fp8 && owner->w_row_scales == d_row_scales &&
-        owner->w_global_scale == global_scale && !owner->borrowed_tables) {
-        st->borrowed_tables = true;
-        st->d_q2_codes = owner->d_q2_codes;
-        st->d_q2_meta = owner->d_q2_meta;
-    }
 
     if (!alloc_common_buffers(st, V, H, max_T, max_candidates, stream)) {
         qwen4_lm_head_q2_free(st);
         return false;
     }
 
-    if (st->borrowed_tables) { st->initialized = true; return true; }
     cudaError_t err = cudaSuccess;
     if (st->use_b64) {
         const uint32_t num_rt = (V + 15u) >> 4;
@@ -2025,8 +2014,8 @@ bool qwen4_lm_head_q2_init_bf16(
 
 void qwen4_lm_head_q2_free(Qwen4LmHeadQ2* st) {
     if (!st) return;
-    if (!st->borrowed_tables && st->d_q2_codes) cudaFree(st->d_q2_codes);
-    if (!st->borrowed_tables && st->d_q2_meta)  cudaFree(st->d_q2_meta);
+    if (st->d_q2_codes) cudaFree(st->d_q2_codes);
+    if (st->d_q2_meta)  cudaFree(st->d_q2_meta);
     if (st->d_ws_buf)   cudaFree(st->d_ws_buf);
     if (st->d_aux_buf)  cudaFree(st->d_aux_buf);
     *st = Qwen4LmHeadQ2{};

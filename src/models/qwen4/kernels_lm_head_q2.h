@@ -73,7 +73,6 @@ struct Qwen4LmHeadQ2 {
     /* Memory accounting & readiness */
     uint64_t       allocated_bytes    = 0ull;
     bool           initialized        = false;
-    bool           borrowed_tables    = false; // owner outlives this peer
     bool           use_b64            = false;   /* Sprint 31C: Block-64 Q2 meta (-31.8 MiB) + FP16 approx_logits */
 };
 
@@ -118,8 +117,7 @@ bool qwen4_lm_head_q2_init_fp8(
     float          global_scale   = 1.0f,
     uint32_t       max_T          = 16u,
     uint32_t       max_candidates = 2048u,
-    cudaStream_t   stream         = nullptr,
-    const Qwen4LmHeadQ2* owner    = nullptr);
+    cudaStream_t   stream         = nullptr);
 
 /* One-time on-GPU Q2 table build + workspace allocation from BF16 lm_head [V, H]. */
 bool qwen4_lm_head_q2_init_bf16(

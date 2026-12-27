@@ -1993,11 +1993,6 @@ struct SparklesScheduler::Impl {
         return matched;
     }
 
-    bool stable_greedy(const ActiveRequest& ar) const {
-        const auto& sp = ar.spec.sampling;
-        return cfg.stable_greedy && (sp.temperature <= 0.0f || sp.top_k == 1u);
-    }
-
     void admit_waiting_requests() {
         constexpr size_t   COALESCE_WINDOW  = 8u;
         constexpr uint32_t MAX_FIFO_BYPASS  = 4u;
@@ -2036,24 +2031,12 @@ struct SparklesScheduler::Impl {
                 const double now = mono_sec();
                 size_t pick_idx = 0u;
                 const ActiveRequest& head = *waiting.front();
-                // A greedy request is a FIFO barrier. Never let coalescing pull it
-                // into a sampled batch or allow later requests to starve it.
-                const bool exclusive = stable_greedy(head);
-                if (cfg.stable_greedy && slots[0].req && stable_greedy(*slots[0].req)) break;
-                if (exclusive && std::any_of(slots.begin(), slots.end(),
-                        [](const Slot& sl) { return bool(sl.req); })) break;
-
-                const bool force_fifo = exclusive || (waiting.size() == 1u) ||
+                const bool force_fifo = (waiting.size() == 1u) ||
                                         (head.bypass_count >= MAX_FIFO_BYPASS) ||
                                         ((now - head.enqueue_ts) >= FIFO_MAX_AGE_SEC);
 
                 if (force_fifo) {
                     slot_idx = select_slot_for_request(head.spec, probe);
-                    if (exclusive && slot_idx != 0) {
-                        // Discard any live hit belonging to a different physical slot.
-                        probe = ReuseProbeResult{};
-                        slot_idx = 0;
-                    }
                     pick_idx = 0u;
                 } else {
                     /* Light prefix-aware batch coalescing over bounded lookahead window:
@@ -2068,7 +2051,6 @@ struct SparklesScheduler::Impl {
 
                     for (size_t i = 0u; i < win; ++i) {
                         const ActiveRequest& cand = *waiting[i];
-                        if (stable_greedy(cand)) break;
                         if (cand.handle->cancelled.load(std::memory_order_acquire)) continue;
                         ReuseProbeResult rp{};
                         const int32_t s_cand = select_slot_for_request(cand.spec, rp);
@@ -2508,7 +2490,7 @@ struct SparklesScheduler::Impl {
             if (save_ckpt_type == 0u) {
                 const bool is_raw = ar.spec.turn_checkpoints.empty();
                 if (is_raw && total_len >= 128u) {
-                    const bool exact_nminus1 = (total_len >= 1024u && !stable_greedy(ar));
+                    const bool exact_nminus1 = (total_len >= 1024u);
                     uint32_t pre_tail = exact_nminus1
                         ? (total_len - 1u)
                         : (((total_len - 48u) / page_tokens) * page_tokens);
@@ -2521,7 +2503,7 @@ struct SparklesScheduler::Impl {
                         chunk = pre_tail - ar.prefill_offset;
                         save_ckpt_type = 3u;
                     }
-                } else if (!is_raw && !stable_greedy(ar) && ckpt_nminus1_chat_enabled() && total_len >= ckpt_nminus1_chat_min_tokens()) {
+                } else if (!is_raw && ckpt_nminus1_chat_enabled() && total_len >= ckpt_nminus1_chat_min_tokens()) {
                     uint32_t pre_tail = total_len - 1u;
                     if (!ar.images.empty()) {
                         pre_tail = snap_pos_past_image(ar.images, pre_tail);
@@ -3603,7 +3585,7 @@ struct SparklesScheduler::Impl {
         /* Fast Path A: Single-user lossless speculative decode on slot 0 (MTP / block spec / SuffixIndex).
          * Supports BOTH greedy (T <= 0) AND exact stochastic rejection sampling (T > 0)! */
         if (B == 1u && active_slots[0] == 0u &&
-            ((!any_prefilling && (!any_waiting || stable_greedy(*slots[0].req))) || allow_slot0_spec) &&
+            ((!any_prefilling && !any_waiting) || allow_slot0_spec) &&
             caps.has_speculation) {
             Slot& sl = slots[0];
             ActiveRequest& ar = *sl.req;
