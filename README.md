@@ -1,6 +1,6 @@
 # Sparkles
 
-Deployment profile: [3.23.0-gdn build and runtime flags](docs/GDN_BUILD.md).
+[3.23.0-gdn](docs/GDN_BUILD.md).
 
 Sparkles is a C++17 and CUDA 13.5 inference engine, HTTP/SSE server (`build/sparkles_server`), and C11 monitor CLI (`build/sparkles`) for NVIDIA DGX Spark (`GB10`, `sm_121a`, 128 GB unified LPDDR5X). Each backend compiles its own SM121 kernels with no shared hot-path abstractions.
 
