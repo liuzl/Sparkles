@@ -77,6 +77,7 @@ static constexpr uint32_t kFlagOverflow         = 1u << 0; /* survivors > max_ca
 static constexpr uint32_t kFlagNonFiniteOrEmpty = 1u << 1; /* NaN/Inf, 0 survivors, or sanity mismatch */
 static constexpr uint32_t kFlagInvalidParams    = 1u << 2; /* T<=0, min_p<=0, or top_k==1 */
 static constexpr uint32_t kFlagSamplerOverflow  = 1u << 3; /* top_k/top_p active & min_p survivors > 1024 */
+static constexpr uint32_t kFlagTopPCertFail     = 1u << 4; /* top_p-only pruned-mass certificate failed -> exact fallback */
 
 /* Strict bypass gate (M5 default): callers MUST check this before invoking exact T>0 min_p screening. */
 inline bool can_use_exact_stoch_screen(
@@ -92,9 +93,11 @@ inline bool can_use_exact_stoch_screen(
            !need_logprobs && !echo && !has_logit_bias && !has_penalties;
 }
 
-/* Extended exact gate supporting BOTH min_p > 0 AND exact top_k <= 64 (min_p == 0, any top_p).
- * Mathematically lossless because top_p is applied after top_k and every row with UB(v) >= tau_k
- * is rescored at full exact precision. */
+/* Extended exact gate supporting min_p > 0, exact top_k <= 64 (min_p == 0, any top_p), AND
+ * exact top_p-only (min_p == 0, top_k == 0, 0 < top_p < 1) via Cauchy-Schwarz pruned-mass certification.
+ * 100% mathematically lossless (0.000000 KL): every survivor is rescored at full exact precision,
+ * and top_p-only rows certify exact nucleus boundary invariance against pruned_mass_ub (falling back
+ * cleanly to full exact lm_head if violated or if survivors overflow). */
 inline bool can_use_exact_stoch_or_topk_screen(
     float temperature,
     float min_p,
@@ -102,11 +105,13 @@ inline bool can_use_exact_stoch_or_topk_screen(
     bool need_logprobs,
     bool echo,
     bool has_logit_bias = false,
-    bool has_penalties = false)
+    bool has_penalties = false,
+    float top_p = 1.0f)
 {
     const bool minp_ok = (min_p > 0.0f) && (top_k != 1u);
     const bool topk_ok = (min_p == 0.0f) && (top_k >= 1u) && (top_k <= kExactTopKMax);
-    return (temperature > 0.0f) && (minp_ok || topk_ok) &&
+    const bool topp_ok = (min_p == 0.0f) && (top_k == 0u) && (top_p > 0.0f) && (top_p < 1.0f);
+    return (temperature > 0.0f) && (minp_ok || topk_ok || topp_ok) &&
            !need_logprobs && !echo && !has_logit_bias && !has_penalties;
 }
 
@@ -196,6 +201,7 @@ inline size_t workspace_bytes(
     off = align_up_256(off + T * K * sizeof(float));         /* cand_logits */
     off = align_up_256(off + T * sizeof(uint32_t));          /* cand_count */
     off = align_up_256(off + T * sizeof(uint32_t));          /* fallback_flags */
+    off = align_up_256(off + T * sizeof(float));             /* pruned_mass_ub */
     return off;
 }
 
@@ -208,11 +214,12 @@ struct ExactStochWorkspace {
     float*    ub_logits      = nullptr; /* [max_T, max_V] certified upper bounds UB(v) */
     uint64_t* seed_max_u64   = nullptr; /* [max_T] packed (ordered_u32(z_q4) << 32) | (~row) */
     float*    z_max_lb       = nullptr; /* [max_T] exact logit of seed row <= true z_max */
-    float*    tau            = nullptr; /* [max_T] certified min_p cutoff threshold */
+    float*    tau            = nullptr; /* [max_T] certified min_p / top_k / top_p cutoff threshold */
     int32_t*  cand_ids       = nullptr; /* [max_T, max_candidates] surviving token IDs */
     float*    cand_logits    = nullptr; /* [max_T, max_candidates] exact rescored logits */
     uint32_t* cand_count     = nullptr; /* [max_T] raw count of UB(v) >= tau survivors */
     uint32_t* fallback_flags = nullptr; /* [max_T] certified fallback bitmask */
+    float*    pruned_mass_ub = nullptr; /* [max_T] exact sum_{pruned} exp((UB(v) - z_max_lb)/T) for top_p-only */
     uint32_t  max_T          = 0u;
     uint32_t  max_candidates = 0u;
     uint32_t  max_V          = 0u;
@@ -257,6 +264,7 @@ struct ExactStochWorkspace {
         cand_logits    = reinterpret_cast<float*>(take(T * K * sizeof(float)));
         cand_count     = reinterpret_cast<uint32_t*>(take(T * sizeof(uint32_t)));
         fallback_flags = reinterpret_cast<uint32_t*>(take(T * sizeof(uint32_t)));
+        pruned_mass_ub = reinterpret_cast<float*>(take(T * sizeof(float)));
 
         max_T          = (uint32_t)max_T_in;
         max_candidates = (uint32_t)max_candidates_in;
@@ -603,6 +611,7 @@ __global__ void __launch_bounds__(256) k_q4_prep_x(
     uint64_t* __restrict__ seed_max_u64,
     uint32_t* __restrict__ cand_count,
     uint32_t* __restrict__ fallback_flags,
+    float* __restrict__ pruned_mass_ub,
     uint32_t T,
     uint32_t H,
     float output_multiplier)
@@ -650,6 +659,7 @@ __global__ void __launch_bounds__(256) k_q4_prep_x(
             seed_max_u64[t]   = 0ull;
             cand_count[t]     = 0u;
             fallback_flags[t] = 0u;
+            if (pruned_mass_ub) pruned_mass_ub[t] = 0.0f;
         }
     }
     __syncthreads();
@@ -1363,6 +1373,7 @@ __global__ void __launch_bounds__(256) k_q4_topk_seed_ctas(
 
     const StochSampleParams sp = d_params[t];
     if (sp.min_p > 0.0f) return; /* min_p > 0 handled exclusively by k_q4_eval_seed_lb_ext */
+    if (sp.top_k == 0u && sp.top_p > 0.0f && sp.top_p < 1.0f) return; /* top_p-only handled by k_q4_eval_seed_lb_ext */
     if (fallback_flags[t] != 0u) return;
 
     const uint32_t tid = threadIdx.x;
@@ -1457,7 +1468,9 @@ __global__ void __launch_bounds__(256) k_q4_topk_seed_ctas(
                 }
             }
             __syncthreads();
-            if (*reinterpret_cast<const volatile uint32_t*>(&s_cnt) >= 256u) {
+            const bool need_compact = (*reinterpret_cast<const volatile uint32_t*>(&s_cnt) >= 256u);
+            __syncthreads();
+            if (need_compact) {
                 compact_to_64();
             }
         }
@@ -1493,7 +1506,9 @@ __global__ void __launch_bounds__(256) k_q4_topk_seed_ctas(
         return;
     }
 
-    if (*reinterpret_cast<const volatile uint32_t*>(&s_cnt) > kTopKSeedCount) {
+    const bool need_final_compact = (*reinterpret_cast<const volatile uint32_t*>(&s_cnt) > kTopKSeedCount);
+    __syncthreads();
+    if (need_final_compact) {
         compact_to_64();
     }
 
@@ -1573,6 +1588,55 @@ __global__ void __launch_bounds__(256) k_q4_eval_seed_lb_ext(
                 const float mp = fminf(sp.min_p, 1.0f);
                 z_max_lb[t] = z_seed;
                 tau_out[t]  = z_seed + sp.temperature * logf(mp) - 1e-3f;
+            }
+        }
+        return;
+    }
+
+    /* Branch 1B: top_p-only (min_p == 0 && top_k == 0 && 0 < top_p < 1) — single seed warp!
+     * Sets certified threshold tau = z_seed + T * ln((1 - top_p) / min(V, 8192)) - 1e-3f.
+     * Stage 1C tracks exact pruned_mass_ub = sum_{UB(v) < tau} exp((UB(v) - z_seed) / T), and
+     * Stage 2B strictly certifies exact nucleus boundary invariance (falling back if violated). */
+    if (sp.top_k == 0u && sp.top_p > 0.0f && sp.top_p < 1.0f) {
+        if (warp != 0u) return;
+        if (!(sp.temperature > 0.0f)) {
+            if (lane == 0u) {
+                z_max_lb[t] = -FLT_MAX;
+                tau_out[t]  = -FLT_MAX;
+                fallback_flags[t] |= kFlagInvalidParams;
+            }
+            return;
+        }
+        const uint64_t packed = seed_max_u64[t];
+        if (packed == 0ull || packed == 0xFFFFFFFFFFFFFFFFull) {
+            if (lane == 0u) {
+                z_max_lb[t] = -FLT_MAX;
+                tau_out[t]  = -FLT_MAX;
+                fallback_flags[t] |= kFlagNonFiniteOrEmpty;
+            }
+            return;
+        }
+        const uint32_t seed_row = ~(uint32_t)(packed & 0xFFFFFFFFull);
+        if (seed_row >= w.V) {
+            if (lane == 0u) {
+                z_max_lb[t] = -FLT_MAX;
+                tau_out[t]  = -FLT_MAX;
+                fallback_flags[t] |= kFlagNonFiniteOrEmpty;
+            }
+            return;
+        }
+        const ActT* x_row = x + (uint64_t)t * w.H;
+        const float z_seed = exact_row_dot_dispatch<WeightViewT, ActT>(w, x_row, seed_row, lane) * output_multiplier;
+        if (lane == 0u) {
+            if (!isfinite(z_seed)) {
+                z_max_lb[t] = -FLT_MAX;
+                tau_out[t]  = -FLT_MAX;
+                fallback_flags[t] |= kFlagNonFiniteOrEmpty;
+            } else {
+                const float tail_mass = fmaxf(1.0f - sp.top_p, 1e-7f);
+                const float v_div     = (w.V < 8192u) ? (float)w.V : 8192.0f;
+                z_max_lb[t] = z_seed;
+                tau_out[t]  = z_seed + sp.temperature * logf(tail_mass / v_div) - 1e-3f;
             }
         }
         return;
@@ -1667,7 +1731,10 @@ __global__ void __launch_bounds__(256) k_q4_compact_survivors(
     uint32_t* __restrict__ cand_count,
     uint32_t T,
     uint32_t V,
-    uint32_t max_candidates)
+    uint32_t max_candidates,
+    const float* __restrict__ z_max_lb_in = nullptr,
+    const StochSampleParams* __restrict__ d_params = nullptr,
+    float* __restrict__ pruned_mass_ub = nullptr)
 {
     const uint32_t t = blockIdx.y;
     if (t >= T) return;
@@ -1677,8 +1744,22 @@ __global__ void __launch_bounds__(256) k_q4_compact_survivors(
     if (!isfinite(tau)) return;
 
     const uint32_t tid  = threadIdx.x;
+    const uint32_t warp = tid >> 5;
     const uint32_t lane = tid & 31u;
     const uint32_t lane_lt_mask = (1u << lane) - 1u;
+
+    bool  track_topp_mass = false;
+    float zlb_t           = 0.0f;
+    float inv_t_mass      = 0.0f;
+    if (d_params != nullptr && z_max_lb_in != nullptr && pruned_mass_ub != nullptr) {
+        const StochSampleParams sp = d_params[t];
+        if (sp.min_p == 0.0f && sp.top_k == 0u &&
+            sp.top_p > 0.0f && sp.top_p < 1.0f && sp.temperature > 0.0f) {
+            track_topp_mass = true;
+            zlb_t           = z_max_lb_in[t];
+            inv_t_mass      = fast_rcp_f32(sp.temperature);
+        }
+    }
 
     const float* row_ub = ub_logits + (uint64_t)t * V;
     int32_t*     dst    = cand_ids  + (uint64_t)t * max_candidates;
@@ -1704,6 +1785,7 @@ __global__ void __launch_bounds__(256) k_q4_compact_survivors(
     const uint32_t stride4 = gridDim.x * 256u;
     const uint32_t n_iters = (vec4 + stride4 - 1u) / stride4;
     const float4*  row_ub4 = reinterpret_cast<const float4*>(row_ub);
+    float local_pruned_mass = 0.0f;
 
     for (uint32_t it = 0u; it < n_iters; ++it) {
         const uint32_t vi = it * stride4 + blockIdx.x * 256u + tid;
@@ -1715,6 +1797,12 @@ __global__ void __launch_bounds__(256) k_q4_compact_survivors(
             m1 = (v4.y >= tau) || isnan(v4.y);
             m2 = (v4.z >= tau) || isnan(v4.z);
             m3 = (v4.w >= tau) || isnan(v4.w);
+            if (track_topp_mass) {
+                if (!m0) local_pruned_mass += __expf((v4.x - zlb_t) * inv_t_mass);
+                if (!m1) local_pruned_mass += __expf((v4.y - zlb_t) * inv_t_mass);
+                if (!m2) local_pruned_mass += __expf((v4.z - zlb_t) * inv_t_mass);
+                if (!m3) local_pruned_mass += __expf((v4.w - zlb_t) * inv_t_mass);
+            }
         }
         emit_warp(m0, (int32_t)(r0 + 0u));
         emit_warp(m1, (int32_t)(r0 + 1u));
@@ -1730,9 +1818,27 @@ __global__ void __launch_bounds__(256) k_q4_compact_survivors(
         if (r < V) {
             const float v = row_ub[r];
             m = (v >= tau) || isnan(v);
+            if (track_topp_mass && !m) {
+                local_pruned_mass += __expf((v - zlb_t) * inv_t_mass);
+            }
         }
         if (tid < 32u) {
             emit_warp(m, (int32_t)r);
+        }
+    }
+
+    if (track_topp_mass) {
+        local_pruned_mass = warp_sum(local_pruned_mass);
+        __shared__ float s_pm[8];
+        if (lane == 0u) s_pm[warp] = local_pruned_mass;
+        __syncthreads();
+        if (tid == 0u) {
+            float tot = 0.0f;
+            #pragma unroll
+            for (int w = 0; w < 8; ++w) tot += s_pm[w];
+            if (tot > 0.0f || !isfinite(tot)) {
+                atomicAdd(&pruned_mass_ub[t], tot);
+            }
         }
     }
 }
@@ -1803,6 +1909,7 @@ struct StochSamplerSmem {
     uint32_t any_nan;
     uint32_t ncand;
     uint32_t n_final;
+    uint32_t cert_failed;
     float    cand_v[kSamplerMaxCand];
     int32_t  cand_i[kSamplerMaxCand];
 };
@@ -1823,7 +1930,9 @@ __global__ void __launch_bounds__(kSamplerThreads) k_q4_sample_survivors(
     uint32_t mask_words,
     uint32_t T,
     uint32_t V,
-    uint32_t max_candidates)
+    uint32_t max_candidates,
+    const float* __restrict__ tau_in = nullptr,
+    const float* __restrict__ pruned_mass_ub_in = nullptr)
 {
     const uint32_t b = blockIdx.x;
     if (b >= T) return;
@@ -1852,9 +1961,10 @@ __global__ void __launch_bounds__(kSamplerThreads) k_q4_sample_survivors(
 
     __shared__ StochSamplerSmem smem;
     if (tid == 0u) {
-        smem.any_nan = 0u;
-        smem.ncand   = 0u;
-        smem.n_final = 0u;
+        smem.any_nan     = 0u;
+        smem.ncand       = 0u;
+        smem.n_final     = 0u;
+        smem.cert_failed = 0u;
     }
     __syncthreads();
 
@@ -2015,15 +2125,52 @@ __global__ void __launch_bounds__(kSamplerThreads) k_q4_sample_survivors(
                     acc += __expf((smem.cand_v[m] - max_logit) * inv_t);
                     if (acc >= target) { cut = m; break; }
                 }
+                const float acc_at_cut0 = acc;
                 const float thr_p = fminf(smem.cand_v[cut], max_logit);
                 while (cut + 1u < n_eff && smem.cand_v[cut + 1u] >= thr_p) {
                     ++cut;
                 }
                 n_fin = cut + 1u;
+
+                /* Exact 0-KL certificate for top_p-only (min_p == 0 && top_k == 0):
+                 * Prove that no pruned token (UB < tau) can enter or outrank the nucleus
+                 * AND that Z_pruned <= Z_pruned_ub cannot shift the cutoff past cut0! */
+                if (sp.min_p == 0.0f && sp.top_k == 0u) {
+                    bool cert_ok = false;
+                    if (tau_in != nullptr && pruned_mass_ub_in != nullptr) {
+                        const float tau_b  = tau_in[b];
+                        const float pm_raw = pruned_mass_ub_in[b];
+                        if (isfinite(tau_b) && isfinite(pm_raw) && pm_raw >= 0.0f) {
+                            if (pm_raw == 0.0f) {
+                                cert_ok = true;
+                            } else {
+                                const float z_pruned_ub =
+                                    pm_raw * __expf((z_max_lb[b] - max_logit) * inv_t) * 1.01f + 1e-7f;
+                                cert_ok = isfinite(z_pruned_ub) &&
+                                          (smem.cand_v[cut] >= tau_b) &&
+                                          (acc_at_cut0 >= sp.top_p * (Z + z_pruned_ub) * (1.0f + 1e-5f));
+                            }
+                        }
+                    }
+                    if (!cert_ok) {
+                        smem.cert_failed = 1u;
+                    }
+                }
             }
             smem.n_final = n_fin;
         }
         __syncthreads();
+
+        if (smem.cert_failed != 0u) {
+            if (tid == 0u) {
+                const uint32_t fb = fb0 | kFlagTopPCertFail;
+                ws_fallback_flags[b] = fb;
+                if (out_fallback_flags) out_fallback_flags[b] = fb;
+                if (out_cand_count)     out_cand_count[b]     = n_cand;
+                if (out_tokens)         out_tokens[b]         = 0;
+            }
+            return;
+        }
 
         const uint32_t n_fin = smem.n_final;
         for (uint32_t m = tid; m < n_fin; m += blockDim.x) {
@@ -2122,7 +2269,9 @@ __global__ void __launch_bounds__(256) k_q4_scatter_exact_logits(
     uint32_t T,
     uint32_t V,
     uint32_t max_candidates,
-    const StochSampleParams* __restrict__ d_params = nullptr)
+    const StochSampleParams* __restrict__ d_params = nullptr,
+    const float* __restrict__ tau_in = nullptr,
+    const float* __restrict__ pruned_mass_ub_in = nullptr)
 {
     const uint32_t t = blockIdx.x;
     if (t >= T) return;
@@ -2164,11 +2313,23 @@ __global__ void __launch_bounds__(256) k_q4_scatter_exact_logits(
     const uint32_t nan_m = __ballot_sync(0xffffffffu, saw_nan);
     __shared__ float    s_max[8];
     __shared__ uint32_t s_nan[8];
+    __shared__ float    s_cand_v[kSamplerMaxCand];
+    __shared__ uint32_t s_fb;
+    __shared__ float    s_mx;
     if (lane == 0u) {
         s_max[warp] = local_max;
         s_nan[warp] = (nan_m != 0u) ? 1u : 0u;
     }
     __syncthreads();
+
+    bool need_topp_cert = false;
+    StochSampleParams sp_t{};
+    if (d_params != nullptr) {
+        sp_t = d_params[t];
+        need_topp_cert = (sp_t.min_p == 0.0f && sp_t.top_k == 0u &&
+                          sp_t.top_p > 0.0f && sp_t.top_p < 1.0f &&
+                          sp_t.temperature > 0.0f);
+    }
 
     if (tid == 0u) {
         float mx = -FLT_MAX;
@@ -2182,12 +2343,94 @@ __global__ void __launch_bounds__(256) k_q4_scatter_exact_logits(
         if (an != 0u || !isfinite(mx) || (mx + 1e-3f < z_max_lb[t])) {
             fb = kFlagNonFiniteOrEmpty;
         } else if (d_params != nullptr) {
-            const StochSampleParams sp = d_params[t];
-            if (sp.min_p == 0.0f && sp.top_k >= 1u) {
-                const uint32_t k_need = (sp.top_k < V) ? sp.top_k : V;
+            if (sp_t.min_p == 0.0f && sp_t.top_k >= 1u) {
+                const uint32_t k_need = (sp_t.top_k < V) ? sp_t.top_k : V;
                 if (n_cand < k_need) fb = kFlagNonFiniteOrEmpty;
+            } else if (need_topp_cert && n_cand > kSamplerMaxCand) {
+                fb = kFlagSamplerOverflow;
             }
         }
+        s_fb = fb;
+        s_mx = mx;
+    }
+    __syncthreads();
+
+    /* Exact 0-KL top_p-only certificate (Mode B: dense logits scatter):
+     * Sorts surviving logits in SMEM and certifies both (1) nucleus cutoff >= tau
+     * and (2) Z_pruned <= Z_pruned_ub cannot shift the nucleus cutoff! */
+    if (need_topp_cert && s_fb == kFlagNone) {
+        uint32_t np2 = 1u;
+        while (np2 < n_cand) np2 <<= 1;
+        for (uint32_t idx = tid; idx < np2; idx += 256u) {
+            s_cand_v[idx] = (idx < n_cand) ? val_row[idx] : -FLT_MAX;
+        }
+        __syncthreads();
+
+        #pragma unroll 1
+        for (uint32_t k = 2u; k <= np2; k <<= 1) {
+            #pragma unroll 1
+            for (uint32_t j = k >> 1; j > 0u; j >>= 1) {
+                #pragma unroll 1
+                for (uint32_t idx = tid; idx < np2; idx += 256u) {
+                    const uint32_t ixj = idx ^ j;
+                    if (ixj > idx) {
+                        const bool  asc = ((idx & k) == 0u);
+                        const float va  = s_cand_v[idx];
+                        const float vb  = s_cand_v[ixj];
+                        if (asc ? (vb > va) : (vb < va)) {
+                            s_cand_v[idx] = vb;
+                            s_cand_v[ixj] = va;
+                        }
+                    }
+                }
+                __syncthreads();
+            }
+        }
+
+        if (tid == 0u) {
+            bool cert_ok = false;
+            if (tau_in != nullptr && pruned_mass_ub_in != nullptr) {
+                const float tau_b  = tau_in[t];
+                const float pm_raw = pruned_mass_ub_in[t];
+                if (isfinite(tau_b) && isfinite(pm_raw) && pm_raw >= 0.0f) {
+                    if (pm_raw == 0.0f) {
+                        cert_ok = true;
+                    } else {
+                        const float mx    = s_mx;
+                        const float inv_t = fast_rcp_f32(sp_t.temperature);
+                        float Z = 0.0f;
+                        for (uint32_t m = 0u; m < n_cand; ++m) {
+                            Z += __expf((s_cand_v[m] - mx) * inv_t);
+                        }
+                        const float target = sp_t.top_p * Z;
+                        float acc = 0.0f;
+                        uint32_t cut = n_cand - 1u;
+                        for (uint32_t m = 0u; m < n_cand; ++m) {
+                            acc += __expf((s_cand_v[m] - mx) * inv_t);
+                            if (acc >= target) { cut = m; break; }
+                        }
+                        const float acc_at_cut0 = acc;
+                        const float thr_p = fminf(s_cand_v[cut], mx);
+                        while (cut + 1u < n_cand && s_cand_v[cut + 1u] >= thr_p) {
+                            ++cut;
+                        }
+                        const float z_pruned_ub =
+                            pm_raw * __expf((z_max_lb[t] - mx) * inv_t) * 1.01f + 1e-7f;
+                        cert_ok = isfinite(z_pruned_ub) &&
+                                  (s_cand_v[cut] >= tau_b) &&
+                                  (acc_at_cut0 >= sp_t.top_p * (Z + z_pruned_ub) * (1.0f + 1e-5f));
+                    }
+                }
+            }
+            if (!cert_ok) {
+                s_fb = kFlagTopPCertFail;
+            }
+        }
+        __syncthreads();
+    }
+
+    if (tid == 0u) {
+        const uint32_t fb = s_fb;
         ws_fallback_flags[t] = fb;
         if (out_fallback_flags) out_fallback_flags[t] = fb;
         if (out_cand_count)     out_cand_count[t]     = n_cand;
@@ -2288,7 +2531,7 @@ inline cudaError_t launch_exact_stoch_screen_core(
     detail::k_q4_prep_x<ActT><<<T, 256, 0, stream>>>(
         x, reinterpret_cast<const uint32_t*>(q4.d_max_w_l2),
         ws.x_fp16, ws.x_scale, ws.x_blk64_sum, ws.x_l2_eff, ws.x_eps_add,
-        ws.seed_max_u64, ws.cand_count, ws.fallback_flags,
+        ws.seed_max_u64, ws.cand_count, ws.fallback_flags, ws.pruned_mass_ub,
         T, q4.H, output_multiplier);
     cudaError_t err = cudaGetLastError();
     if (err != cudaSuccess) return err;
@@ -2355,13 +2598,16 @@ inline cudaError_t launch_exact_stoch_screen_core(
     err = cudaGetLastError();
     if (err != cudaSuccess) return err;
 
-    /* Stage 1C: L2-Hot Vectorized Certified Survivor Compaction */
+    /* Stage 1C: L2-Hot Vectorized Certified Survivor Compaction (+ exact pruned mass for top_p-only) */
     const uint32_t compact_max_x = (T <= 4u) ? 48u : ((T <= 16u) ? 24u : 12u);
     const uint32_t compact_need  = ((q4.V >> 2) + 255u) / 256u;
     const uint32_t compact_x     = (compact_need < compact_max_x) ? ((compact_need > 0u) ? compact_need : 1u) : compact_max_x;
     detail::k_q4_compact_survivors<><<<dim3(compact_x, T), 256, 0, stream>>>(
         ws.ub_logits, ws.tau, ws.fallback_flags, ws.cand_ids, ws.cand_count,
-        T, q4.V, ws.max_candidates);
+        T, q4.V, ws.max_candidates,
+        allow_topk_no_minp ? ws.z_max_lb : nullptr,
+        allow_topk_no_minp ? d_params : nullptr,
+        allow_topk_no_minp ? ws.pruned_mass_ub : nullptr);
     err = cudaGetLastError();
     if (err != cudaSuccess) return err;
 
@@ -2397,7 +2643,9 @@ inline cudaError_t launch_lm_head_exact_stoch_sample(
         ws.cand_ids, ws.cand_logits, ws.cand_count, ws.z_max_lb, d_params,
         ws.fallback_flags, out.token_id, out.fallback_flags, out.cand_count,
         out.d_seen_masks, out.d_slot_ids, out.mask_words,
-        T, q4.V, ws.max_candidates);
+        T, q4.V, ws.max_candidates,
+        allow_topk_no_minp ? ws.tau : nullptr,
+        allow_topk_no_minp ? ws.pruned_mass_ub : nullptr);
     return cudaGetLastError();
 }
 
@@ -2434,7 +2682,9 @@ inline cudaError_t launch_lm_head_exact_stoch_logits(
         ws.cand_ids, ws.cand_logits, ws.cand_count, ws.z_max_lb,
         ws.fallback_flags, out_fallback_flags, out_cand_count,
         d_logits_out, T, q4.V, ws.max_candidates,
-        allow_topk_no_minp ? d_params : nullptr);
+        allow_topk_no_minp ? d_params : nullptr,
+        allow_topk_no_minp ? ws.tau : nullptr,
+        allow_topk_no_minp ? ws.pruned_mass_ub : nullptr);
     return cudaGetLastError();
 }
 

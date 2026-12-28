@@ -36,13 +36,12 @@ static bool ckpt_nminus1_chat_enabled() {
 }
 
 /* Minimum total prompt length for chat N-1 immediate-replay checkpointing.
- * Matches raw completions (1024u) so short chat prompts (~100-512t: single-turn
- * decode and C1..C8 concurrency) avoid extra prefill splits, snapshot copies,
- * and 1-token tail launches while keeping 100% of >= 1024t chat replay fast. */
+ * Default 192u covers short(256) warm replay while keeping single-turn tiny prompts
+ * (< 192t) free of extra prefill splits and 1-token tail launches. */
 static uint32_t ckpt_nminus1_chat_min_tokens() {
     static uint32_t cached = 0u;
     if (cached == 0u) {
-        uint32_t v_out = 1024u;
+        uint32_t v_out = 192u;
         if (const char* v = getenv("SPARKLES_CKPT_NMINUS1_CHAT_MIN_TOKENS")) {
             if (*v) {
                 unsigned long parsed = strtoul(v, nullptr, 10);
@@ -52,6 +51,79 @@ static uint32_t ckpt_nminus1_chat_min_tokens() {
         cached = v_out;
     }
     return cached;
+}
+
+static uint32_t parse_concurrent_prefill_quantum_env(uint32_t default_val) {
+    const uint32_t fallback = std::max(16u, default_val);
+    const char* v = getenv("SPARKLES_CONCURRENT_PREFILL_QUANTUM");
+    if (!v || !*v) return fallback;
+    while (*v == ' ' || *v == '\t') ++v;
+    if (*v == '\0' || *v == '-') return fallback;
+    errno = 0;
+    char* end = nullptr;
+    unsigned long long parsed = strtoull(v, &end, 10);
+    if (end == v || errno == ERANGE) return fallback;
+    while (*end == ' ' || *end == '\t') ++end;
+    if (*end != '\0') return fallback;
+    if (parsed < 16ull) return 16u;
+    if (parsed > (unsigned long long)std::numeric_limits<uint32_t>::max()) {
+        return std::numeric_limits<uint32_t>::max();
+    }
+    return (uint32_t)parsed;
+}
+
+static uint64_t read_proc_meminfo_field_bytes(const char* field_prefix) {
+    FILE* f = fopen("/proc/meminfo", "r");
+    if (!f) return 0ull;
+    const size_t plen = strlen(field_prefix);
+    char line[256];
+    uint64_t bytes = 0ull;
+    while (fgets(line, sizeof(line), f)) {
+        if (strncmp(line, field_prefix, plen) == 0) {
+            const char* p = line + plen;
+            while (*p == ' ' || *p == '\t') ++p;
+            unsigned long long kb = strtoull(p, nullptr, 10);
+            bytes = (uint64_t)kb * 1024ull;
+            break;
+        }
+    }
+    fclose(f);
+    return bytes;
+}
+
+static uint64_t read_mem_available_bytes() {
+    return read_proc_meminfo_field_bytes("MemAvailable:");
+}
+
+static uint64_t read_mem_total_bytes() {
+    return read_proc_meminfo_field_bytes("MemTotal:");
+}
+
+static uint64_t resolve_uma_evict_min_free_bytes(double cfg_gib) {
+    double gib = cfg_gib;
+    if (gib < 0.0) {
+        if (const char* v = getenv("SPARKLES_UMA_EVICT_MIN_FREE_GIB")) {
+            if (*v) {
+                char* end = nullptr;
+                const double parsed = strtod(v, &end);
+                if (end != v && parsed >= 0.0) {
+                    gib = parsed;
+                }
+            }
+        }
+    }
+    if (gib < 0.0) {
+        const uint64_t total_b = read_mem_total_bytes();
+        /* Default 20 GiB watermark on large UMA hosts (>= 64 GiB, e.g. 120 GiB GB10);
+         * disabled on small hosts unless explicitly configured. */
+        gib = (total_b >= (64ull << 30)) ? 20.0 : 0.0;
+    }
+    if (gib <= 0.0) return 0ull;
+    const double bytes_d = gib * (double)(1024ull * 1024ull * 1024ull);
+    if (bytes_d >= (double)std::numeric_limits<uint64_t>::max()) {
+        return std::numeric_limits<uint64_t>::max();
+    }
+    return (uint64_t)bytes_d;
 }
 
 static uint32_t parse_srpt_fifo_band_env() {
@@ -206,37 +278,52 @@ enum class SlotState {
     DECODING
 };
 
-/* Paged KV Physical Block Pool with refcounting & LRU eviction callback */
+/* Paged KV Physical Block Pool with refcounting, min-heap lowest-page-ID-first
+ * allocation, exact high_water() tracking, & LRU eviction callback.
+ * Min-heap allocation compacts live pages downward so trailing VMM chunks can be
+ * physically unmapped via VmmSlab::trim_above() once long-context requests finish. */
 struct KvPagePool {
     uint32_t              total_pages = 0u;
     uint32_t              used_pages  = 0u;
+    uint32_t              high_water_ = 0u;
     std::vector<uint32_t> ref_count;
-    std::vector<int32_t>  free_list;
+    std::vector<int32_t>  free_heap; /* Min-heap (std::greater<int32_t>) */
 
     void init(uint32_t n_pages) {
         total_pages = n_pages;
         used_pages  = 0u;
+        high_water_ = 0u;
         ref_count.assign(n_pages, 0u);
-        free_list.resize(n_pages);
+        free_heap.resize(n_pages);
+        /* Sorted ascending [0, 1, ..., n_pages-1] is already a valid min-heap! */
         for (uint32_t i = 0u; i < n_pages; ++i) {
-            free_list[i] = (int32_t)(n_pages - 1u - i);
+            free_heap[i] = (int32_t)i;
         }
     }
 
     int32_t alloc_one(const std::function<bool()>& evict_fn) {
-        while (free_list.empty()) {
+        while (free_heap.empty()) {
             if (!evict_fn || !evict_fn()) return -1;
         }
-        int32_t p = free_list.back();
-        free_list.pop_back();
+        std::pop_heap(free_heap.begin(), free_heap.end(), std::greater<int32_t>{});
+        const int32_t p = free_heap.back();
+        free_heap.pop_back();
         ref_count[(size_t)p] = 1u;
         ++used_pages;
+        if ((uint32_t)p + 1u > high_water_) {
+            high_water_ = (uint32_t)p + 1u;
+        }
         return p;
     }
 
     void retain(int32_t p) {
         if (p < 0 || (uint32_t)p >= total_pages) return;
-        if (ref_count[(size_t)p] == 0u) ++used_pages;
+        if (ref_count[(size_t)p] == 0u) {
+            ++used_pages;
+            if ((uint32_t)p + 1u > high_water_) {
+                high_water_ = (uint32_t)p + 1u;
+            }
+        }
         ++ref_count[(size_t)p];
     }
 
@@ -245,7 +332,11 @@ struct KvPagePool {
         if (ref_count[(size_t)p] == 0u) return;
         if (--ref_count[(size_t)p] == 0u) {
             --used_pages;
-            free_list.push_back(p);
+            free_heap.push_back(p);
+            std::push_heap(free_heap.begin(), free_heap.end(), std::greater<int32_t>{});
+            while (high_water_ > 0u && ref_count[(size_t)(high_water_ - 1u)] == 0u) {
+                --high_water_;
+            }
         }
     }
 
@@ -253,6 +344,9 @@ struct KvPagePool {
         if (p < 0 || (uint32_t)p >= total_pages) return 0u;
         return ref_count[(size_t)p];
     }
+
+    uint32_t high_water() const { return high_water_; }
+    uint32_t highest_allocated_page_plus_one() const { return high_water_; }
 };
 
 struct CheckpointEntry {
@@ -963,8 +1057,15 @@ struct SparklesScheduler::Impl {
     std::map<std::tuple<int32_t, int32_t, int32_t>, std::unique_ptr<RadixNode>> steered_radix_roots;
     std::vector<std::shared_ptr<CheckpointEntry>> checkpoints;
     std::vector<BackendSnapshot> free_snapshots;
+    uint32_t        allocated_snapshots = 0u;
     uint64_t        lru_tick = 1ull;
     uint64_t        next_ckpt_id = 1ull;
+
+    /* UMA-pressure eviction & idle VMM trim state */
+    uint32_t        concurrent_prefill_q = 1024u;
+    uint64_t        uma_evict_min_free_bytes = 0ull;
+    double          last_uma_check_ts = 0.0;
+    uint32_t        peak_high_water_since_trim = 0u;
 
     /* Model-agnostic disk-persisted prefix/KV cache (--kv-disk-dir) */
     KvDiskStore       disk_store;
@@ -1020,6 +1121,8 @@ struct SparklesScheduler::Impl {
         page_tokens       = (caps.kv_page_tokens > 0u) ? caps.kv_page_tokens : 16u;
         max_pages_per_seq = caps.max_pages_per_seq;
         srpt_fifo_band    = parse_srpt_fifo_band_env();
+        concurrent_prefill_q     = parse_concurrent_prefill_quantum_env(cfg.concurrent_prefill_quantum);
+        uma_evict_min_free_bytes = resolve_uma_evict_min_free_bytes(cfg.uma_evict_min_free_gib);
         slots.resize(max_batch);
         slot_has_active_mask.assign(max_batch, 0u);
         for (uint32_t s = 0u; s < max_batch; ++s) {
@@ -1028,13 +1131,8 @@ struct SparklesScheduler::Impl {
         }
         if (paged_kv) {
             page_pool.init(caps.kv_pool_pages);
-            if (caps.uses_state_snapshots) {
-                for (uint32_t i = 0u; i < cfg.max_prefix_checkpoints; ++i) {
-                    BackendSnapshot snap = backend->alloc_snapshot();
-                    if (!snap) break;
-                    free_snapshots.push_back(snap);
-                }
-            }
+            /* Lazy prefix snapshot allocation: allocate snapshots on first save_prefix_checkpoint()
+             * (up to cfg.max_prefix_checkpoints) instead of eagerly at boot! */
             if (!cfg.kv_disk_dir.empty()) {
                 const uint64_t fp = backend->snapshot_fingerprint();
                 if (fp != 0ull) {
@@ -1064,12 +1162,110 @@ struct SparklesScheduler::Impl {
     ~Impl() {
         flush_to_disk_on_shutdown();
         clear_all_caches_unlocked();
-        if (caps.uses_state_snapshots) {
-            for (BackendSnapshot snap : free_snapshots) {
-                backend->free_snapshot(snap);
+        free_unused_snapshots();
+    }
+
+    /* Lazily acquire a reusable or freshly allocated backend state snapshot up to
+     * cfg.max_prefix_checkpoints (evicting a cached checkpoint if the cap is reached). */
+    BackendSnapshot acquire_snapshot(uint64_t exclude_ckpt_id, bool allow_disk_spill = true) {
+        if (!caps.uses_state_snapshots || cfg.max_prefix_checkpoints == 0u) return nullptr;
+        if (!free_snapshots.empty()) {
+            BackendSnapshot snap = free_snapshots.back();
+            free_snapshots.pop_back();
+            return snap;
+        }
+        if (allocated_snapshots < cfg.max_prefix_checkpoints) {
+            BackendSnapshot snap = backend->alloc_snapshot();
+            if (snap) {
+                ++allocated_snapshots;
+                return snap;
             }
         }
+        if (!evict_one_checkpoint(exclude_ckpt_id, allow_disk_spill)) return nullptr;
+        if (free_snapshots.empty()) return nullptr;
+        BackendSnapshot snap = free_snapshots.back();
+        free_snapshots.pop_back();
+        return snap;
+    }
+
+    bool free_unused_snapshots() {
+        if (!caps.uses_state_snapshots || free_snapshots.empty()) return false;
+        for (BackendSnapshot snap : free_snapshots) {
+            backend->free_snapshot(snap);
+            if (allocated_snapshots > 0u) --allocated_snapshots;
+        }
         free_snapshots.clear();
+        return true;
+    }
+
+    void invoke_vmm_trim() {
+        if (!paged_kv) return;
+        const uint32_t hw = page_pool.high_water();
+        (void)backend->trim_kv_vmm(hw);
+        peak_high_water_since_trim = hw;
+        std::lock_guard<std::mutex> lk(stats_mu);
+        stats.vmm_trim_calls += 1ull;
+    }
+
+    /* Rate-limited (>= 250 ms) Linux UMA memory pressure check + idle VMM trim.
+     * Under UMA pressure (MemAvailable < watermark), evicts idle warm slots & LRU
+     * prefix checkpoints, releases unused snapshot buffers, and trims trailing KV VMM. */
+    void maybe_reclaim_uma_and_trim(int32_t exclude_slot = -1, bool check_idle_trim = false) {
+        if (!paged_kv) return;
+        const uint32_t cur_hw = page_pool.high_water();
+        if (cur_hw > peak_high_water_since_trim) {
+            peak_high_water_since_trim = cur_hw;
+        }
+
+        bool trimmed_now = false;
+        if (uma_evict_min_free_bytes > 0ull) {
+            const double now = mono_sec();
+            if (last_uma_check_ts == 0.0 || (now - last_uma_check_ts) >= 0.25) {
+                last_uma_check_ts = now;
+                uint64_t avail = read_mem_available_bytes();
+                if (avail > 0ull && avail < uma_evict_min_free_bytes) {
+                    uint64_t evict_cnt = 0ull;
+                    const size_t max_rounds = (size_t)max_batch + (size_t)cfg.max_prefix_checkpoints + 2u;
+                    for (size_t round = 0u; round < max_rounds && avail > 0ull && avail < uma_evict_min_free_bytes; ++round) {
+                        bool reclaimed = false;
+                        if (evict_one_idle_slot(exclude_slot)) {
+                            ++evict_cnt;
+                            reclaimed = true;
+                        }
+                        if (evict_one_checkpoint(0ull, /*allow_disk_spill=*/true)) {
+                            ++evict_cnt;
+                            reclaimed = true;
+                        }
+                        if (free_unused_snapshots()) {
+                            reclaimed = true;
+                        }
+                        if (!reclaimed) break;
+                        invoke_vmm_trim();
+                        trimmed_now = true;
+                        avail = read_mem_available_bytes();
+                    }
+                    if (evict_cnt > 0ull) {
+                        std::lock_guard<std::mutex> lk(stats_mu);
+                        stats.uma_evictions += evict_cnt;
+                    }
+                }
+            }
+        }
+
+        if (check_idle_trim && !trimmed_now) {
+            bool any_active = false;
+            for (const Slot& sl : slots) {
+                if (sl.state == SlotState::PREFILLING || sl.state == SlotState::DECODING) {
+                    any_active = true;
+                    break;
+                }
+            }
+            const uint32_t hw_now = page_pool.high_water();
+            if (!any_active && cfg.idle_vmm_trim_drop_pages > 0u &&
+                peak_high_water_since_trim >= hw_now + cfg.idle_vmm_trim_drop_pages) {
+                invoke_vmm_trim();
+            }
+        }
     }
 
     void notify_handle_wakeup(EventWakeup* w, EventWakeup** deferred_wake) {
@@ -1523,6 +1719,9 @@ struct SparklesScheduler::Impl {
         if (!paged_kv) return true;
         const uint32_t need_pages = (needed_tokens + page_tokens - 1u) / page_tokens;
         if (need_pages > max_pages_per_seq) return false;
+        if (need_pages > sl.pages.size() + 64u) {
+            maybe_reclaim_uma_and_trim((int32_t)sl.slot_id, /*check_idle_trim=*/false);
+        }
 
         auto evict_cb = [&]() -> bool { return evict_for_kv_page((int32_t)sl.slot_id); };
 
@@ -1563,6 +1762,9 @@ struct SparklesScheduler::Impl {
             if (p < 0) return false;
             sl.pages.push_back(p);
             sl.page_table_dirty = true;
+        }
+        if (page_pool.high_water() > peak_high_water_since_trim) {
+            peak_high_water_since_trim = page_pool.high_water();
         }
         return true;
     }
@@ -1633,12 +1835,8 @@ struct SparklesScheduler::Impl {
 
         BackendSnapshot dst_snap = nullptr;
         if (caps.uses_state_snapshots) {
-            if (free_snapshots.empty()) {
-                if (!evict_one_checkpoint(exclude_ckpt_id, true)) return nullptr;
-                if (free_snapshots.empty()) return nullptr;
-            }
-            dst_snap = free_snapshots.back();
-            free_snapshots.pop_back();
+            dst_snap = acquire_snapshot(exclude_ckpt_id, /*allow_disk_spill=*/true);
+            if (!dst_snap) return nullptr;
         } else if (checkpoints.size() >= cfg.max_prefix_checkpoints) {
             if (!evict_one_checkpoint(exclude_ckpt_id, true)) return nullptr;
         }
@@ -1718,15 +1916,11 @@ struct SparklesScheduler::Impl {
             }
         }
 
-        /* Acquire a Hybrid Snapshot slot (evicting via 2Q policy if pool full, never evicting exclude_ckpt_id!) */
+        /* Lazily acquire a Hybrid Snapshot slot (evicting via 2Q policy if pool full, never evicting exclude_ckpt_id!) */
         BackendSnapshot snap = nullptr;
         if (caps.uses_state_snapshots) {
-            if (free_snapshots.empty()) {
-                if (!evict_one_checkpoint(exclude_ckpt_id)) return 0ull;
-                if (free_snapshots.empty()) return 0ull;
-            }
-            snap = free_snapshots.back();
-            free_snapshots.pop_back();
+            snap = acquire_snapshot(exclude_ckpt_id, /*allow_disk_spill=*/true);
+            if (!snap) return 0ull;
 
             if (!backend->save_snapshot(sl.slot_id, snap)) {
                 backend->sync_stream();
@@ -2354,6 +2548,7 @@ struct SparklesScheduler::Impl {
             }
         }
         deferred_ckpt_slots.clear();
+        maybe_reclaim_uma_and_trim(-1, /*check_idle_trim=*/true);
     }
 
     void finish_slot_request(Slot& sl, const char* finish_reason, bool keep_warm_idle,
@@ -2445,6 +2640,9 @@ struct SparklesScheduler::Impl {
         } else {
             clear_slot(sl);
         }
+        if (!defer_checkpoint) {
+            maybe_reclaim_uma_and_trim(-1, /*check_idle_trim=*/true);
+        }
     }
 
     void plan_slot_prefill_chunk(const Slot& sl, uint32_t max_chunk,
@@ -2478,17 +2676,19 @@ struct SparklesScheduler::Impl {
                     save_ckpt_type = 2u;
                 }
             }
-            /* 3. Prompt-end replay checkpoint (raw completions & chat completions, never mid-image):
-             *   - Long raw prompts (>= 1024 tokens): exact N-1 checkpoint with NO +48u cliff after
+            /* 3. Prompt-end replay checkpoint (raw completions & single-/multi-turn chat, never mid-image):
+             *   - Long raw completions (>= 1024 tokens): exact N-1 checkpoint with NO +48u cliff after
              *     periodic/chunk boundaries (fires whenever pre_tail > ar.prefill_offset, e.g.
              *     8,225 -> 8,224) so immediate replay re-prefills 1 token instead of 33..48 tokens.
-             *   - Short raw prompts (128..1023 tokens): 16-aligned pre-tail keeping both sides
-             *     >= 48 tokens on the Tensor-Core prefill path (preserves BF16/disk-store parity).
-             *   - Chat prompts (non-empty turn_checkpoints, N >= 64, SPARKLES_CKPT_NMINUS1_CHAT=1):
-             *     exact N-1 checkpoint after all turn anchors & periodic boundaries in this chunk
-             *     (saved in 2Q Tier-0 probation until reused so shared system prefixes stay pinned!). */
+             *   - Short raw completions (128..1023 tokens, turn_checkpoints & rendered_bytes both empty):
+             *     16-aligned pre-tail keeping both sides >= 48 tokens on the Tensor-Core prefill path
+             *     (preserves FP8 sparse / BF16 GDN / disk-store parity).
+             *   - Single-turn & multi-turn chat prompts (non-empty turn_checkpoints OR rendered_bytes,
+             *     N >= ckpt_nminus1_chat_min_tokens() = 192, SPARKLES_CKPT_NMINUS1_CHAT=1):
+             *     exact N-1 checkpoint so short(256) 1-message and multi-turn chat warm replay
+             *     re-prefill 1 token instead of 256 while tiny chat prompts (< 192t) stay unsplit. */
             if (save_ckpt_type == 0u) {
-                const bool is_raw = ar.spec.turn_checkpoints.empty();
+                const bool is_raw = ar.spec.turn_checkpoints.empty() && ar.spec.rendered_bytes.empty();
                 if (is_raw && total_len >= 128u) {
                     const bool exact_nminus1 = (total_len >= 1024u);
                     uint32_t pre_tail = exact_nminus1
@@ -2503,7 +2703,8 @@ struct SparklesScheduler::Impl {
                         chunk = pre_tail - ar.prefill_offset;
                         save_ckpt_type = 3u;
                     }
-                } else if (!is_raw && ckpt_nminus1_chat_enabled() && total_len >= ckpt_nminus1_chat_min_tokens()) {
+                } else if (!is_raw && ckpt_nminus1_chat_enabled() &&
+                           total_len >= ckpt_nminus1_chat_min_tokens()) {
                     uint32_t pre_tail = total_len - 1u;
                     if (!ar.images.empty()) {
                         pre_tail = snap_pos_past_image(ar.images, pre_tail);
@@ -2663,20 +2864,22 @@ struct SparklesScheduler::Impl {
         }
     }
 
-    /* Adaptive Two-Tier Prefill Quantum (Full TC Chunk vs Small Interactive Suffix):
-     * - solo (active_decodes == 0): full-throughput TC prefill chunk (solo_prefill_quantum, e.g. 4096)
-     * - mixed with substantial backlog (>= 1024 rem): sustain full TC prefill chunks up to 4096
-     *   (capped by solo_q and engine prefill_chunk_cap, ~0.5-0.8 s per chunk) — eliminating the
-     *   old <8K -> 256 cliff that chopped 8K tails into 32 tiny waves!
-     * - mixed with tiny suffix (< 1024 rem): low-latency mixed_prefill_quantum (default 256 <= 512)
+    /* Adaptive Two-Tier Prefill Quantum (Solo TC Chunk vs Concurrent Prefill Chunk):
+     * - solo (active_decodes == 0): full-throughput TC prefill chunk (solo_prefill_quantum, e.g. 8192)
+     * - mixed with substantial backlog (>= 1024 rem): bounded concurrent_prefill_quantum (default 4096,
+     *   overridable via --concurrent-prefill-quantum, SPARKLES_CONCURRENT_PREFILL_QUANTUM, or explicit
+     *   --mixed-prefill-quantum) so throughput-oriented concurrent workloads avoid wall-time regression
+     *   while latency-sensitive deployments can tune down (e.g. 1024) to bound active-decoder ITL p99.
+     * - mixed with tiny suffix (< 1024 rem): low-latency mixed_prefill_quantum (default 256)
      *   piggybacked directly with active decoders. */
     uint32_t compute_prefill_budget(uint32_t active_decodes, uint64_t total_prefill_rem) const {
-        const uint32_t mixed_q = std::max(cfg.mixed_prefill_quantum, 16u);
-        const uint32_t solo_q  = std::max(cfg.solo_prefill_quantum, mixed_q);
+        const uint32_t mixed_q      = std::max(cfg.mixed_prefill_quantum, 16u);
+        const uint32_t concurrent_q = std::max(concurrent_prefill_q, 16u);
+        const uint32_t solo_q       = std::max(cfg.solo_prefill_quantum, mixed_q);
         uint32_t raw_budget = solo_q;
         if (active_decodes > 0u) {
             if (total_prefill_rem >= 1024ull) {
-                raw_budget = std::min(solo_q, std::max(mixed_q, 4096u));
+                raw_budget = std::min(solo_q, std::max(mixed_q, concurrent_q));
             } else {
                 raw_budget = std::min(solo_q, mixed_q);
             }
@@ -3055,8 +3258,11 @@ struct SparklesScheduler::Impl {
 
         /* Pass 1: Assign bounded progress slice to starved slots (leaving room for short turns in same wave),
          * then pack non-starved slots greedily in strict SRPT order up to budget & max_wave_seqs.
-         * Partial (non-finishing) slices align to 32-token GDN WY chunks / 16-token KV pages when possible
-         * so tiny <32-token partial slivers never fragment WY chunks or KV pages. */
+         * Account for checkpoint boundary snaps upfront via plan_slot_prefill_chunk(): only redistribute
+         * unused snap budget to later slots when the snapped slice underfills <50% of the wave budget so
+         * an already TC-saturated leader (>= budget/2) is never HoL-delayed by speculative chunks of later
+         * long streams (which hurt Staggered C4 intermediate TTFT by +104..184 ms with zero wall gain). */
+        std::vector<bool> hit_ckpt(K, false);
         for (size_t i = 0u; i < K && rem_budget > 0u && active_in_wave < max_wave_seqs; ++i) {
             const uint32_t cap_i = is_starved[i] ? std::min(rem[i], starve_cap) : rem[i];
             uint32_t take = std::min(cap_i, rem_budget);
@@ -3064,16 +3270,22 @@ struct SparklesScheduler::Impl {
                 take &= ~31u;
             }
             if (take > 0u) {
-                alloc[i] = take;
-                rem_budget -= take;
-                ++active_in_wave;
+                uint32_t planned = 0u, ckpt_t = 0u, ckpt_idx = 0u;
+                plan_slot_prefill_chunk(slots[cand_slots[i]], take, planned, ckpt_t, ckpt_idx);
+                if (planned > 0u) {
+                    alloc[i]    = planned;
+                    hit_ckpt[i] = (ckpt_t != 0u);
+                    const uint32_t charge = (ckpt_t != 0u && planned >= (budget >> 1)) ? take : planned;
+                    rem_budget -= charge;
+                    ++active_in_wave;
+                }
             }
         }
-        /* Pass 2: If leftover budget remains (e.g. all short turns fit), top up starved slots so 100% of
-         * GPU prefill budget is utilized without wasting FLOPs. */
+        /* Pass 2: If leftover budget remains (e.g. all short turns fit), top up starved slots that
+         * did not snap to a checkpoint boundary so 100% of GPU prefill budget is utilized. */
         if (rem_budget > 0u) {
             for (size_t i = 0u; i < K && rem_budget > 0u; ++i) {
-                if (alloc[i] == 0u) continue;
+                if (alloc[i] == 0u || hit_ckpt[i]) continue;
                 const uint32_t avail = rem[i] - alloc[i];
                 if (avail == 0u) continue;
                 uint32_t extra = std::min(avail, rem_budget);
@@ -3081,8 +3293,13 @@ struct SparklesScheduler::Impl {
                     extra &= ~31u;
                 }
                 if (extra > 0u) {
-                    alloc[i] += extra;
-                    rem_budget -= extra;
+                    uint32_t planned = 0u, ckpt_t = 0u, ckpt_idx = 0u;
+                    plan_slot_prefill_chunk(slots[cand_slots[i]], alloc[i] + extra, planned, ckpt_t, ckpt_idx);
+                    if (planned > alloc[i]) {
+                        rem_budget -= (planned - alloc[i]);
+                        alloc[i]    = planned;
+                        if (ckpt_t != 0u) hit_ckpt[i] = true;
+                    }
                 }
             }
         }
@@ -3263,6 +3480,7 @@ struct SparklesScheduler::Impl {
         }
 
         std::vector<uint32_t> alloc(K, 0u);
+        std::vector<bool>     hit_ckpt(K, false);
         uint32_t rem_budget = budget;
         uint32_t active_in_wave = 0u;
         const uint32_t raw_starve_cap = std::max<uint32_t>(16u, budget / 4u);
@@ -3275,14 +3493,20 @@ struct SparklesScheduler::Impl {
                 take &= ~31u;
             }
             if (take > 0u) {
-                alloc[i] = take;
-                rem_budget -= take;
-                ++active_in_wave;
+                uint32_t planned = 0u, ckpt_t = 0u, ckpt_idx = 0u;
+                plan_slot_prefill_chunk(slots[prefill_cands[i]], take, planned, ckpt_t, ckpt_idx);
+                if (planned > 0u) {
+                    alloc[i]    = planned;
+                    hit_ckpt[i] = (ckpt_t != 0u);
+                    const uint32_t charge = (ckpt_t != 0u && planned >= (budget >> 1)) ? take : planned;
+                    rem_budget -= charge;
+                    ++active_in_wave;
+                }
             }
         }
         if (rem_budget > 0u) {
             for (size_t i = 0u; i < K && rem_budget > 0u; ++i) {
-                if (alloc[i] == 0u) continue;
+                if (alloc[i] == 0u || hit_ckpt[i]) continue;
                 const uint32_t avail = rem[i] - alloc[i];
                 if (avail == 0u) continue;
                 uint32_t extra = std::min(avail, rem_budget);
@@ -3290,8 +3514,13 @@ struct SparklesScheduler::Impl {
                     extra &= ~31u;
                 }
                 if (extra > 0u) {
-                    alloc[i] += extra;
-                    rem_budget -= extra;
+                    uint32_t planned = 0u, ckpt_t = 0u, ckpt_idx = 0u;
+                    plan_slot_prefill_chunk(slots[prefill_cands[i]], alloc[i] + extra, planned, ckpt_t, ckpt_idx);
+                    if (planned > alloc[i]) {
+                        rem_budget -= (planned - alloc[i]);
+                        alloc[i]    = planned;
+                        if (ckpt_t != 0u) hit_ckpt[i] = true;
+                    }
                 }
             }
         }
@@ -4333,6 +4562,18 @@ struct SparklesScheduler::Impl {
             decoupled_spec_turn = true;
         }
 
+        if (did_work) {
+            bool any_active_now = false;
+            for (const Slot& sl : slots) {
+                if (sl.state == SlotState::PREFILLING || sl.state == SlotState::DECODING) {
+                    any_active_now = true;
+                    break;
+                }
+            }
+            if (!any_active_now) {
+                maybe_reclaim_uma_and_trim(-1, /*check_idle_trim=*/true);
+            }
+        }
         update_stats_snapshot();
         return did_work;
     }
@@ -4387,6 +4628,7 @@ struct SparklesScheduler::Impl {
         stats.idle_warm_slots              = idle;
         stats.kv_pages_total               = page_pool.total_pages;
         stats.kv_pages_used                = page_pool.used_pages;
+        stats.kv_pages_high_water          = page_pool.high_water();
         stats.prefix_checkpoints           = (uint32_t)checkpoints.size();
         stats.protected_prefix_checkpoints = prot_ckpts;
         stats.slots.swap(slot_scratch);
@@ -4512,11 +4754,13 @@ struct SparklesScheduler::Impl {
             }
         }
         while (evict_one_checkpoint(0ull, false)) {}
+        free_unused_snapshots();
         radix_root.children.clear();
         radix_root.checkpoint_id = 0ull;
         steered_radix_roots.clear();
         mtp_adaptive.reset();
         decoupled_spec_turn = false;
+        invoke_vmm_trim();
         update_stats_snapshot();
     }
 };
@@ -4682,8 +4926,11 @@ SchedulerStats SparklesScheduler::stats(bool include_slots) {
             out.idle_warm_slots              = src.idle_warm_slots;
             out.kv_pages_total               = src.kv_pages_total;
             out.kv_pages_used                = src.kv_pages_used;
+            out.kv_pages_high_water          = src.kv_pages_high_water;
             out.prefix_checkpoints           = src.prefix_checkpoints;
             out.protected_prefix_checkpoints = src.protected_prefix_checkpoints;
+            out.uma_evictions                = src.uma_evictions;
+            out.vmm_trim_calls               = src.vmm_trim_calls;
             out.prefix_cache_hits            = src.prefix_cache_hits;
             out.visible_cache_hits           = src.visible_cache_hits;
             out.slot_affinity_hits           = src.slot_affinity_hits;

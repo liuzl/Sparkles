@@ -107,6 +107,39 @@ bool launch_nvfp4_dense_prefill_2term_prequant(
     uint32_t                force_bn,
     cudaStream_t            stream);
 
+/* Explicit kernel-selection mode for Sprint 40A / 42B 2-term dense A/B benchmarking & verification:
+ *   AUTO       : production shape-optimal dispatch (W4_SNKX / W4_WSTAT / K16W / CORE)
+ *   CORE_BN128 : sm121_nvfp4_prefill.cuh k_nvfp4_dense_omma_tma_2term<128> (8w/SM)
+ *   CORE_BN256 : sm121_nvfp4_prefill.cuh k_nvfp4_dense_omma_tma_2term<256> (8w/SM)
+ *   K16W       : k_qwen4_dense_nvfp4_2term_16w (16w/SM BN=128, W_STAT L2, STG.256)
+ *   BN256      : k_qwen4_dense_nvfp4_2term_bn256 (8w/SM BN=256, W_STAT L2, STG.256)
+ *   W4_WSTAT   : k_qwen4_dense_nvfp4_2term_4w_wstat (8w/SM BN=128, W_STAT L2, STG.256)
+ *   W4_SNKX    : Sprint 42B 8w/SM BN=128 2D snake swizzle + L2_128B normal W&X + STG.256 */
+enum class Dense2TermGemmMode : uint32_t {
+    AUTO       = 0u,
+    CORE_BN128 = 1u,
+    CORE_BN256 = 2u,
+    K16W       = 3u,
+    BN256      = 4u,
+    W4_WSTAT   = 5u,
+    W4_SNKX    = 6u,
+};
+
+bool launch_nvfp4_dense_prefill_2term_prequant_mode(
+    const Nvfp4Act2TermView& act,
+    const uint8_t*          d_w_data,
+    const uint8_t*          d_w_block_scales,
+    const uint2*            d_pretransposed_wsf_T,
+    float                   alpha_scale,
+    __nv_bfloat16*          d_Y_bf16,
+    uint32_t                N,
+    uint32_t                K,
+    uint32_t*               d_bm_done,
+    bool                    discard_x_l2,
+    uint32_t                force_bn,
+    Dense2TermGemmMode      mode,
+    cudaStream_t            stream);
+
 /* Convenience PDL-chained BF16 -> Quant + Early-TMA Dense 2-Term NVFP4 GEMM. */
 bool launch_nvfp4_dense_prefill_2term_bf16(
     const __nv_bfloat16*    d_X,
@@ -181,6 +214,53 @@ bool launch_nvfp4_moe_prefill_2term_qwen4(
     uint32_t             H,
     uint32_t             I,
     cudaStream_t         stream,
+    bool                 sort_tiles_desc = false,
+    bool                 skip_bf16_cast  = false,
+    float**              out_acc_f32     = nullptr,
+    uint32_t             layer_idx       = 0xFFFFFFFFu);
+
+/* Explicit kernel-selection mode for Sprint 41A MoE 1-term & 2-term A/B benchmarking & verification:
+ *   AUTO             : production Sprint 41A locked dispatch (OPT_1T_STREAM_PP for 1-term, OPT_2T_3S16W_B8 for 2-term)
+ *   LEGACY_1T_BM128  : v3.18.0 1-term baseline (BM=128 256t GU + bn128_16w Down)
+ *   OPT_1T_STREAM_PP : Sprint 41A 1-term winner (BM=128 3s GU + streaming evict_first mid_q_hi + 8MiB bands + ping-pong + non-tail evict_mh)
+ *   LEGACY_2T_CORE   : v3.18.0 L0/L1/L39 2-term baseline (sm121_nvfp4_prefill.cuh BM=128 + bn256)
+ *   OPT_2T_BN128_16W : L0/L1/L39 2-term: co-sched build+quant2t + legacy BM=128 GU + 2-CTA/SM bn128_16w 8MiB
+ *   OPT_2T_3S16W_B8  : Sprint 41A L0/L1/L39 2-term winner: co-sched build+quant2t + 2-CTA/SM 3s-W STREAM_MID GU + 2-CTA/SM bn128_16w 8MiB ping-pong */
+enum class MoePrefillOptMode : uint32_t {
+    AUTO             = 0u,
+    LEGACY_1T_BM128  = 1u,
+    OPT_1T_STREAM_PP = 2u,
+    LEGACY_2T_CORE   = 3u,
+    OPT_2T_BN128_16W = 4u,
+    OPT_2T_3S16W_B8  = 5u,
+};
+
+bool launch_nvfp4_moe_prefill_2term_qwen4_mode(
+    const __nv_bfloat16* d_X,
+    const int32_t*       d_topk_ids,
+    const float*         d_topk_weights,
+    const uint8_t*       d_w_gate,
+    const uint8_t*       d_w_gate_scale,
+    const float*         d_w_gate_sc,
+    const uint8_t*       d_w_up,
+    const uint8_t*       d_w_up_scale,
+    const float*         d_w_up_sc,
+    const uint8_t*       d_w_down,
+    const uint8_t*       d_w_down_scale,
+    const float*         d_w_down_sc,
+    size_t               gate_scale_exp_stride,
+    size_t               up_scale_exp_stride,
+    size_t               down_scale_exp_stride,
+    __nv_bfloat16*       d_Y_bf16,
+    uint8_t*             d_scratch_base,
+    size_t               scratch_bytes,
+    uint32_t             M,
+    uint32_t             top_k,
+    uint32_t             E,
+    uint32_t             H,
+    uint32_t             I,
+    cudaStream_t         stream,
+    MoePrefillOptMode    opt_mode,
     bool                 sort_tiles_desc = false,
     bool                 skip_bf16_cast  = false,
     float**              out_acc_f32     = nullptr,

@@ -355,10 +355,100 @@ struct VmmSlab {
         return true;
     }
 
+    /* Unmap and physically release every mapped VMM chunk whose byte offset lies
+     * strictly at or above `align_up(used_bytes, granularity_)`, while preserving
+     * the reserved VA range `va_` so CUDA Graph device pointers remain stable.
+     *
+     * Caller MUST synchronize any in-flight GPU work referencing bytes >= used_bytes
+     * before calling trim_above(). Clean no-op when not VMM-backed or when no mapped
+     * chunks lie at/above keep_bytes. Returns physical bytes freed. */
+    size_t trim_above(size_t used_bytes) {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (!is_vmm_ || ptr_ == nullptr || va_ == 0 ||
+            granularity_ == 0u || chunk_bytes_ == 0u || chunk_spans_.empty()) {
+            return 0u;
+        }
+
+        const size_t keep_bytes = (used_bytes == 0u)
+            ? 0u
+            : detail::vmm_align_up(used_bytes, granularity_);
+        if (keep_bytes >= reserved_bytes_) {
+            return 0u;
+        }
+
+        bool any_above = false;
+        for (const ChunkSpan& sp : chunk_spans_) {
+            if (sp.offset >= keep_bytes) {
+                any_above = true;
+                break;
+            }
+        }
+        if (!any_above) {
+            return 0u;
+        }
+
+        const detail::VmmDriverApi& api = detail::VmmDriverApi::instance();
+        if (!api.loaded) return 0u;
+        if (!detail::vmm_ensure_device_ctx(device_)) return 0u;
+
+        /* Synchronize device work before cuMemUnmap so no in-flight async cudaMemset
+         * or GPU kernel can fault on unmapped trailing chunks. */
+        (void)cudaDeviceSynchronize();
+
+        /* Lower the lock-free fast-path watermark BEFORE unmapping so concurrent
+         * ensure_mapped() callers targeting >= keep_bytes serialize on mu_. */
+        const size_t cur_contig = contiguous_mapped_bytes_.load(std::memory_order_relaxed);
+        if (cur_contig > keep_bytes) {
+            const size_t safe_contig = (keep_bytes / chunk_bytes_) * chunk_bytes_;
+            contiguous_mapped_bytes_.store(safe_contig, std::memory_order_release);
+        }
+
+        std::vector<CUmemGenericAllocationHandle> kept_handles;
+        std::vector<ChunkSpan>                    kept_spans;
+        kept_handles.reserve(handles_.size());
+        kept_spans.reserve(chunk_spans_.size());
+
+        size_t freed_bytes = 0u;
+        size_t rem_mapped  = 0u;
+        const size_t n = std::min(handles_.size(), chunk_spans_.size());
+        for (size_t i = 0u; i < n; ++i) {
+            const ChunkSpan& sp = chunk_spans_[i];
+            const CUmemGenericAllocationHandle h = handles_[i];
+            if (sp.offset >= keep_bytes) {
+                if (api.cuMemUnmap(va_ + sp.offset, sp.size) == CUDA_SUCCESS) {
+                    (void)api.cuMemRelease(h);
+                    const size_t ci = sp.offset / chunk_bytes_;
+                    if (ci < chunk_mapped_.size()) {
+                        chunk_mapped_[ci] = 0u;
+                    }
+                    freed_bytes += sp.size;
+                    continue;
+                }
+            }
+            kept_handles.push_back(h);
+            kept_spans.push_back(sp);
+            rem_mapped += sp.size;
+        }
+
+        handles_.swap(kept_handles);
+        chunk_spans_.swap(kept_spans);
+        mapped_bytes_.store(rem_mapped, std::memory_order_release);
+
+        size_t contig = 0u;
+        for (size_t ci = 0u; ci < chunk_mapped_.size() && chunk_mapped_[ci] != 0u; ++ci) {
+            const size_t off  = ci * chunk_bytes_;
+            const size_t step = std::min(chunk_bytes_, reserved_bytes_ - off);
+            contig = off + step;
+        }
+        contiguous_mapped_bytes_.store(contig, std::memory_order_release);
+        return freed_bytes;
+    }
+
     void release() {
         std::lock_guard<std::mutex> lk(mu_);
         if (ptr_ == nullptr) return;
         if (is_vmm_) {
+            (void)cudaDeviceSynchronize();
             const detail::VmmDriverApi& api = detail::VmmDriverApi::instance();
             if (api.loaded) {
                 for (size_t i = chunk_spans_.size(); i > 0u; --i) {

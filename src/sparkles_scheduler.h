@@ -42,12 +42,15 @@ class VocabTrieIndex;
 struct SchedulerConfig {
     std::function<bool(bool)> auxiliary_step; // called on GPU owner, after one generation tick
     std::function<bool()> auxiliary_pending; // lock-free, no GPU calls
-    uint32_t mixed_prefill_quantum       = 256u;  /* Prefill slice when active_decodes > 0 */
+    uint32_t mixed_prefill_quantum       = 256u;  /* Prefill slice when active_decodes > 0 && backlog < 1024 */
+    uint32_t concurrent_prefill_quantum  = 4096u; /* Prefill slice when active_decodes > 0 && backlog >= 1024 */
     uint32_t solo_prefill_quantum        = 4096u; /* Prefill slice when active_decodes == 0 */
     uint32_t max_prefix_checkpoints      = 16u;   /* Bounded GPU Hybrid Checkpoint pool (0 disables) */
     uint32_t periodic_checkpoint_stride  = 8192u; /* Save periodic checkpoints on very long prompts */
     uint32_t max_waiting_requests        = 256u;  /* Bounded admission queue (0 = unlimited) */
     double   stale_idle_sec              = 3600.0;/* Evict idle slots older than 1 hr first */
+    double   uma_evict_min_free_gib      = -1.0;  /* <0 = auto (20 GiB on >=64 GiB hosts / env); 0 = disabled */
+    uint32_t idle_vmm_trim_drop_pages    = 2048u; /* Min KV high-water drop before idle VMM trim */
     uint32_t protected_prefix_max_tokens = 8192u; /* 2Q: short non-periodic system/turn prefix threshold */
     double   protected_prefix_fraction   = 0.5;   /* 2Q: protected-hit tier cap as fraction of max_prefix_checkpoints */
     uint32_t srpt_max_skip_waves         = 16u;   /* SRPT: bounded anti-starvation skip-wave threshold (0 disables aging) */
@@ -226,8 +229,11 @@ struct SchedulerStats {
     uint32_t waiting_requests     = 0u;
     uint32_t kv_pages_total               = 0u;
     uint32_t kv_pages_used                = 0u;
+    uint32_t kv_pages_high_water          = 0u;
     uint32_t prefix_checkpoints           = 0u;
     uint32_t protected_prefix_checkpoints = 0u;
+    uint64_t uma_evictions                = 0ull;
+    uint64_t vmm_trim_calls               = 0ull;
     uint64_t total_requests           = 0u;
     uint64_t requests_completed_total = 0u;
     uint64_t prefix_cache_hits        = 0u;

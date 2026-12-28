@@ -1276,4 +1276,71 @@ bool launch_radix_sample_spec_verify(
     uint32_t presence_words = 0u,
     uint32_t spec_row_base = 0u);
 
+/* Sprint 39B: Compressed HC residual R (Block-16 Adaptive INT8/E3M4 or Block-32 INT8) */
+void launch_hc_r_bf16_to_i8(
+    int8_t* R_q, __half* R_sc, const __nv_bfloat16* R_bf16, uint32_t T, cudaStream_t stream);
+void launch_hc_r_i8_to_bf16(
+    __nv_bfloat16* R_bf16, const int8_t* R_q, const __half* R_sc, uint32_t T, cudaStream_t stream);
+void launch_hc_r_f32_to_i8(
+    int8_t* R_q, __half* R_sc, const float* R_f32, uint32_t T, cudaStream_t stream);
+void launch_hc_r_i8_to_f32(
+    float* R_f32, const int8_t* R_q, const __half* R_sc, uint32_t T, cudaStream_t stream);
+
+bool launch_hc_mix_l2_fused_prefill_ri8(
+    int8_t*              R_q,
+    __half*              R_sc,
+    float*               d_inj,
+    const __nv_bfloat16* blk_bf16,
+    const float*         blk_w_scales,
+    const float*         blk_x_scales,
+    const float*         hc_norm_gamma,
+    const __nv_bfloat16* hc_inject_w,
+    const uint8_t*       hc_down_w,
+    const float*         hc_down_w_scales,
+    const uint8_t*       hc_up_w,
+    const float*         hc_up_w_scales,
+    __nv_bfloat16*       dst_mixed_bf16,
+    uint8_t*             dst_mixed_fp8,
+    float*               dst_mixed_fp8_sc,
+    const __nv_bfloat16* sh_gate_w,
+    float*               dst_sh_gate_logit,
+    void*                d_scratch,
+    size_t               scratch_bytes,
+    uint32_t             T,
+    uint32_t             E,
+    uint32_t             rank,
+    uint32_t             hc,
+    float                eps,
+    cudaStream_t         stream,
+    uint32_t             Tp = 0u);
+
+bool launch_moe_hc_mix_l2_fused_prefill_ri8(
+    int8_t*              R_q,
+    __half*              R_sc,
+    float*               d_inj,
+    const void*          d_moe_out,
+    bool                 moe_is_f32,
+    const __nv_bfloat16* d_sh_out_bf16,
+    const float*         d_sh_gate_logit,
+    const float*         sh_w_scales,
+    const float*         sh_x_scales,
+    const float*         next_hc_norm,
+    const __nv_bfloat16* next_hc_inject_w,
+    const uint8_t*       next_hc_down_w,
+    const float*         next_hc_down_sc,
+    const uint8_t*       next_hc_up_w,
+    const float*         next_hc_up_sc,
+    __nv_bfloat16*       dst_mixed_bf16,
+    uint8_t*             dst_mixed_fp8,
+    float*               dst_mixed_fp8_sc,
+    void*                d_scratch,
+    size_t               scratch_bytes,
+    uint32_t             T,
+    uint32_t             E,
+    uint32_t             rank,
+    uint32_t             hc,
+    float                eps,
+    cudaStream_t         stream,
+    uint32_t             Tp = 0u);
+
 } /* namespace qwen4 */

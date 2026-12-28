@@ -158,14 +158,16 @@ bool enqueue_lm_head_exact_stoch_sample(M5Engine* eng,
         vw.V      = w.rows;
         vw.H      = w.cols;
         err = sns::launch_lm_head_exact_stoch_sample(
-            q2s->stoch_weights, vw, d_hidden, q2s->d_stoch_params, T, q2s->stoch_ws, out, st);
+            q2s->stoch_weights, vw, d_hidden, q2s->d_stoch_params, T, q2s->stoch_ws, out, st,
+            /*allow_topk_no_minp=*/true);
     } else if (w.format == M5_WEIGHT_BF16) {
         sns::Bf16WeightView vw{};
         vw.data = reinterpret_cast<const __nv_bfloat16*>(w.data);
         vw.V    = w.rows;
         vw.H    = w.cols;
         err = sns::launch_lm_head_exact_stoch_sample(
-            q2s->stoch_weights, vw, d_hidden, q2s->d_stoch_params, T, q2s->stoch_ws, out, st);
+            q2s->stoch_weights, vw, d_hidden, q2s->d_stoch_params, T, q2s->stoch_ws, out, st,
+            /*allow_topk_no_minp=*/true);
     } else if (w.format == M5_WEIGHT_FP8_CHANNEL && w.scale_f32 != nullptr) {
         sns::Fp8RowWeightView vw{};
         vw.data         = reinterpret_cast<const uint8_t*>(w.data);
@@ -174,7 +176,8 @@ bool enqueue_lm_head_exact_stoch_sample(M5Engine* eng,
         vw.H            = w.cols;
         vw.global_scale = 1.0f;
         err = sns::launch_lm_head_exact_stoch_sample(
-            q2s->stoch_weights, vw, d_hidden, q2s->d_stoch_params, T, q2s->stoch_ws, out, st);
+            q2s->stoch_weights, vw, d_hidden, q2s->d_stoch_params, T, q2s->stoch_ws, out, st,
+            /*allow_topk_no_minp=*/true);
     } else if (w.format == M5_WEIGHT_FP8_TENSOR) {
         sns::Fp8RowWeightView vw{};
         vw.data         = reinterpret_cast<const uint8_t*>(w.data);
@@ -183,7 +186,8 @@ bool enqueue_lm_head_exact_stoch_sample(M5Engine* eng,
         vw.H            = w.cols;
         vw.global_scale = w.scale2;
         err = sns::launch_lm_head_exact_stoch_sample(
-            q2s->stoch_weights, vw, d_hidden, q2s->d_stoch_params, T, q2s->stoch_ws, out, st);
+            q2s->stoch_weights, vw, d_hidden, q2s->d_stoch_params, T, q2s->stoch_ws, out, st,
+            /*allow_topk_no_minp=*/true);
     }
     return (err == cudaSuccess);
 }
@@ -209,7 +213,8 @@ bool enqueue_lm_head_exact_stoch_logits(M5Engine* eng,
         vw.H      = w.cols;
         err = sns::launch_lm_head_exact_stoch_logits(
             q2s->stoch_weights, vw, d_hidden, q2s->d_stoch_params, T, q2s->stoch_ws,
-            d_logits_out, q2s->d_stoch_fallback, nullptr, 1.0f, st);
+            d_logits_out, q2s->d_stoch_fallback, nullptr, 1.0f, st,
+            /*allow_topk_no_minp=*/true);
     } else if (w.format == M5_WEIGHT_BF16) {
         sns::Bf16WeightView vw{};
         vw.data = reinterpret_cast<const __nv_bfloat16*>(w.data);
@@ -217,7 +222,8 @@ bool enqueue_lm_head_exact_stoch_logits(M5Engine* eng,
         vw.H    = w.cols;
         err = sns::launch_lm_head_exact_stoch_logits(
             q2s->stoch_weights, vw, d_hidden, q2s->d_stoch_params, T, q2s->stoch_ws,
-            d_logits_out, q2s->d_stoch_fallback, nullptr, 1.0f, st);
+            d_logits_out, q2s->d_stoch_fallback, nullptr, 1.0f, st,
+            /*allow_topk_no_minp=*/true);
     } else if (w.format == M5_WEIGHT_FP8_CHANNEL && w.scale_f32 != nullptr) {
         sns::Fp8RowWeightView vw{};
         vw.data         = reinterpret_cast<const uint8_t*>(w.data);
@@ -227,7 +233,8 @@ bool enqueue_lm_head_exact_stoch_logits(M5Engine* eng,
         vw.global_scale = 1.0f;
         err = sns::launch_lm_head_exact_stoch_logits(
             q2s->stoch_weights, vw, d_hidden, q2s->d_stoch_params, T, q2s->stoch_ws,
-            d_logits_out, q2s->d_stoch_fallback, nullptr, 1.0f, st);
+            d_logits_out, q2s->d_stoch_fallback, nullptr, 1.0f, st,
+            /*allow_topk_no_minp=*/true);
     } else if (w.format == M5_WEIGHT_FP8_TENSOR) {
         sns::Fp8RowWeightView vw{};
         vw.data         = reinterpret_cast<const uint8_t*>(w.data);
@@ -237,7 +244,8 @@ bool enqueue_lm_head_exact_stoch_logits(M5Engine* eng,
         vw.global_scale = w.scale2;
         err = sns::launch_lm_head_exact_stoch_logits(
             q2s->stoch_weights, vw, d_hidden, q2s->d_stoch_params, T, q2s->stoch_ws,
-            d_logits_out, q2s->d_stoch_fallback, nullptr, 1.0f, st);
+            d_logits_out, q2s->d_stoch_fallback, nullptr, 1.0f, st,
+            /*allow_topk_no_minp=*/true);
     }
     return (err == cudaSuccess);
 }
@@ -540,11 +548,12 @@ __global__ void __launch_bounds__(256) scatter_slot_hidden_kernel(
     const __nv_bfloat16* __restrict__ src,
     __nv_bfloat16* __restrict__ dst,
     const uint32_t* __restrict__ d_slot_ids,
-    uint32_t B, uint32_t H)
+    uint32_t B, uint32_t H, uint32_t max_slot)
 {
     const uint32_t b = blockIdx.y;
     if (b >= B) return;
     const uint32_t slot = d_slot_ids[b];
+    if (slot >= max_slot) return;
     const __nv_bfloat16* s_row = src + (size_t)b * H;
     __nv_bfloat16*       d_row = dst + (size_t)slot * H;
     const uint32_t tid    = blockIdx.x * blockDim.x + threadIdx.x;
@@ -564,24 +573,26 @@ void launch_scatter_slot_hidden(
     __nv_bfloat16* dst,
     const uint32_t* d_slot_ids,
     uint32_t B, uint32_t H,
-    cudaStream_t stream)
+    cudaStream_t stream,
+    uint32_t max_slot = UINT32_MAX)
 {
     if (B == 0u || H == 0u) return;
     const uint32_t vdim = (H + 7u) / 8u;
     const uint32_t gx   = std::max(1u, std::min<uint32_t>((vdim + 255u) / 256u, 32u));
     const dim3 grid(gx, B);
-    scatter_slot_hidden_kernel<<<grid, 256u, 0, stream>>>(src, dst, d_slot_ids, B, H);
+    scatter_slot_hidden_kernel<<<grid, 256u, 0, stream>>>(src, dst, d_slot_ids, B, H, max_slot);
 }
 
 __global__ void __launch_bounds__(256) scatter_slot_logits_kernel(
     const float* __restrict__ src,
     float* __restrict__ dst,
     const uint32_t* __restrict__ d_slot_ids,
-    uint32_t B, uint32_t V)
+    uint32_t B, uint32_t V, uint32_t max_slot)
 {
     const uint32_t b = blockIdx.y;
     if (b >= B) return;
     const uint32_t slot = d_slot_ids[b];
+    if (slot >= max_slot) return;
     const float* s_row = src + (size_t)b * V;
     float*       d_row = dst + (size_t)slot * V;
     const uint32_t tid    = blockIdx.x * blockDim.x + threadIdx.x;
@@ -603,13 +614,14 @@ void launch_scatter_slot_logits(
     float* dst,
     const uint32_t* d_slot_ids,
     uint32_t B, uint32_t V,
-    cudaStream_t stream)
+    cudaStream_t stream,
+    uint32_t max_slot = UINT32_MAX)
 {
     if (B == 0u || V == 0u) return;
     const uint32_t vdim = (V + 3u) / 4u;
     const uint32_t gx   = std::max(1u, std::min<uint32_t>((vdim + 255u) / 256u, 256u));
     const dim3 grid(gx, B);
-    scatter_slot_logits_kernel<<<grid, 256u, 0, stream>>>(src, dst, d_slot_ids, B, V);
+    scatter_slot_logits_kernel<<<grid, 256u, 0, stream>>>(src, dst, d_slot_ids, B, V, max_slot);
 }
 
 /* ============================================================================
@@ -2457,10 +2469,10 @@ void enqueue_decode_step(M5Engine* eng, uint32_t B, bool use_sparse_sdsa, cudaSt
                                  eng->d_final_hidden, B, R, H, c.rms_norm_eps, c.residual_in_fp32, st);
     }
 
-    launch_scatter_slot_hidden(eng->d_final_hidden, eng->d_slot_hidden, eng->d_slot_ids, B, H, st);
+    launch_scatter_slot_hidden(eng->d_final_hidden, eng->d_slot_hidden, eng->d_slot_ids, B, H, st, eng->opts.max_batch);
     if (eng->mtp && m5_mtp_is_ready(eng->mtp)) {
         if (__nv_bfloat16* mtp_sh = m5_mtp_slot_hidden_ptr(eng->mtp)) {
-            launch_scatter_slot_hidden(eng->d_final_hidden, mtp_sh, eng->d_slot_ids, B, H, st);
+            launch_scatter_slot_hidden(eng->d_final_hidden, mtp_sh, eng->d_slot_ids, B, H, st, eng->opts.max_batch);
         }
     }
     if (lm_mode == M5LmHeadMode::kQ2Greedy) {
@@ -2469,7 +2481,7 @@ void enqueue_decode_step(M5Engine* eng, uint32_t B, bool use_sparse_sdsa, cudaSt
         enqueue_lm_head_exact_stoch_sample(eng, eng->d_final_hidden, B, st);
     } else {
         launch_lm_head_fp32(eng->d_final_hidden, eng->lm_head, eng->d_logits, B, st);
-        launch_scatter_slot_logits(eng->d_logits, eng->d_last_logits, eng->d_slot_ids, B, c.vocab_size, st);
+        launch_scatter_slot_logits(eng->d_logits, eng->d_last_logits, eng->d_slot_ids, B, c.vocab_size, st, eng->opts.max_batch);
         if (apply_vocab_mask && eng->d_vocab_masks && eng->d_vocab_mask_active) {
             launch_apply_vocab_bitmask(eng->d_logits, eng->d_vocab_masks, eng->d_vocab_mask_active,
                                        eng->d_slot_ids, B, c.vocab_size, eng->vocab_mask_words, st);
@@ -2527,9 +2539,9 @@ bool ensure_decode_graph(M5Engine* eng, uint32_t B, bool use_sparse_sdsa, M5LmHe
     }
 
     const cudaError_t ie = cudaGraphInstantiate(&slot.exec, slot.graph, 0);
+    cudaGraphDestroy(slot.graph);
+    slot.graph = nullptr;
     if (ie != cudaSuccess || !slot.exec) {
-        cudaGraphDestroy(slot.graph);
-        slot.graph  = nullptr;
         slot.exec   = nullptr;
         cudaGetLastError();
         slot.failed = true;
@@ -2543,19 +2555,32 @@ bool ensure_decode_graph(M5Engine* eng, uint32_t B, bool use_sparse_sdsa, M5LmHe
     }
     if (!eng->decode_graphs.in_warmup) {
         eng->lazy_graph_captures.fetch_add(1ull, std::memory_order_relaxed);
+        std::fprintf(stderr, "[m5_engine] LAZY decode graph capture: B=%u sparse=%d lm_mode=%d\n",
+                     B, use_sparse_sdsa ? 1 : 0, (int)lm_mode);
     }
     return true;
 }
 
+bool ensure_prefill_capture_prealloc_for_t(M5Engine* eng, uint32_t min_T);
+
+void m5_ensure_vocab_num_table(M5Engine* eng) {
+    if (!eng || eng->vocab_num_loaded) return;
+    eng->vocab_num_loaded = true;
+    if (eng->model_dir.empty()) return;
+    const std::string tekken_path = eng->model_dir + "/tekken.json";
+    eng->vocab_num_table.load_from_tekken_json(tekken_path);
+}
+
 /* Enqueue one complete dynamic-slot MTP verify pass for B in {1..8} slots x K in {2..4} tokens
- * (T = B * K <= 32 tokens total, slot-major [b*K + k]) reading dynamic slot/pos/seq_len metadata
+ * (T = B * K <= 64 tokens total, slot-major [b*K + k]) reading dynamic slot/pos/seq_len metadata
  * from eng->decode_graphs.d_verify_meta:
- *   [0..31]  = d_v_slots (per token)
- *   [32..63] = d_v_pos   (per token)
- *   [64..95] = d_v_seq   (per token)
- *   [96..103] = d_v_uniq (1 per batch slot for batched GDP recurrence)
+ *   [0..63]   = d_v_slots (per token)
+ *   [64..127] = d_v_pos   (per token)
+ *   [128..191]= d_v_seq   (per token)
+ *   [192..199]= d_v_uniq  (1 per batch slot for batched GDP recurrence)
  * Overlaps Routed MoE on moe_st concurrently with GDP/Attention mixer on st across all Shortcut MoE
- * layers and writes per-(b, step, layer) GDP verify checkpoints directly in-GPU. */
+ * layers (for T < 64; T == 64 executes sequentially on st to avoid M5PrefillState scratch races)
+ * and writes per-(b, step, layer) GDP verify checkpoints directly in-GPU. */
 void enqueue_verify_step_batch(M5Engine* eng, uint32_t B, uint32_t K, bool use_sparse_sdsa,
                                const M5MtpGdpCkptDesc& ckpt, cudaStream_t st,
                                cudaStream_t moe_st = nullptr,
@@ -2567,7 +2592,7 @@ void enqueue_verify_step_batch(M5Engine* eng, uint32_t B, uint32_t K, bool use_s
     const uint32_t R = c.wide_streams;
     const uint32_t T = B * K;
     const uint32_t q_dim = c.num_attention_heads * c.head_dim;
-    const bool allow_fork = (moe_st != nullptr && ev_fork != nullptr && ev_join != nullptr);
+    const bool allow_fork = (T < 64u) && (moe_st != nullptr && ev_fork != nullptr && ev_join != nullptr);
     const bool steer_ready = eng->steer_bank_ready && eng->d_steer_bank && eng->d_slot_steering;
     const uint32_t* d_v_slots = eng->decode_graphs.d_verify_meta + 0u;
     const uint32_t* d_v_pos   = eng->decode_graphs.d_verify_meta + M5DecodeGraphCache::MAX_VERIFY_T;
@@ -2787,6 +2812,13 @@ bool ensure_verify_graph(M5Engine* eng, uint32_t B, uint32_t K, bool use_sparse_
         return false;
     }
 
+    /* Wave 23C: T == 64 verify graphs invoke SM121 prefill TC/TMA kernels; ensure prefill
+     * scratch & immutable W_sf_T are pre-allocated BEFORE cudaStreamBeginCapture! */
+    if ((B * K) >= 64u && !ensure_prefill_capture_prealloc_for_t(eng, B * K)) {
+        slot.failed = true;
+        return false;
+    }
+
     cudaStream_t cap_st = eng->decode_graphs.capture_stream;
     if (cudaStreamBeginCapture(cap_st, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
         cudaGetLastError();
@@ -2813,9 +2845,9 @@ bool ensure_verify_graph(M5Engine* eng, uint32_t B, uint32_t K, bool use_sparse_
     }
 
     const cudaError_t ie = cudaGraphInstantiate(&slot.exec, slot.graph, 0);
+    cudaGraphDestroy(slot.graph);
+    slot.graph = nullptr;
     if (ie != cudaSuccess || !slot.exec) {
-        cudaGraphDestroy(slot.graph);
-        slot.graph  = nullptr;
         slot.exec   = nullptr;
         cudaGetLastError();
         slot.failed = true;
@@ -2829,6 +2861,8 @@ bool ensure_verify_graph(M5Engine* eng, uint32_t B, uint32_t K, bool use_sparse_
     }
     if (!eng->decode_graphs.in_warmup) {
         eng->lazy_graph_captures.fetch_add(1ull, std::memory_order_relaxed);
+        std::fprintf(stderr, "[m5_engine] LAZY verify graph capture: B=%u K=%u sparse=%d lm_mode=%d\n",
+                     B, K, use_sparse_sdsa ? 1 : 0, (int)lm_mode);
     }
     return true;
 }
@@ -3164,8 +3198,650 @@ void run_single_slot_layers(M5Engine* eng, uint32_t sess, uint32_t start_pos, ui
     }
 }
 
+/* Wave 22A: Pre-Warmed Prefill Chunk CUDA Graphs (inter-GDP / inter-Attn segment graphs).
+ * Captures all start_pos/sess-invariant dense, quant, wide-residual, MoE router/TC, and
+ * indexer-proj kernels into pre-warmed segment graphs while keeping fast k_gdp_wy_ring_f16
+ * and dynamic-start_pos kv_write/sdsa/nope_mqa eager between segments. 0-ULP bit-exact! */
+void enqueue_prefill_segment(M5Engine* eng, uint32_t seg_idx, uint32_t T, uint32_t variant, cudaStream_t st) {
+    const M5ModelConfig& c = eng->cfg;
+    const M5Engine::M5PrefillGraphCache& pg = eng->prefill_graphs;
+    const uint32_t H = c.hidden_size;
+    const uint32_t R = c.wide_streams;
+    const uint32_t q_dim = c.num_attention_heads * c.head_dim;
+    const size_t row_bf16_b = (size_t)T * H * sizeof(__nv_bfloat16);
+    const size_t stream_tok_bytes = (size_t)R * H * (c.residual_in_fp32 ? sizeof(float) : sizeof(__nv_bfloat16));
+    const uint32_t dense_1t_mask = m5_prefill_1term_dense_mask();
+
+    const uint32_t n_breaks = static_cast<uint32_t>(pg.breaks.size());
+    const bool is_first = (seg_idx == 0u);
+    const bool is_last  = (seg_idx == n_breaks);
+    const bool tail_last_only = is_last && (variant == 1u);
+    const bool do_tail_skip = tail_last_only && m5_l43_tail_skip_enabled() &&
+                              (T > 1u) && (c.num_hidden_layers >= 1u) &&
+                              (eng->layers[c.num_hidden_layers - 1u].type == M5_LAYER_MLP);
+
+    bool routed_in_ready    = false;
+    bool x_norm_ready       = false;
+    bool final_h_ready      = false;
+    bool tail_compacted_l43 = false;
+    M5PrefillNvfp41TermScope nvfp4_1t_scope(false);
+
+    uint32_t l_start = 0u;
+    if (is_first) {
+        launch_embed_to_wide_streams(eng->embed_tokens, eng->d_token_ids, eng->d_streams,
+                                     T, R, H, c.residual_in_fp32, st);
+    } else {
+        const M5Engine::M5PrefillBreak& pbr = pg.breaks[seg_idx - 1u];
+        const uint32_t prev_l = pbr.layer_idx;
+        const M5LayerWeights& plw = eng->layers[prev_l];
+        const bool prev_is_moe = (plw.type == M5_LAYER_SHORTCUT_MOE_ATTN || plw.type == M5_LAYER_SHORTCUT_MOE_GDP);
+        const bool prev_interior_1t = m5_prefill_is_interior_1term_layer(prev_l, c.num_hidden_layers);
+        nvfp4_1t_scope.set(false);
+        nvfp4_1t_scope.set_moe(m5_prefill_is_interior_moe_1term_layer(prev_l, c.num_hidden_layers));
+
+        if (do_tail_skip && (plw.type == M5_LAYER_GDP) && (prev_l + 2u == c.num_hidden_layers)) {
+            const uint32_t last_t = T - 1u;
+            void* d_streams_last = reinterpret_cast<uint8_t*>(eng->d_streams) + (size_t)last_t * stream_tok_bytes;
+            const __nv_bfloat16* d_tmp_last = eng->d_mixer_tmp + (size_t)last_t * c.gdp_value_dim();
+            launch_linear_bf16(d_tmp_last, plw.gdp_out_proj, eng->d_mixer_out, 1u, false, st);
+
+            const M5LayerWeights& nlw = eng->layers[prev_l + 1u];
+            launch_wide_write_and_read_rmsnorm(
+                d_streams_last, eng->d_mixer_out,
+                plw.write_logit, plw.retention_logit, c.wide_max_forget,
+                nlw.read_logit, nlw.input_ln_w, eng->d_x_norm,
+                nullptr, nullptr, nullptr,
+                1u, R, H, c.rms_norm_eps, c.residual_in_fp32, st);
+            x_norm_ready       = true;
+            tail_compacted_l43 = true;
+        } else {
+            if (pbr.is_attn) {
+                launch_linear_bf16(eng->d_mixer_tmp, plw.o_proj, eng->d_mixer_out, T, false, st);
+            } else {
+                nvfp4_1t_scope.set(prev_interior_1t && ((dense_1t_mask & 4u) != 0u));
+                launch_linear_bf16(eng->d_mixer_tmp, plw.gdp_out_proj, eng->d_mixer_out, T, false, st);
+                nvfp4_1t_scope.set(false);
+            }
+
+            if (prev_is_moe) {
+                bool shared_in_ready = false;
+                if (m5_fused_out_safe(eng->d_moe_shared_in, row_bf16_b, eng->d_mixer_out, row_bf16_b, true)) {
+                    launch_wide_write_and_read_rmsnorm(
+                        eng->d_streams, eng->d_mixer_out,
+                        plw.write_logit, plw.retention_logit, c.wide_max_forget,
+                        plw.moe_read_logit, plw.pre_moe_ln_w, eng->d_moe_shared_in,
+                        nullptr, nullptr, nullptr,
+                        T, R, H, c.rms_norm_eps, c.residual_in_fp32, st);
+                    shared_in_ready = true;
+                } else {
+                    launch_wide_write(eng->d_streams, eng->d_mixer_out,
+                                      plw.write_logit, plw.retention_logit, c.wide_max_forget,
+                                      T, R, H, c.residual_in_fp32, st);
+                }
+                const M5FusedWideReadPlan post_plan = make_post_layer_read_plan(eng, prev_l, /*allow_fuse=*/true);
+                bool done_a = false, done_b = false;
+                run_shortcut_moe(eng, plw, T, st, false, shared_in_ready, &post_plan, &done_a, &done_b, prev_interior_1t);
+                nvfp4_1t_scope.set(false);
+                apply_fused_read_flags(post_plan, done_a, done_b, routed_in_ready, x_norm_ready, final_h_ready);
+            } else {
+                const M5FusedWideReadPlan post_plan = make_post_layer_read_plan(eng, prev_l, /*allow_fuse=*/true);
+                bool done_a = false, done_b = false;
+                run_wide_write_with_plan(eng, eng->d_mixer_out, plw.write_logit, plw.retention_logit,
+                                         T, post_plan, done_a, done_b, st);
+                apply_fused_read_flags(post_plan, done_a, done_b, routed_in_ready, x_norm_ready, final_h_ready);
+            }
+        }
+        l_start = prev_l + 1u;
+    }
+
+    const uint32_t l_end = is_last ? c.num_hidden_layers : pg.breaks[seg_idx].layer_idx;
+    for (uint32_t l = l_start; l < l_end; ++l) {
+        const M5LayerWeights& lw = eng->layers[l];
+        const bool interior_1t = m5_prefill_is_interior_1term_layer(l, c.num_hidden_layers);
+        nvfp4_1t_scope.set(false);
+        nvfp4_1t_scope.set_moe(m5_prefill_is_interior_moe_1term_layer(l, c.num_hidden_layers));
+
+        if (do_tail_skip && (l + 1u == c.num_hidden_layers) && (lw.type == M5_LAYER_MLP)) {
+            const uint32_t last_t = T - 1u;
+            void* d_streams_last = reinterpret_cast<uint8_t*>(eng->d_streams) + (size_t)last_t * stream_tok_bytes;
+            __nv_bfloat16* d_final_last = eng->d_final_hidden + (size_t)last_t * H;
+            const __nv_bfloat16* l43_in = eng->d_x_norm;
+            if (!x_norm_ready) {
+                launch_wide_read_rmsnorm(d_streams_last, lw.read_logit, lw.input_ln_w,
+                                         eng->d_x_norm, 1u, R, H, c.rms_norm_eps, c.residual_in_fp32, st);
+            } else if (!tail_compacted_l43) {
+                l43_in = eng->d_x_norm + (size_t)last_t * H;
+            }
+            x_norm_ready = false;
+
+            launch_linear_bf16_relu2(l43_in, lw.mlp_up_proj, eng->d_moe_mid,
+                                     1u, c.activation_clamp_value, st);
+            launch_linear_bf16(eng->d_moe_mid, lw.mlp_down_proj, eng->d_mixer_out, 1u, false, st);
+            launch_wide_write_and_read_rmsnorm(
+                d_streams_last, eng->d_mixer_out,
+                lw.write_logit, lw.retention_logit, c.wide_max_forget,
+                eng->residual_readout_logit, eng->final_norm_w, d_final_last,
+                nullptr, nullptr, nullptr,
+                1u, R, H, c.rms_norm_eps, c.residual_in_fp32, st);
+            final_h_ready = true;
+            continue;
+        }
+
+        if (!x_norm_ready) {
+            launch_wide_read_rmsnorm(eng->d_streams, lw.read_logit, lw.input_ln_w,
+                                     eng->d_x_norm, T, R, H, c.rms_norm_eps, c.residual_in_fp32, st);
+        }
+        x_norm_ready = false;
+
+        nvfp4_1t_scope.set(interior_1t && ((dense_1t_mask & 2u) != 0u));
+        launch_linear_bf16_relu2(eng->d_x_norm, lw.mlp_up_proj, eng->d_moe_mid,
+                                 T, c.activation_clamp_value, st);
+        nvfp4_1t_scope.set(interior_1t && ((dense_1t_mask & 1u) != 0u));
+        launch_linear_bf16(eng->d_moe_mid, lw.mlp_down_proj, eng->d_mixer_out, T, false, st);
+        nvfp4_1t_scope.set(false);
+
+        const M5FusedWideReadPlan post_plan = make_post_layer_read_plan(eng, l, /*allow_fuse=*/true);
+        bool done_a = false, done_b = false;
+        run_wide_write_with_plan(eng, eng->d_mixer_out, lw.write_logit, lw.retention_logit,
+                                 T, post_plan, done_a, done_b, st);
+        apply_fused_read_flags(post_plan, done_a, done_b, routed_in_ready, x_norm_ready, final_h_ready);
+    }
+
+    if (is_last) {
+        if (!final_h_ready) {
+            launch_wide_read_rmsnorm(eng->d_streams, eng->residual_readout_logit, eng->final_norm_w,
+                                     eng->d_final_hidden, T, R, H, c.rms_norm_eps, c.residual_in_fp32, st);
+        }
+        return;
+    }
+
+    const M5Engine::M5PrefillBreak& nbr = pg.breaks[seg_idx];
+    const uint32_t bl = nbr.layer_idx;
+    const M5LayerWeights& lw = eng->layers[bl];
+    const bool is_moe = (lw.type == M5_LAYER_SHORTCUT_MOE_ATTN || lw.type == M5_LAYER_SHORTCUT_MOE_GDP);
+    const bool interior_1t = m5_prefill_is_interior_1term_layer(bl, c.num_hidden_layers);
+    nvfp4_1t_scope.set(false);
+    nvfp4_1t_scope.set_moe(m5_prefill_is_interior_moe_1term_layer(bl, c.num_hidden_layers));
+
+    if (is_moe && !routed_in_ready) {
+        launch_wide_read_rmsnorm(eng->d_streams, lw.shortcut_read_logit, lw.shortcut_input_ln_w,
+                                 eng->d_moe_routed_in, T, R, H, c.rms_norm_eps, c.residual_in_fp32, st);
+    }
+    if (!x_norm_ready) {
+        launch_wide_read_rmsnorm(eng->d_streams, lw.read_logit, lw.input_ln_w,
+                                 eng->d_x_norm, T, R, H, c.rms_norm_eps, c.residual_in_fp32, st);
+    }
+
+    if (!nbr.is_attn) {
+        nvfp4_1t_scope.set(interior_1t && ((dense_1t_mask & 8u) != 0u));
+        launch_linear_bf16(eng->d_x_norm, lw.gdp_in_proj, eng->d_mixer_proj, T, false, st);
+        nvfp4_1t_scope.set(false);
+    } else {
+        if (lw.fused_qkv) {
+            launch_linear_bf16(eng->d_x_norm, lw.qkv_proj, eng->d_mixer_proj, T, false, st);
+            launch_split_qkv(eng->d_mixer_proj, eng->d_q_buf, eng->d_k_buf, eng->d_v_buf,
+                             T, q_dim, c.head_dim, st);
+        } else {
+            launch_linear_bf16(eng->d_x_norm, lw.q_proj, eng->d_q_buf, T, false, st);
+            launch_linear_bf16(eng->d_x_norm, lw.k_proj, eng->d_k_buf, T, false, st);
+            launch_linear_bf16(eng->d_x_norm, lw.v_proj, eng->d_v_buf, T, false, st);
+        }
+        if (c.index_topk > 0u && lw.has_indexer) {
+            if (variant == 0u) {
+                run_attn_indexer_proj(eng, lw, eng->d_x_norm, T, st, /*k_only=*/true, 0u, 0u);
+            } else if (variant == 2u && T > c.index_topk) {
+                run_attn_indexer_proj(eng, lw, eng->d_x_norm, T, st, /*k_only=*/false,
+                                      c.index_topk, T - c.index_topk);
+            } else {
+                run_attn_indexer_proj(eng, lw, eng->d_x_norm, T, st, /*k_only=*/false, 0u, T);
+            }
+        }
+    }
+}
+
+void register_engine_immutable_wsf(M5Engine* eng, cudaStream_t st) {
+    if (!eng) return;
+    eng->wsf_owner_guard.owner = eng;
+    auto reg_w = [&](const M5LinearWeight& w) {
+        if (!w.data || w.rows == 0u || w.cols == 0u || (w.cols & 127u) != 0u) return;
+        if (w.format == M5_WEIGHT_MXFP8 && w.scale != nullptr) {
+            m5_prefill_register_immutable_wsf(eng, w.scale, w.rows, w.cols, /*is_nvfp4=*/false, st);
+        } else if (w.format == M5_WEIGHT_NVFP4) {
+            if (w.prefill_mxfp8_data != nullptr && w.prefill_mxfp8_scale != nullptr) {
+                m5_prefill_register_immutable_wsf(eng, w.prefill_mxfp8_scale, w.rows, w.cols, /*is_nvfp4=*/false, st);
+            } else if (w.scale != nullptr) {
+                m5_prefill_register_immutable_wsf(eng, w.scale, w.rows, w.cols, /*is_nvfp4=*/true, st);
+            }
+        }
+    };
+    for (const M5LayerWeights& lw : eng->layers) {
+        reg_w(lw.gdp_in_proj);
+        reg_w(lw.gdp_out_proj);
+        reg_w(lw.qkv_proj);
+        reg_w(lw.q_proj);
+        reg_w(lw.k_proj);
+        reg_w(lw.v_proj);
+        reg_w(lw.o_proj);
+        reg_w(lw.idx_q_proj);
+        reg_w(lw.idx_k_proj);
+        reg_w(lw.idx_w_proj);
+        reg_w(lw.mlp_up_proj);
+        reg_w(lw.mlp_down_proj);
+        reg_w(lw.fc1_latent_proj);
+        reg_w(lw.fc2_latent_proj);
+        reg_w(lw.shared_up_proj);
+        reg_w(lw.shared_down_proj);
+    }
+}
+
+bool ensure_prefill_capture_prealloc_for_t(M5Engine* eng, uint32_t min_T) {
+    if (!eng || eng->layers.empty()) return false;
+    register_engine_immutable_wsf(eng, eng->stream);
+    const M5ModelConfig& c = eng->cfg;
+    uint32_t max_K = c.hidden_size;
+    uint32_t max_M = c.hidden_size;
+    auto track_w = [&](const M5LinearWeight& w) {
+        if (!w.data) return;
+        if (w.cols > max_K) max_K = w.cols;
+        if (w.rows > max_M) max_M = w.rows;
+    };
+    for (const M5LayerWeights& lw : eng->layers) {
+        track_w(lw.gdp_in_proj);    track_w(lw.gdp_out_proj);
+        track_w(lw.qkv_proj);       track_w(lw.q_proj);
+        track_w(lw.k_proj);         track_w(lw.v_proj);
+        track_w(lw.o_proj);         track_w(lw.idx_q_proj);
+        track_w(lw.idx_k_proj);     track_w(lw.idx_w_proj);
+        track_w(lw.mlp_up_proj);    track_w(lw.mlp_down_proj);
+        track_w(lw.fc1_latent_proj); track_w(lw.fc2_latent_proj);
+        track_w(lw.shared_up_proj); track_w(lw.shared_down_proj);
+    }
+    const uint32_t prealloc_T = std::max(min_T, eng->max_work_tokens);
+    return m5_prefill_prealloc_for_capture(
+        prealloc_T, max_K, max_M,
+        c.n_routed_experts, c.num_experts_per_tok, c.moe_latent_size,
+        eng->stream);
+}
+
+bool warmup_prefill_chunk_graphs(M5Engine* eng) {
+    if (!eng) return false;
+    eng->prefill_graphs.destroy();
+    const uint32_t T = eng->opts.prefill_chunk;
+    if (!eng->opts.use_cuda_graph || !m5_prefill_graph_enabled() ||
+        T < 64u || T > eng->max_work_tokens || eng->layers.empty()) {
+        return true;
+    }
+
+    const M5ModelConfig& c = eng->cfg;
+    if (!ensure_prefill_capture_prealloc_for_t(eng, T)) {
+        return true; /* cleanly stay on eager prefill */
+    }
+    if (!ensure_decode_graph_resources(eng) || !eng->decode_graphs.capture_stream) {
+        return true;
+    }
+
+    M5Engine::M5PrefillGraphCache& pg = eng->prefill_graphs;
+    pg.breaks.clear();
+    for (uint32_t l = 0u; l < c.num_hidden_layers; ++l) {
+        const M5LayerWeights& lw = eng->layers[l];
+        if (lw.type == M5_LAYER_GDP || lw.type == M5_LAYER_SHORTCUT_MOE_GDP) {
+            pg.breaks.push_back(M5Engine::M5PrefillBreak{l, false, false});
+        } else if (lw.type == M5_LAYER_FULL_ATTN || lw.type == M5_LAYER_SHORTCUT_MOE_ATTN) {
+            pg.breaks.push_back(M5Engine::M5PrefillBreak{l, true, (c.index_topk > 0u && lw.has_indexer)});
+        }
+    }
+    const uint32_t n_breaks = static_cast<uint32_t>(pg.breaks.size());
+    const uint32_t n_segs   = n_breaks + 1u;
+    pg.segs.resize(n_segs);
+    pg.captured_T   = T;
+    pg.has_straddle = (c.index_topk > 0u && T > c.index_topk);
+
+    cudaStream_t cap_st = eng->decode_graphs.capture_stream;
+    auto capture_one = [&](uint32_t seg_idx, uint32_t variant) -> bool {
+        M5DecodeGraphSlot& slot = pg.segs[seg_idx][variant];
+        if (cudaStreamBeginCapture(cap_st, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
+            cudaGetLastError();
+            slot.failed = true;
+            return false;
+        }
+        enqueue_prefill_segment(eng, seg_idx, T, variant, cap_st);
+        const cudaError_t ce = cudaStreamEndCapture(cap_st, &slot.graph);
+        if (ce != cudaSuccess || !slot.graph) {
+            if (slot.graph) { cudaGraphDestroy(slot.graph); slot.graph = nullptr; }
+            cudaGetLastError();
+            slot.failed = true;
+            return false;
+        }
+        const cudaError_t ie = cudaGraphInstantiate(&slot.exec, slot.graph, 0);
+        cudaGraphDestroy(slot.graph);
+        slot.graph = nullptr;
+        if (ie != cudaSuccess || !slot.exec) {
+            slot.exec  = nullptr;
+            cudaGetLastError();
+            slot.failed = true;
+            return false;
+        }
+        if (eng->stream) {
+            (void)cudaGraphUpload(slot.exec, eng->stream);
+        }
+        return true;
+    };
+
+    bool all_ok = true;
+    for (uint32_t s = 0u; s < n_breaks && all_ok; ++s) {
+        if (!capture_one(s, 0u)) { all_ok = false; break; }
+        if (pg.breaks[s].is_attn && pg.breaks[s].has_indexer) {
+            if (!capture_one(s, 1u)) { all_ok = false; break; }
+            if (pg.has_straddle && !capture_one(s, 2u)) { all_ok = false; break; }
+        }
+    }
+    if (all_ok) {
+        if (!capture_one(n_breaks, 0u) || !capture_one(n_breaks, 1u)) {
+            all_ok = false;
+        }
+    }
+
+    if (!all_ok) {
+        std::fprintf(stderr, "[m5_engine] Prefill chunk CUDA Graph warmup fell back to eager for T=%u\n", T);
+        pg.destroy();
+        return true;
+    }
+    pg.ready = true;
+    return true;
+}
+
+bool try_run_prefill_chunk_graphed(M5Engine* eng, uint32_t sess, uint32_t start_pos, uint32_t T,
+                                   bool tail_last_only) {
+    if (!eng || !eng->opts.use_cuda_graph || !m5_prefill_graph_enabled()) return false;
+    const M5Engine::M5PrefillGraphCache& pg = eng->prefill_graphs;
+    if (!pg.ready || T != pg.captured_T) return false;
+
+    const M5ModelConfig& c = eng->cfg;
+    const bool has_sdsa    = (c.index_topk > 0u);
+    const bool need_sparse = has_sdsa && (start_pos + T > c.index_topk);
+    const bool is_straddle = need_sparse && (start_pos < c.index_topk);
+    if (is_straddle && !(start_pos == 0u && pg.has_straddle)) {
+        return false;
+    }
+
+    const uint32_t attn_var = !need_sparse ? 0u : (is_straddle ? 2u : 1u);
+    const uint32_t tail_var = tail_last_only ? 1u : 0u;
+    const uint32_t n_breaks = static_cast<uint32_t>(pg.breaks.size());
+
+    const size_t conv_stride = (size_t)c.gdp_conv_dim() * (c.gdp_conv_kernel - 1u);
+    const size_t ssm_stride  = (size_t)c.gdp_num_heads * c.gdp_key_head_dim * c.gdp_head_dim;
+    const int32_t* page_table = eng->d_page_tables + (size_t)sess * eng->max_pages_per_seq;
+    cudaStream_t st = eng->stream;
+
+    for (uint32_t s = 0u; s < n_breaks; ++s) {
+        const M5Engine::M5PrefillBreak& br = pg.breaks[s];
+        const uint32_t var = (br.is_attn && br.has_indexer) ? attn_var : 0u;
+        cudaGraphExec_t exec = pg.segs[s][var].exec;
+        if (!exec || cudaGraphLaunch(exec, st) != cudaSuccess) return false;
+
+        const M5LayerWeights& lw = eng->layers[br.layer_idx];
+        if (!br.is_attn) {
+            const uint32_t g = lw.gdp_idx;
+            launch_gdp_prefill(
+                eng->d_mixer_proj, lw.gdp_conv_w, lw.gdp_A_log, lw.gdp_dt_bias, lw.gdp_norm_w,
+                eng->gdp_conv_states[g] + (size_t)sess * conv_stride,
+                eng->gdp_ssm_states[g]  + (size_t)sess * ssm_stride,
+                eng->d_mixer_tmp, T,
+                c.gdp_num_heads, c.gdp_key_head_dim, c.gdp_head_dim,
+                c.gdp_conv_kernel, c.gdp_num_householder,
+                c.gdp_norm_eps, c.gdp_has_g_clamp, c.gdp_g_clamp_value, st);
+        } else {
+            const uint32_t a = lw.attn_idx;
+            const bool use_sdsa_l    = (c.index_topk > 0u && lw.has_indexer);
+            const bool need_sparse_l = use_sdsa_l && (start_pos + T > c.index_topk);
+            const uint32_t sdsa_row_off  = (need_sparse_l && start_pos < c.index_topk) ? (c.index_topk - start_pos) : 0u;
+            const uint32_t sdsa_t_sparse = need_sparse_l ? (T - sdsa_row_off) : 0u;
+
+            launch_kv_write_prefill_ex(
+                eng->d_k_buf, eng->d_v_buf, use_sdsa_l ? eng->d_idx_k : nullptr,
+                eng->k_pools[a], eng->v_pools[a],
+                eng->kv_fp8 ? eng->k_scale_pools[a] : nullptr,
+                eng->kv_fp8 ? eng->v_scale_pools[a] : nullptr,
+                use_sdsa_l ? eng->idx_k_pools[a] : nullptr,
+                (use_sdsa_l && eng->idx_fp8) ? eng->idx_k_scale_pools[a] : nullptr,
+                page_table, start_pos, T,
+                M5_KV_PAGE_TOKENS, c.head_dim, c.index_head_dim, eng->kv_fp8, eng->idx_fp8, st);
+
+            if (need_sparse_l) {
+                constexpr size_t kSdsaBudgetBytes = 256ull * 1024ull * 1024ull;
+                const size_t alloc_stride = ((size_t)eng->opts.max_ctx + 3u) & ~size_t(3u);
+                const size_t alloc_row_b  = alloc_stride * sizeof(float);
+                const uint32_t budget_rows = (alloc_row_b > 0u)
+                    ? static_cast<uint32_t>(std::min<size_t>((size_t)eng->max_work_tokens, kSdsaBudgetBytes / alloc_row_b))
+                    : eng->max_work_tokens;
+                const uint32_t alloc_rows = std::min<uint32_t>(
+                    eng->max_work_tokens,
+                    std::max<uint32_t>(std::max<uint32_t>(64u, eng->opts.max_batch), budget_rows));
+                const size_t cap_floats  = (size_t)alloc_rows * alloc_stride;
+                const size_t step_stride = ((size_t)(start_pos + T) + 3u) & ~size_t(3u);
+                uint32_t sub_cap = (step_stride > 0u)
+                    ? static_cast<uint32_t>(std::min<size_t>((size_t)eng->max_work_tokens, cap_floats / step_stride))
+                    : eng->max_work_tokens;
+                if (sub_cap >= 16u) sub_cap &= ~15u;
+                if (sub_cap == 0u)  sub_cap = 1u;
+                if (const char* env = std::getenv("SPARKLES_M5_SDSA_SCORE_MAX_ROWS")) {
+                    if (env[0] != '\0') {
+                        const unsigned long v = std::strtoul(env, nullptr, 10);
+                        if (v > 0ul && (uint32_t)v < sub_cap) sub_cap = (uint32_t)v;
+                    }
+                }
+                const uint32_t idx_q_stride = (lw.idx_multi_head ? lw.idx_n_heads : 1u) * c.index_head_dim;
+                for (uint32_t sub_off = 0u; sub_off < sdsa_t_sparse; sub_off += sub_cap) {
+                    const uint32_t sub_T = std::min(sub_cap, sdsa_t_sparse - sub_off);
+                    launch_sdsa_select_topk_ex(
+                        eng->d_idx_q + (size_t)sub_off * idx_q_stride,
+                        eng->idx_k_pools[a],
+                        eng->idx_fp8 ? eng->idx_k_scale_pools[a] : nullptr,
+                        page_table, start_pos + sdsa_row_off + sub_off, sub_T,
+                        M5_KV_PAGE_TOKENS, c.index_head_dim, c.index_topk,
+                        eng->d_sdsa_scores,
+                        eng->d_sdsa_topk + (size_t)(sdsa_row_off + sub_off) * c.index_topk,
+                        eng->d_sdsa_counts + sdsa_row_off + sub_off,
+                        eng->idx_fp8, st,
+                        lw.idx_multi_head ? (eng->d_idx_w + (size_t)sub_off * lw.idx_n_heads) : nullptr,
+                        lw.idx_n_heads);
+                }
+            }
+
+            launch_nope_mqa_prefill(
+                eng->d_q_buf, eng->k_pools[a], eng->v_pools[a],
+                eng->kv_fp8 ? eng->k_scale_pools[a] : nullptr,
+                eng->kv_fp8 ? eng->v_scale_pools[a] : nullptr,
+                page_table,
+                need_sparse_l ? eng->d_sdsa_topk : nullptr,
+                need_sparse_l ? eng->d_sdsa_counts : nullptr,
+                eng->d_mixer_tmp, start_pos, T,
+                c.num_attention_heads, c.head_dim,
+                M5_KV_PAGE_TOKENS, c.index_topk,
+                1.0f / std::sqrt((float)c.head_dim), eng->kv_fp8, st);
+        }
+    }
+
+    cudaGraphExec_t tail_exec = pg.segs[n_breaks][tail_var].exec;
+    return tail_exec != nullptr && cudaGraphLaunch(tail_exec, st) == cudaSuccess;
+}
+
 size_t kv_pg_data_b(const M5ModelConfig& c, bool fp8) {
     return (size_t)M5_KV_PAGE_TOKENS * c.head_dim * (fp8 ? 1u : 2u);
+}
+
+size_t kv_pg_scale_b(const M5ModelConfig& c, bool fp8) {
+    return fp8 ? (size_t)M5_KV_PAGE_TOKENS * (c.head_dim / 32u) * sizeof(float) : 0u;
+}
+
+size_t kv_pg_idx_b(const M5ModelConfig& c, bool idx_fp8) {
+    return (c.index_topk > 0u)
+        ? (size_t)M5_KV_PAGE_TOKENS * c.index_head_dim * (idx_fp8 ? 1u : 2u)
+        : 0u;
+}
+
+size_t kv_pg_idx_scale_b(const M5ModelConfig& c, bool idx_fp8) {
+    return (c.index_topk > 0u && idx_fp8)
+        ? (size_t)M5_KV_PAGE_TOKENS * (c.index_head_dim / 32u) * sizeof(float)
+        : 0u;
+}
+
+size_t m5_eng_vmm_chunk_for_bytes(size_t bytes) {
+    if (bytes >= (256ULL << 20)) return (4ULL << 20);
+    if (bytes >= (2ULL << 20))   return (2ULL << 20);
+    return (4ULL << 20);
+}
+
+bool m5_eng_vmm_demand_enabled() {
+    const char* env = std::getenv("SPARKLES_M5_VMM_DEMAND");
+    if (env != nullptr && env[0] != '\0') {
+        return std::strcmp(env, "0") != 0;
+    }
+    return true;
+}
+
+uint64_t m5_read_proc_memtotal_bytes() {
+    std::ifstream f("/proc/meminfo");
+    if (f) {
+        std::string line;
+        while (std::getline(f, line)) {
+            if (line.compare(0, 9, "MemTotal:") == 0) {
+                const char* p = line.c_str() + 9;
+                while (*p == ' ' || *p == '\t') ++p;
+                const unsigned long long kib = std::strtoull(p, nullptr, 10);
+                if (kib > 0ull) return (uint64_t)kib * 1024ull;
+            }
+        }
+    }
+    size_t free_b = 0u, tot_b = 0u;
+    if (cudaMemGetInfo(&free_b, &tot_b) == cudaSuccess && tot_b > 0u) {
+        return (uint64_t)tot_b;
+    }
+    return 0ull;
+}
+
+inline uint32_t m5_decode_graph_bucket(uint32_t B, uint32_t max_batch) noexcept {
+    if (B <= 8u) return B;
+    uint32_t bk = B;
+    if (B <= 12u)      bk = 12u;
+    else if (B <= 16u) bk = 16u;
+    else if (B <= 24u) bk = 24u;
+    else if (B <= 32u) bk = 32u;
+    return std::min(bk, max_batch);
+}
+
+bool m5_kv_ensure_pages_mapped(M5Engine* eng, uint32_t min_pages, cudaStream_t zero_stream) {
+    if (!eng || min_pages == 0u) return true;
+    M5EngineVmmState& v = eng->vmm;
+    if (!v.kv_active) {
+        return m5_vmm_ensure_kv_pages_mapped(eng, min_pages, zero_stream);
+    }
+    if (min_pages <= v.kv_mapped_pages.load(std::memory_order_acquire)) return true;
+    if (min_pages > v.kv_pool_pages) return false;
+
+    std::lock_guard<std::mutex> lk(v.kv_mu);
+    if (min_pages <= v.kv_mapped_pages.load(std::memory_order_relaxed)) return true;
+
+    auto map_list = [&](const std::vector<sparkles::VmmSlab*>& slabs, size_t req_bytes) -> bool {
+        if (req_bytes == 0u || slabs.empty()) return true;
+        for (sparkles::VmmSlab* slab : slabs) {
+            if (!slab) continue;
+            const size_t before = slab->mapped();
+            if (!slab->ensure_mapped(req_bytes, zero_stream)) {
+                std::fprintf(stderr, "[m5_engine] KV VmmSlab::ensure_mapped(%zu B) failed\n", req_bytes);
+                return false;
+            }
+            const size_t after = slab->mapped();
+            if (after > before) {
+                const size_t delta = after - before;
+                v.kv_mapped_bytes.fetch_add((uint64_t)delta, std::memory_order_relaxed);
+                eng->gpu_bytes += delta;
+            }
+        }
+        return true;
+    };
+
+    if (!map_list(v.kv_data_slabs,     (size_t)min_pages * v.pg_data_b))      return false;
+    if (!map_list(v.kv_scale_slabs,    (size_t)min_pages * v.pg_scale_b))     return false;
+    if (!map_list(v.idx_k_slabs,       (size_t)min_pages * v.pg_idx_b))       return false;
+    if (!map_list(v.idx_k_scale_slabs, (size_t)min_pages * v.pg_idx_scale_b)) return false;
+
+    v.kv_mapped_pages.store(min_pages, std::memory_order_release);
+    return true;
+}
+
+bool m5_kv_ensure_session_mapped(M5Engine* eng, uint32_t sess, uint32_t end_pos, cudaStream_t zero_stream) {
+    if (!eng || sess >= eng->opts.max_batch || end_pos == 0u) return true;
+    if (!eng->vmm.kv_active) {
+        return m5_vmm_ensure_session_kv_mapped(eng, sess, end_pos, zero_stream);
+    }
+    const uint32_t clamped = std::min(end_pos, eng->opts.max_ctx);
+    const uint32_t need_pages = (clamped + M5_KV_PAGE_TOKENS - 1u) / M5_KV_PAGE_TOKENS;
+    if (need_pages == 0u) return true;
+    if (!eng->opts.paged_kv) {
+        const uint32_t max_phys = static_cast<uint32_t>(
+            std::min<uint64_t>(eng->kv_pool_pages, (uint64_t)sess * eng->max_pages_per_seq + need_pages));
+        return m5_kv_ensure_pages_mapped(eng, max_phys, zero_stream);
+    }
+    const int32_t* pt = eng->h_page_tables.data() + (size_t)sess * eng->max_pages_per_seq;
+    const uint32_t limit = std::min(need_pages, eng->max_pages_per_seq);
+    uint32_t max_phys_plus_1 = 0u;
+    for (uint32_t p = 0u; p < limit; ++p) {
+        const int32_t phys = pt[p];
+        if (phys >= 0 && (uint32_t)phys < eng->kv_pool_pages) {
+            const uint32_t end_p = (uint32_t)phys + 1u;
+            if (end_p > max_phys_plus_1) max_phys_plus_1 = end_p;
+        }
+    }
+    return (max_phys_plus_1 > 0u) ? m5_kv_ensure_pages_mapped(eng, max_phys_plus_1, zero_stream) : true;
+}
+
+bool m5_gdp_ensure_slot_mapped(M5Engine* eng, uint32_t sess, cudaStream_t zero_stream) {
+    if (!eng) return false;
+    M5EngineVmmState& v = eng->vmm;
+    if (!v.gdp_active || eng->num_gdp_layers == 0u) return true;
+    if (sess >= v.gdp_total_slots) return false;
+    if (sess < v.gdp_contig_slots.load(std::memory_order_acquire)) return true;
+
+    std::lock_guard<std::mutex> lk(v.gdp_mu);
+    if (sess < v.gdp_slot_mapped.size() && v.gdp_slot_mapped[sess] != 0u) return true;
+
+    const size_t conv_off = (size_t)sess * v.gdp_conv_stride_b;
+    const size_t ssm_off  = (size_t)sess * v.gdp_ssm_stride_b;
+    for (uint32_t g = 0u; g < eng->num_gdp_layers; ++g) {
+        if (g < v.gdp_conv_slabs.size() && v.gdp_conv_slabs[g] && v.gdp_conv_stride_b > 0u) {
+            const size_t before = v.gdp_conv_slabs[g]->mapped();
+            if (!v.gdp_conv_slabs[g]->ensure_range_mapped(conv_off, v.gdp_conv_stride_b, zero_stream)) {
+                return false;
+            }
+            const size_t after = v.gdp_conv_slabs[g]->mapped();
+            if (after > before) {
+                const size_t delta = after - before;
+                v.gdp_mapped_bytes.fetch_add((uint64_t)delta, std::memory_order_relaxed);
+                eng->gpu_bytes += delta;
+            }
+        }
+        if (g < v.gdp_ssm_slabs.size() && v.gdp_ssm_slabs[g] && v.gdp_ssm_stride_b > 0u) {
+            const size_t before = v.gdp_ssm_slabs[g]->mapped();
+            if (!v.gdp_ssm_slabs[g]->ensure_range_mapped(ssm_off, v.gdp_ssm_stride_b, zero_stream)) {
+                return false;
+            }
+            const size_t after = v.gdp_ssm_slabs[g]->mapped();
+            if (after > before) {
+                const size_t delta = after - before;
+                v.gdp_mapped_bytes.fetch_add((uint64_t)delta, std::memory_order_relaxed);
+                eng->gpu_bytes += delta;
+            }
+        }
+    }
+    if (sess < v.gdp_slot_mapped.size()) {
+        v.gdp_slot_mapped[sess] = 1u;
+        uint32_t contig = v.gdp_contig_slots.load(std::memory_order_relaxed);
+        while (contig < v.gdp_slot_mapped.size() && v.gdp_slot_mapped[contig] != 0u) {
+            ++contig;
+        }
+        v.gdp_contig_slots.store(contig, std::memory_order_release);
+    }
+    return true;
 }
 
 } /* anonymous namespace */
@@ -3224,16 +3900,32 @@ bool m5_engine_ensure_graph_resources(M5Engine* eng) {
 bool m5_engine_warmup_serving_graphs(M5Engine* eng, double* out_warmup_ms) {
     if (out_warmup_ms) *out_warmup_ms = 0.0;
     if (!eng) return false;
-    if (!eng->opts.use_cuda_graph) return true;
 
     const auto t0 = std::chrono::steady_clock::now();
+    /* Wave 23C: Build compact O(1) Tekken numeric token table once for Cycle/Counter Suffix. */
+    m5_ensure_vocab_num_table(eng);
+    /* Wave 22A: Pre-transpose immutable dense MXFP8/NVFP4 W_sf_T and init pinned token ring
+     * even when CUDA graphs are disabled so A/B runs get zero-sync chunk handoff & cached W_sf_T. */
+    register_engine_immutable_wsf(eng, eng->stream);
+    eng->prefill_tok_ring.init(eng->max_work_tokens);
+
+    if (!eng->opts.use_cuda_graph) {
+        cudaStreamSynchronize(eng->stream);
+        if (out_warmup_ms) {
+            *out_warmup_ms = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - t0).count();
+        }
+        return true;
+    }
+
     if (!ensure_decode_graph_resources(eng)) return false;
 
-    /* Ensure dummy warmup KV page(s) are physically backed before graph capture/upload. */
+    /* Ensure dummy warmup KV page(s) and GDP slot 0 are physically backed before graph capture/upload. */
     if (eng->kv_pool_pages > 0u) {
-        if (!m5_vmm_ensure_kv_pages_mapped(eng, 1u, eng->stream)) return false;
-        if (!m5_vmm_ensure_session_kv_mapped(eng, 0u, 1u, eng->stream)) return false;
+        if (!m5_kv_ensure_pages_mapped(eng, 1u, eng->stream)) return false;
+        if (!m5_kv_ensure_session_mapped(eng, 0u, 1u, eng->stream)) return false;
     }
+    if (!m5_gdp_ensure_slot_mapped(eng, 0u, eng->stream)) return false;
 
     /* Pre-zero transient per-step input buffers (never touches session KV/GDP state). */
     const uint32_t max_b = eng->opts.max_batch;
@@ -3256,19 +3948,19 @@ bool m5_engine_warmup_serving_graphs(M5Engine* eng, double* out_warmup_ms) {
     } guard(eng);
 
     const uint32_t cap_b = std::min(max_b, M5DecodeGraphCache::MAX_GRAPH_B);
-    const uint32_t full_cap = std::min(cap_b, 32u);
     const bool capture_sparse = engine_has_sdsa_layers(eng) && (eng->opts.max_ctx > eng->cfg.index_topk);
     const bool capture_q2     = m5_engine_has_lm_head_q2(eng);
     const bool capture_stoch  = m5_has_exact_stoch_screen(eng);
+    const bool prune_exact_full = capture_q2 && capture_stoch;
     const uint32_t q2_max_t    = capture_q2 ? eng->q2_lm_head->max_T : 0u;
     const uint32_t stoch_max_t = capture_stoch ? eng->q2_lm_head->stoch_max_T : 0u;
 
     bool ok = true;
-    /* Pre-capture every active batch size B = 1..min(max_batch, 32) so c1 AR and c1..c32
-     * continuous-batching serving waves (including partial drain waves) incur 0 lazy captures. */
-    for (uint32_t b = 1u; b <= full_cap; ++b) {
-        if (!ensure_decode_graph(eng, b, false, M5LmHeadMode::kExactFull)) ok = false;
-        if (capture_sparse && !ensure_decode_graph(eng, b, true, M5LmHeadMode::kExactFull)) ok = false;
+    auto warm_decode_b = [&](uint32_t b, bool warm_exact_full) {
+        if (warm_exact_full) {
+            if (!ensure_decode_graph(eng, b, false, M5LmHeadMode::kExactFull)) ok = false;
+            if (capture_sparse && !ensure_decode_graph(eng, b, true, M5LmHeadMode::kExactFull)) ok = false;
+        }
         if (capture_q2 && b <= q2_max_t) {
             if (!ensure_decode_graph(eng, b, false, M5LmHeadMode::kQ2Greedy)) ok = false;
             if (capture_sparse && !ensure_decode_graph(eng, b, true, M5LmHeadMode::kQ2Greedy)) ok = false;
@@ -3277,37 +3969,40 @@ bool m5_engine_warmup_serving_graphs(M5Engine* eng, double* out_warmup_ms) {
             if (!ensure_decode_graph(eng, b, false, M5LmHeadMode::kExactStoch)) ok = false;
             if (capture_sparse && !ensure_decode_graph(eng, b, true, M5LmHeadMode::kExactStoch)) ok = false;
         }
+    };
+
+    /* Stage 3B-1: Keep b = 1..8 exact (B=1 also keeps ExactFull pre-warmed for echo/logprobs/penalties),
+     * bucket b = 9..32 into {12, 16, 24, 32}, and lazy-capture ExactFull for B >= 2 when both Q2Greedy
+     * and ExactStoch are active (cutting ~366 -> ~168 44-layer graphs while preserving lazy_graph_captures == 0). */
+    const uint32_t exact_cap = std::min(cap_b, 8u);
+    for (uint32_t b = 1u; b <= exact_cap; ++b) {
+        const bool warm_full = (b == 1u) || !prune_exact_full;
+        warm_decode_b(b, warm_full);
     }
-    if (cap_b > 32u) {
-        if (cap_b >= 64u) {
-            if (!ensure_decode_graph(eng, 64u, false, M5LmHeadMode::kExactFull)) ok = false;
-            if (capture_sparse && !ensure_decode_graph(eng, 64u, true, M5LmHeadMode::kExactFull)) ok = false;
-            if (capture_q2 && 64u <= q2_max_t) {
-                if (!ensure_decode_graph(eng, 64u, false, M5LmHeadMode::kQ2Greedy)) ok = false;
-                if (capture_sparse && !ensure_decode_graph(eng, 64u, true, M5LmHeadMode::kQ2Greedy)) ok = false;
+    if (cap_b > 8u) {
+        const uint32_t buckets[4] = {12u, 16u, 24u, 32u};
+        uint32_t last_b = exact_cap;
+        for (uint32_t raw_b : buckets) {
+            const uint32_t b = std::min(raw_b, cap_b);
+            if (b > last_b) {
+                warm_decode_b(b, !prune_exact_full);
+                last_b = b;
             }
-            if (capture_stoch && 64u <= stoch_max_t) {
-                if (!ensure_decode_graph(eng, 64u, false, M5LmHeadMode::kExactStoch)) ok = false;
-                if (capture_sparse && !ensure_decode_graph(eng, 64u, true, M5LmHeadMode::kExactStoch)) ok = false;
-            }
+            if (b >= cap_b) break;
         }
-        if (cap_b != 64u) {
-            if (!ensure_decode_graph(eng, cap_b, false, M5LmHeadMode::kExactFull)) ok = false;
-            if (capture_sparse && !ensure_decode_graph(eng, cap_b, true, M5LmHeadMode::kExactFull)) ok = false;
-            if (capture_q2 && cap_b <= q2_max_t) {
-                if (!ensure_decode_graph(eng, cap_b, false, M5LmHeadMode::kQ2Greedy)) ok = false;
-                if (capture_sparse && !ensure_decode_graph(eng, cap_b, true, M5LmHeadMode::kQ2Greedy)) ok = false;
+        if (cap_b > 32u) {
+            if (cap_b >= 64u && last_b < 64u) {
+                warm_decode_b(64u, !prune_exact_full);
+                last_b = 64u;
             }
-            if (capture_stoch && cap_b <= stoch_max_t) {
-                if (!ensure_decode_graph(eng, cap_b, false, M5LmHeadMode::kExactStoch)) ok = false;
-                if (capture_sparse && !ensure_decode_graph(eng, cap_b, true, M5LmHeadMode::kExactStoch)) ok = false;
+            if (cap_b != last_b) {
+                warm_decode_b(cap_b, !prune_exact_full);
             }
         }
     }
 
-    /* Pre-capture Fork-Join B == 1 (K in {2,3,4,6,8} matching controller kd) and B = 2..max_spec_b
-     * (K = 2..4) verify graphs AND greedy+stochastic MTP draft graphs (never executes kernels,
-     * leaving KV/GDP/MTP state 100% pristine and lazy_graph_captures == 0). */
+    /* Pre-capture Fork-Join B == 1 (K = 2..8 incl. K=5/7) and B = 2..max_spec_b (K = 2..4)
+     * verify graphs (Q2Greedy + ExactStoch; ExactFull lazy when both are active) AND draft graphs. */
     if (eng->mtp && m5_mtp_is_ready(eng->mtp)) {
         const uint32_t max_vk = std::min(1u + m5_mtp_depth(eng->mtp), M5DecodeGraphCache::MAX_VERIFY_K);
         const uint32_t max_vb = std::min({m5_mtp_max_batch_spec(eng->mtp),
@@ -3317,9 +4012,10 @@ bool m5_engine_warmup_serving_graphs(M5Engine* eng, double* out_warmup_ms) {
             const uint32_t k_cap = (b == 1u) ? max_vk : M5DecodeGraphCache::MAX_VERIFY_BATCH_K;
             const uint32_t b_max_vk = std::min(1u + m5_mtp_max_kd_for_batch(eng->mtp, b), k_cap);
             for (uint32_t k = 2u; k <= b_max_vk; ++k) {
-                if (b == 1u && !m5_mtp_is_b1_graph_kd(eng->mtp, k - 1u)) continue;
-                if (!ensure_verify_graph(eng, b, k, false, M5LmHeadMode::kExactFull)) ok = false;
-                if (capture_sparse && !ensure_verify_graph(eng, b, k, true, M5LmHeadMode::kExactFull)) ok = false;
+                if (!prune_exact_full) {
+                    if (!ensure_verify_graph(eng, b, k, false, M5LmHeadMode::kExactFull)) ok = false;
+                    if (capture_sparse && !ensure_verify_graph(eng, b, k, true, M5LmHeadMode::kExactFull)) ok = false;
+                }
                 if (capture_q2 && (b * k) <= q2_max_t) {
                     if (!ensure_verify_graph(eng, b, k, false, M5LmHeadMode::kQ2Greedy)) ok = false;
                     if (capture_sparse && !ensure_verify_graph(eng, b, k, true, M5LmHeadMode::kQ2Greedy)) ok = false;
@@ -3330,11 +4026,14 @@ bool m5_engine_warmup_serving_graphs(M5Engine* eng, double* out_warmup_ms) {
                 }
             }
         }
-        /* Wave 21A: Pre-capture B == 1 linear Q2-greedy Suffix Big-Jump verify graphs (K in {16, 32})
+        /* Wave 21A / 23C: Pre-capture B == 1 linear Q2-greedy Suffix Big-Jump verify graphs (K in {16, 32, 64})
          * so high-confidence verbatim/structured jumps incur 0 lazy captures (dense & sparse). */
         const uint32_t bj_max_k = eng->suffix_runtime_enabled() ? m5_suffix_bigjump_max_k() : 0u;
         if (capture_q2 && bj_max_k >= 16u && m5_mtp_depth(eng->mtp) > 0u) {
-            const uint32_t bj_ks[M5DecodeGraphCache::NUM_BIGJUMP_K] = {16u, 32u};
+            if (bj_max_k >= 64u && eng->max_work_tokens >= 64u) {
+                (void)ensure_prefill_capture_prealloc_for_t(eng, 64u);
+            }
+            const uint32_t bj_ks[M5DecodeGraphCache::NUM_BIGJUMP_K] = {16u, 32u, 64u};
             for (uint32_t bj_k : bj_ks) {
                 if (bj_k > bj_max_k || bj_k > q2_max_t || bj_k > eng->max_work_tokens) continue;
                 if (!ensure_verify_graph(eng, 1u, bj_k, false, M5LmHeadMode::kQ2Greedy)) ok = false;
@@ -3401,7 +4100,12 @@ bool m5_engine_warmup_serving_graphs(M5Engine* eng, double* out_warmup_ms) {
         }
     }
 
+    /* Wave 22A: Pre-warm prefill chunk segment CUDA graphs (never executes kernels,
+     * leaves KV/GDP/MTP state 100% pristine and lazy_graph_captures == 0). */
+    if (!warmup_prefill_chunk_graphs(eng)) ok = false;
+
     cudaStreamSynchronize(eng->stream);
+    eng->prefill_tok_ring.mark_all_idle();
     eng->lazy_graph_captures.store(0ull, std::memory_order_relaxed);
     if (out_warmup_ms) {
         *out_warmup_ms = std::chrono::duration<double, std::milli>(
@@ -3412,6 +4116,7 @@ bool m5_engine_warmup_serving_graphs(M5Engine* eng, double* out_warmup_ms) {
 
 bool m5_engine_init_lm_head_q2(M5Engine* eng) {
     namespace q2ns = sparkles::sm121::lm_head_q2;
+    if (eng) m5_ensure_vocab_num_table(eng);
     if (!eng || !eng->opts.use_lm_head_q2) return true;
     const M5ModelConfig& c = eng->cfg;
     const M5LinearWeight& w = eng->lm_head;
@@ -3689,6 +4394,373 @@ uint64_t m5_engine_q2_fallbacks(const M5Engine* eng) {
     return eng ? eng->q2_fallbacks.load(std::memory_order_relaxed) : 0ull;
 }
 
+uint64_t m5_engine_stoch_calls(const M5Engine* eng) {
+    return (eng && eng->q2_lm_head) ? eng->q2_lm_head->stoch_calls.load(std::memory_order_relaxed) : 0ull;
+}
+
+uint64_t m5_engine_stoch_fallbacks(const M5Engine* eng) {
+    return (eng && eng->q2_lm_head) ? eng->q2_lm_head->stoch_fallbacks.load(std::memory_order_relaxed) : 0ull;
+}
+
+bool m5_engine_finalize_vmm_and_modules(M5Engine* eng,
+                                        bool enable_mtp,
+                                        bool enable_lm_head_q2,
+                                        uint32_t explicit_kv_pool_pages) {
+    if (!eng) return false;
+    const M5ModelConfig& c = eng->cfg;
+    M5EngineVmmState& v = eng->vmm;
+    int cur_dev = 0;
+    (void)cudaGetDevice(&cur_dev);
+
+    auto free_tracked_alloc = [&](void* ptr, size_t bytes) {
+        if (!ptr) return;
+        for (auto it = eng->gpu_allocs.begin(); it != eng->gpu_allocs.end(); ++it) {
+            if (it->ptr == ptr) {
+                if (it->dev != 0) cudaSetDevice(it->dev);
+                cudaFree(ptr);
+                if (it->dev != 0) cudaSetDevice(0);
+                eng->gpu_allocs.erase(it);
+                if (eng->gpu_bytes >= bytes) eng->gpu_bytes -= bytes;
+                else                         eng->gpu_bytes = 0u;
+                return;
+            }
+        }
+    };
+
+    const uint32_t pad_slots = (eng->opts.max_batch > 8u)
+        ? M5EngineVmmState::MAX_BUCKET_PAD_SLOTS
+        : 0u;
+    const uint32_t total_slots = eng->opts.max_batch + pad_slots;
+
+    /* 1. Replace eager GDP conv & SSM pools with demand-paged VmmSlab backing
+     *    (slot 0 mapped at boot, remaining slots + isolated bucket pad slots on demand)
+     *    BEFORE m5_mtp_create_from_engine() caches eng->gdp_*_states pointers! */
+    if (eng->num_gdp_layers > 0u) {
+        const size_t conv_stride_b = (size_t)c.gdp_conv_dim() * (c.gdp_conv_kernel - 1u) * sizeof(__nv_bfloat16);
+        const size_t ssm_stride_b  = (size_t)c.gdp_num_heads * c.gdp_key_head_dim * c.gdp_head_dim * sizeof(float);
+        const size_t conv_total_b  = (size_t)total_slots * conv_stride_b;
+        const size_t ssm_total_b   = (size_t)total_slots * ssm_stride_b;
+        const size_t old_conv_b    = (size_t)eng->opts.max_batch * conv_stride_b;
+        const size_t old_ssm_b     = (size_t)eng->opts.max_batch * ssm_stride_b;
+
+        std::vector<std::unique_ptr<sparkles::VmmSlab>> new_conv_slabs(eng->num_gdp_layers);
+        std::vector<std::unique_ptr<sparkles::VmmSlab>> new_ssm_slabs(eng->num_gdp_layers);
+        const bool demand_lazy = m5_eng_vmm_demand_enabled();
+        bool gdp_ok = true;
+        for (uint32_t g = 0u; g < eng->num_gdp_layers && gdp_ok; ++g) {
+            auto cs = std::make_unique<sparkles::VmmSlab>();
+            auto ss = std::make_unique<sparkles::VmmSlab>();
+            const size_t conv_init = demand_lazy ? conv_stride_b : conv_total_b;
+            const size_t ssm_init  = demand_lazy ? ssm_stride_b  : ssm_total_b;
+            if (!cs->reserve(conv_total_b, (2ULL << 20), conv_init, cur_dev) ||
+                !ss->reserve(ssm_total_b,  (2ULL << 20), ssm_init,  cur_dev)) {
+                gdp_ok = false;
+                break;
+            }
+            new_conv_slabs[g] = std::move(cs);
+            new_ssm_slabs[g]  = std::move(ss);
+        }
+        if (!gdp_ok) {
+            std::fprintf(stderr, "[m5_engine] Failed to reserve VmmSlab GDP state pools\n");
+            return false;
+        }
+        for (uint32_t g = 0u; g < eng->num_gdp_layers; ++g) {
+            free_tracked_alloc(eng->gdp_conv_states[g], old_conv_b);
+            free_tracked_alloc(eng->gdp_ssm_states[g],  old_ssm_b);
+            eng->gdp_conv_states[g] = static_cast<__nv_bfloat16*>(new_conv_slabs[g]->data());
+            eng->gdp_ssm_states[g]  = static_cast<float*>(new_ssm_slabs[g]->data());
+            const size_t mapped_b   = new_conv_slabs[g]->mapped() + new_ssm_slabs[g]->mapped();
+            eng->gpu_bytes += mapped_b;
+            v.gdp_mapped_bytes.fetch_add((uint64_t)mapped_b, std::memory_order_relaxed);
+        }
+        v.gdp_conv_slabs    = std::move(new_conv_slabs);
+        v.gdp_ssm_slabs     = std::move(new_ssm_slabs);
+        v.gdp_conv_stride_b = conv_stride_b;
+        v.gdp_ssm_stride_b  = ssm_stride_b;
+        v.gdp_total_slots   = total_slots;
+        v.gdp_slot_mapped.assign(total_slots, demand_lazy ? 0u : 1u);
+        if (total_slots > 0u) v.gdp_slot_mapped[0] = 1u;
+        v.gdp_contig_slots.store(demand_lazy ? (total_slots > 0u ? 1u : 0u) : total_slots,
+                                 std::memory_order_release);
+        v.gdp_active        = true;
+    }
+
+    /* 2. Extend per-slot device tables for isolated bucketed-decode pad slots when max_batch > 8 */
+    if (pad_slots > 0u) {
+        const size_t old_pt_bytes = (size_t)eng->opts.max_batch * eng->max_pages_per_seq * sizeof(int32_t);
+        const size_t new_pt_elems = (size_t)total_slots * eng->max_pages_per_seq;
+        int32_t* new_d_pt = eng->alloc_gpu<int32_t>(new_pt_elems);
+        if (!new_d_pt) return false;
+        free_tracked_alloc(eng->d_page_tables, old_pt_bytes);
+        eng->d_page_tables = new_d_pt;
+        eng->h_page_tables.assign(new_pt_elems, -1);
+
+        const size_t old_sm_bytes = (size_t)eng->opts.max_batch * eng->seen_mask_words * sizeof(uint32_t);
+        const size_t new_sm_elems = (size_t)total_slots * eng->seen_mask_words;
+        uint32_t* new_d_sm = eng->alloc_gpu<uint32_t>(new_sm_elems);
+        if (!new_d_sm) return false;
+        free_tracked_alloc(eng->d_seen_mask, old_sm_bytes);
+        eng->d_seen_mask = new_d_sm;
+        cudaMemset(eng->d_seen_mask, 0, new_sm_elems * sizeof(uint32_t));
+
+        if (eng->steer_slot_cap < total_slots) {
+            const M5SlotSteeringDev inactive_steer{-1, 0.0f, 0.0f, 0u, {0u, 0u, 0u}};
+            eng->steer_slot_cap = total_slots;
+            eng->h_slot_steer_decode.resize(total_slots, inactive_steer);
+            eng->h_slot_steer_prefill.resize(total_slots, inactive_steer);
+        }
+        v.pad_slot_base  = eng->opts.max_batch;
+        v.pad_slot_count = pad_slots;
+        v.pad_slot_ready = true;
+    }
+
+    /* 3. Initialize MTP now that eng->gdp_*_states hold stable VmmSlab virtual addresses */
+    eng->opts.use_mtp = enable_mtp;
+    if (eng->opts.use_mtp && c.num_nextn_predict_layers > 0u) {
+        eng->mtp = m5_mtp_create_from_engine(eng, eng->model_dir.c_str(),
+                                             eng->opts.mtp_depth, eng->opts.mtp_adaptive);
+    }
+
+    /* 4. Initialize Q2 greedy + AffQ4-b64 exact stochastic lm_head screening */
+    eng->opts.use_lm_head_q2 = enable_lm_head_q2;
+    if (const char* env_q2 = std::getenv("SPARKLES_M5_LM_HEAD_Q2")) {
+        if (env_q2[0] != '\0' && std::strcmp(env_q2, "0") == 0) {
+            eng->opts.use_lm_head_q2 = false;
+        }
+    }
+    if (eng->opts.use_lm_head_q2) {
+        if (!m5_engine_init_lm_head_q2(eng)) {
+            std::fprintf(stderr, "[m5_engine] Warning: Q2 greedy lm_head init failed; falling back to exact lm_head\n");
+        }
+    }
+
+    /* 5. Compute UMA-aware kv_pool_pages cap (when explicit_kv_pool_pages == 0) and
+     *    install engine-owned VmmSlab KV + DSA indexer pools with live trim_above support. */
+    const size_t pg_data_b      = kv_pg_data_b(c, eng->kv_fp8);
+    const size_t pg_scale_b     = kv_pg_scale_b(c, eng->kv_fp8);
+    const size_t pg_idx_b       = kv_pg_idx_b(c, eng->idx_fp8);
+    const size_t pg_idx_scale_b = kv_pg_idx_scale_b(c, eng->idx_fp8);
+    const size_t bytes_per_page = (size_t)eng->num_attn_layers *
+        (2u * pg_data_b + 2u * pg_scale_b + pg_idx_b + pg_idx_scale_b);
+
+    const uint64_t default_pool_pages = (uint64_t)eng->opts.max_batch * eng->max_pages_per_seq;
+    uint32_t target_kv_pages = 0u;
+    if (explicit_kv_pool_pages > 0u) {
+        target_kv_pages = explicit_kv_pool_pages;
+    } else if (bytes_per_page > 0u) {
+        const uint64_t uma_total   = m5_read_proc_memtotal_bytes();
+        const uint64_t model_bytes = static_cast<uint64_t>(
+            std::max(0.0, m5_engine_gpu_allocated_gb(eng)) * (1024.0 * 1024.0 * 1024.0));
+        uint64_t max_kv_bytes = (16ULL << 30);
+        if (uma_total > 0ull) {
+            /* Reserve ~38% of UMA (min 24 GiB) for OS + CUDA graphs + activations + safety margin below 102 GiB,
+             * and cap auto KV pool at 16 GiB (~186K pages = ~2.98M tokens on M5 Nano) so long-running prefix
+             * caches trigger LRU eviction + VmmSlab::trim_above() well below the 102 GiB GB10 UMA ceiling. */
+            const uint64_t reserve_bytes = std::max<uint64_t>(24ULL << 30, (uma_total * 38ULL) / 100ULL);
+            const uint64_t avail_for_kv  = (uma_total > reserve_bytes + model_bytes)
+                                               ? (uma_total - reserve_bytes - model_bytes)
+                                               : (4ULL << 30);
+            max_kv_bytes = std::max<uint64_t>(4ULL << 30, std::min<uint64_t>(avail_for_kv, 16ULL << 30));
+        }
+        if (const char* env_gb = std::getenv("SPARKLES_M5_MAX_KV_GB")) {
+            if (env_gb[0] != '\0') {
+                const double g = std::strtod(env_gb, nullptr);
+                if (g >= 1.0 && g <= 256.0) {
+                    max_kv_bytes = static_cast<uint64_t>(g * (1024.0 * 1024.0 * 1024.0));
+                }
+            }
+        }
+        uint64_t cap_pages = max_kv_bytes / bytes_per_page;
+        /* Always guarantee single-slot max_ctx (e.g. 1 x 1M) + 64 pages fits cleanly. */
+        const uint64_t min_pages = (uint64_t)eng->max_pages_per_seq + 64ull;
+        if (cap_pages < min_pages) cap_pages = min_pages;
+        target_kv_pages = static_cast<uint32_t>(std::min<uint64_t>({
+            default_pool_pages, cap_pages, (uint64_t)INT32_MAX
+        }));
+    } else {
+        target_kv_pages = static_cast<uint32_t>(std::min<uint64_t>(default_pool_pages, (uint64_t)INT32_MAX));
+    }
+
+    eng->kv_pool_pages      = target_kv_pages;
+    eng->opts.kv_pool_pages = explicit_kv_pool_pages;
+
+    if (eng->num_attn_layers > 0u && target_kv_pages > 0u) {
+        const bool demand_lazy = m5_eng_vmm_demand_enabled();
+        v.pg_data_b      = pg_data_b;
+        v.pg_scale_b     = pg_scale_b;
+        v.pg_idx_b       = pg_idx_b;
+        v.pg_idx_scale_b = pg_idx_scale_b;
+        v.kv_pool_pages  = target_kv_pages;
+
+        auto alloc_kv_slab = [&](void** out_ptr, size_t total_bytes,
+                                 std::vector<sparkles::VmmSlab*>& cat_vec) -> bool {
+            if (total_bytes == 0u) {
+                *out_ptr = nullptr;
+                return true;
+            }
+            auto slab = std::make_unique<sparkles::VmmSlab>();
+            const size_t chunk_b = m5_eng_vmm_chunk_for_bytes(total_bytes);
+            const size_t init_b  = demand_lazy ? 0u : total_bytes;
+            if (!slab->reserve(total_bytes, chunk_b, init_b, cur_dev)) {
+                std::fprintf(stderr, "[m5_engine] KV VmmSlab::reserve(%zu B) failed\n", total_bytes);
+                return false;
+            }
+            const size_t mapped_b = slab->mapped();
+            eng->gpu_bytes += mapped_b;
+            if (slab->using_vmm()) {
+                v.kv_active = true;
+                v.kv_reserved_bytes += (uint64_t)slab->reserved();
+                v.kv_mapped_bytes.fetch_add((uint64_t)mapped_b, std::memory_order_relaxed);
+                cat_vec.push_back(slab.get());
+            }
+            *out_ptr = slab->data();
+            v.kv_slabs.push_back(std::move(slab));
+            return true;
+        };
+
+        const size_t data_pool_b      = (size_t)target_kv_pages * pg_data_b;
+        const size_t scale_pool_b     = (size_t)target_kv_pages * pg_scale_b;
+        const size_t idx_pool_b       = (size_t)target_kv_pages * pg_idx_b;
+        const size_t idx_scale_pool_b = (size_t)target_kv_pages * pg_idx_scale_b;
+
+        for (uint32_t a = 0u; a < eng->num_attn_layers; ++a) {
+            if (!alloc_kv_slab(&eng->k_pools[a], data_pool_b, v.kv_data_slabs) ||
+                !alloc_kv_slab(&eng->v_pools[a], data_pool_b, v.kv_data_slabs)) {
+                return false;
+            }
+            if (eng->kv_fp8) {
+                void* ks = nullptr;
+                void* vs = nullptr;
+                if (!alloc_kv_slab(&ks, scale_pool_b, v.kv_scale_slabs) ||
+                    !alloc_kv_slab(&vs, scale_pool_b, v.kv_scale_slabs)) {
+                    return false;
+                }
+                eng->k_scale_pools[a] = static_cast<float*>(ks);
+                eng->v_scale_pools[a] = static_cast<float*>(vs);
+            }
+            if (c.index_topk > 0u) {
+                if (!alloc_kv_slab(&eng->idx_k_pools[a], idx_pool_b, v.idx_k_slabs)) {
+                    return false;
+                }
+                if (eng->idx_fp8) {
+                    void* iks = nullptr;
+                    if (!alloc_kv_slab(&iks, idx_scale_pool_b, v.idx_k_scale_slabs)) {
+                        return false;
+                    }
+                    eng->idx_k_scale_pools[a] = static_cast<float*>(iks);
+                }
+            }
+        }
+        v.kv_mapped_pages.store(demand_lazy ? 0u : target_kv_pages, std::memory_order_release);
+    }
+
+    /* Re-populate page tables (identity for live slots up to kv_pool_pages; -1 for pad slots) */
+    const size_t pt_elems = (size_t)total_slots * eng->max_pages_per_seq;
+    eng->h_page_tables.assign(pt_elems, -1);
+    for (uint32_t b = 0u; b < eng->opts.max_batch; ++b) {
+        for (uint32_t p = 0u; p < eng->max_pages_per_seq; ++p) {
+            const uint64_t pid = (uint64_t)b * eng->max_pages_per_seq + p;
+            if (pid < (uint64_t)eng->kv_pool_pages) {
+                eng->h_page_tables[(size_t)b * eng->max_pages_per_seq + p] = static_cast<int32_t>(pid);
+            }
+        }
+    }
+    if (cudaMemcpy(eng->d_page_tables, eng->h_page_tables.data(),
+                   pt_elems * sizeof(int32_t), cudaMemcpyHostToDevice) != cudaSuccess) {
+        return false;
+    }
+    return true;
+}
+
+size_t m5_engine_trim_kv_vmm(M5Engine* eng, uint32_t max_live_page_plus_one) {
+    if (!eng) return 0u;
+    if (eng->stream) (void)cudaStreamSynchronize(eng->stream);
+    M5EngineVmmState& v = eng->vmm;
+    size_t total_freed = 0u;
+
+    if (v.kv_active) {
+        std::lock_guard<std::mutex> lk(v.kv_mu);
+        auto trim_list = [&](const std::vector<sparkles::VmmSlab*>& slabs, size_t keep_bytes) -> size_t {
+            size_t freed = 0u;
+            for (sparkles::VmmSlab* slab : slabs) {
+                if (!slab) continue;
+                freed += slab->trim_above(keep_bytes);
+            }
+            return freed;
+        };
+        const size_t freed_kv =
+            trim_list(v.kv_data_slabs,     (size_t)max_live_page_plus_one * v.pg_data_b) +
+            trim_list(v.kv_scale_slabs,    (size_t)max_live_page_plus_one * v.pg_scale_b) +
+            trim_list(v.idx_k_slabs,       (size_t)max_live_page_plus_one * v.pg_idx_b) +
+            trim_list(v.idx_k_scale_slabs, (size_t)max_live_page_plus_one * v.pg_idx_scale_b);
+        if (freed_kv > 0u) {
+            const uint64_t prev_m = v.kv_mapped_bytes.load(std::memory_order_relaxed);
+            v.kv_mapped_bytes.store((prev_m >= freed_kv) ? (prev_m - freed_kv) : 0ull,
+                                    std::memory_order_release);
+            if (eng->gpu_bytes >= freed_kv) eng->gpu_bytes -= freed_kv;
+            else                            eng->gpu_bytes = 0u;
+            total_freed += freed_kv;
+        }
+        const uint32_t cur_mp = v.kv_mapped_pages.load(std::memory_order_relaxed);
+        if (max_live_page_plus_one < cur_mp) {
+            v.kv_mapped_pages.store(max_live_page_plus_one, std::memory_order_release);
+        }
+    }
+
+    /* When completely idle (0 live KV pages and all non-zero sessions at pos 0),
+     * also trim GDP recurrent state VMM slabs above slot 0 (reclaiming idle slots + pad slots). */
+    if (v.gdp_active && max_live_page_plus_one == 0u) {
+        bool all_upper_idle = true;
+        for (uint32_t s = 1u; s < eng->sess_pos.size(); ++s) {
+            if (eng->sess_pos[s] != 0u) {
+                all_upper_idle = false;
+                break;
+            }
+        }
+        if (all_upper_idle) {
+            std::lock_guard<std::mutex> lk(v.gdp_mu);
+            size_t freed_gdp = 0u;
+            for (auto& slab : v.gdp_conv_slabs) {
+                if (slab) freed_gdp += slab->trim_above(v.gdp_conv_stride_b);
+            }
+            for (auto& slab : v.gdp_ssm_slabs) {
+                if (slab) freed_gdp += slab->trim_above(v.gdp_ssm_stride_b);
+            }
+            if (freed_gdp > 0u) {
+                const uint64_t prev_m = v.gdp_mapped_bytes.load(std::memory_order_relaxed);
+                v.gdp_mapped_bytes.store((prev_m >= freed_gdp) ? (prev_m - freed_gdp) : 0ull,
+                                         std::memory_order_release);
+                if (eng->gpu_bytes >= freed_gdp) eng->gpu_bytes -= freed_gdp;
+                else                             eng->gpu_bytes = 0u;
+                total_freed += freed_gdp;
+            }
+            if (v.gdp_slot_mapped.size() > 1u) {
+                std::fill(v.gdp_slot_mapped.begin() + 1u, v.gdp_slot_mapped.end(), 0u);
+                v.gdp_contig_slots.store(1u, std::memory_order_release);
+            }
+        }
+    }
+    return total_freed;
+}
+
+bool m5_engine_ensure_gdp_slot_mapped(M5Engine* eng, uint32_t sess) {
+    return eng ? m5_gdp_ensure_slot_mapped(eng, sess, eng->stream) : false;
+}
+
+bool m5_engine_ensure_kv_pages_mapped_list(M5Engine* eng, const int32_t* pages, uint32_t num_pages) {
+    if (!eng || num_pages == 0u) return true;
+    if (!pages) return false;
+    uint32_t max_phys_plus_1 = 0u;
+    for (uint32_t i = 0u; i < num_pages; ++i) {
+        const int32_t pid = pages[i];
+        if (pid >= 0 && (uint32_t)pid < eng->kv_pool_pages) {
+            const uint32_t end_p = (uint32_t)pid + 1u;
+            if (end_p > max_phys_plus_1) max_phys_plus_1 = end_p;
+        }
+    }
+    return (max_phys_plus_1 > 0u) ? m5_kv_ensure_pages_mapped(eng, max_phys_plus_1, eng->stream) : true;
+}
+
 void m5_engine_set_q2_screen_params_for_test(M5Engine* eng,
                                              float margin_lo,
                                              float margin_hi,
@@ -3719,7 +4791,10 @@ uint64_t m5_engine_lazy_graph_captures(const M5Engine* eng) {
 }
 
 void m5_engine_sync_stream(M5Engine* eng) {
-    if (eng && eng->stream) cudaStreamSynchronize(eng->stream);
+    if (eng && eng->stream) {
+        cudaStreamSynchronize(eng->stream);
+        eng->prefill_tok_ring.mark_all_idle();
+    }
 }
 
 void m5_engine_reset_session(M5Engine* eng, uint32_t sess) {
@@ -3727,6 +4802,7 @@ void m5_engine_reset_session(M5Engine* eng, uint32_t sess) {
     eng->clear_slot_snap_links(sess);
     eng->sess_pos[sess] = 0u;
     eng->reset_slot_suffix_state(sess);
+    if (!m5_gdp_ensure_slot_mapped(eng, sess, eng->stream)) return;
     const size_t conv_b = (size_t)eng->cfg.gdp_conv_dim() * (eng->cfg.gdp_conv_kernel - 1u) * sizeof(__nv_bfloat16);
     const size_t ssm_b  = (size_t)eng->cfg.gdp_num_heads * eng->cfg.gdp_key_head_dim * eng->cfg.gdp_head_dim * sizeof(float);
     for (uint32_t g = 0u; g < eng->num_gdp_layers; ++g) {
@@ -3819,7 +4895,7 @@ bool m5_engine_set_session_pages(M5Engine* eng, uint32_t sess, const int32_t* pa
             if (end_p > max_phys_plus_1) max_phys_plus_1 = end_p;
         }
     }
-    if (max_phys_plus_1 > 0u && !m5_vmm_ensure_kv_pages_mapped(eng, max_phys_plus_1, eng->stream)) {
+    if (max_phys_plus_1 > 0u && !m5_kv_ensure_pages_mapped(eng, max_phys_plus_1, eng->stream)) {
         return false;
     }
     cudaMemcpyAsync(eng->d_page_tables + (size_t)sess * eng->max_pages_per_seq,
@@ -3972,7 +5048,8 @@ bool run_exact_replay_hit(M5Engine* eng,
     const M5ModelConfig& c = eng->cfg;
     cudaStream_t st = eng->stream;
     if (!m5_ensure_snapshot_ptr_tables(eng)) return false;
-    if (!m5_vmm_ensure_session_kv_mapped(eng, sess, start_pos + 1u, st)) return false;
+    if (!m5_kv_ensure_session_mapped(eng, sess, start_pos + 1u, st)) return false;
+    if (!m5_gdp_ensure_slot_mapped(eng, sess, st)) return false;
 
     M5Step1ReplayCache& s1 = snap->step1;
     const M5Step1KvLayout kvl = compute_step1_kv_layout(eng);
@@ -4026,6 +5103,38 @@ bool run_exact_replay_hit(M5Engine* eng,
             return true;
         }
 
+        const bool use_stoch_replay =
+            !sess_masked &&
+            m5_has_exact_stoch_screen(eng) &&
+            sparkles::sm121::lm_head_exact_stoch::can_use_exact_stoch_or_topk_screen(
+                sp.temperature, sp.min_p, sp.top_k,
+                /*need_logprobs=*/false, /*echo=*/false, /*has_logit_bias=*/false,
+                /*has_penalties=*/(sp.presence_penalty != 0.0f), sp.top_p);
+        if (use_stoch_replay) {
+            if (sp.presence_reset && eng->d_seen_mask && eng->seen_mask_words > 0u) {
+                cudaMemsetAsync(eng->d_seen_mask + (size_t)sess * eng->seen_mask_words, 0,
+                                eng->seen_mask_words * sizeof(uint32_t), st);
+            }
+            M5LmHeadQ2State* q2s = eng->q2_lm_head;
+            q2s->h_stoch_params[0] = to_stoch_params(sp);
+            cudaMemcpyAsync(q2s->d_stoch_params, q2s->h_stoch_params,
+                            sizeof(sparkles::sm121::lm_head_exact_stoch::StochSampleParams),
+                            cudaMemcpyHostToDevice, st);
+            cudaMemcpyAsync(eng->d_slot_ids, &sess, sizeof(uint32_t), cudaMemcpyHostToDevice, st);
+            if (enqueue_lm_head_exact_stoch_sample(eng, d_slot_h, 1u, st)) {
+                M5SamplingParams sp_no_reset = sp;
+                sp_no_reset.presence_reset = false;
+                int32_t tok = 0;
+                if (!resolve_exact_stoch_sample_outputs(eng, d_slot_h, 1u, &sp_no_reset, &sess, &tok, st)) {
+                    return false;
+                }
+                if (sess < eng->slot_last_logits_stale.size()) eng->slot_last_logits_stale[sess] = 1u;
+                eng->observe_slot_suffix_cur(sess, start_pos + 1u, tok);
+                if (next_token_out) *next_token_out = tok;
+                return true;
+            }
+        }
+
         launch_lm_head_fp32(d_slot_h, eng->lm_head, eng->d_logits, 1u, st);
         cudaMemcpyAsync(eng->d_last_logits + (size_t)sess * c.vocab_size, eng->d_logits,
                         c.vocab_size * sizeof(float), cudaMemcpyDeviceToDevice, st);
@@ -4058,7 +5167,7 @@ inline uint32_t m5_exact_replay_min_pos() {
         if (const char* env = std::getenv("SPARKLES_M5_EXACT_REPLAY_MIN_POS")) {
             if (env[0] != '\0') return (uint32_t)std::strtoul(env, nullptr, 0);
         }
-        return 512u;
+        return 128u;
     }();
     return min_pos;
 }
@@ -4142,7 +5251,7 @@ bool m5_engine_copy_kv_page(M5Engine* eng, int32_t dst_page, int32_t src_page) {
         return false;
     }
     const uint32_t need_pages = (uint32_t)std::max(dst_page, src_page) + 1u;
-    if (!m5_vmm_ensure_kv_pages_mapped(eng, need_pages, eng->stream)) {
+    if (!m5_kv_ensure_pages_mapped(eng, need_pages, eng->stream)) {
         return false;
     }
     const size_t data_b      = kv_pg_data_b(eng->cfg, eng->kv_fp8);
@@ -4246,82 +5355,121 @@ bool m5_engine_prefill_chunk_multimodal(M5Engine* eng,
 
     const M5ModelConfig& c = eng->cfg;
     cudaStream_t st = eng->stream;
-    if (!m5_vmm_ensure_session_kv_mapped(eng, sess, start_pos + T, st)) return false;
-
-    cudaMemcpyAsync(eng->d_token_ids, tokens, T * sizeof(int32_t), cudaMemcpyHostToDevice, st);
-    launch_embed_to_wide_streams(eng->embed_tokens, eng->d_token_ids, eng->d_streams,
-                                 T, c.wide_streams, c.hidden_size, c.residual_in_fp32, st);
-
-    if (num_images > 0u && images && eng->vision && m5_vision_is_ready(eng->vision)) {
-        for (uint32_t im = 0u; im < num_images; ++im) {
-            const uint32_t img_start = images[im].meta.tok_offset;
-            const uint32_t img_len   = images[im].meta.tok_len;
-            if (img_len == 0u) continue;
-            const uint32_t gh = images[im].meta.grid_h;
-            const uint32_t gw = images[im].meta.grid_w;
-            /* Account for [IMG_BREAK] / [IMG_END] delimiters emitted after each row. */
-            const uint32_t span_len = (gh > 0u && gw > 0u)
-                ? std::max(img_len, gh * (gw + 1u))
-                : img_len;
-            const uint32_t img_end = img_start + span_len;
-            const uint32_t chunk_end = prompt_tok_offset + T;
-            if (img_end <= prompt_tok_offset || img_start >= chunk_end) continue;
-
-            __nv_bfloat16* d_vis_buf = eng->d_x_norm;
-            __nv_bfloat16* d_vis_tmp = nullptr;
-            if (img_len > eng->max_work_tokens) {
-                if (cudaMalloc(&d_vis_tmp, (size_t)img_len * c.hidden_size * sizeof(__nv_bfloat16)) != cudaSuccess) {
-                    return false;
-                }
-                d_vis_buf = d_vis_tmp;
-            }
-
-            uint32_t encoded_toks = 0u;
-            if (m5_vision_encode_to_gpu(eng->vision, images[im], d_vis_buf,
-                                        &encoded_toks, st) && encoded_toks > 0u) {
-                const uint32_t max_vis = std::min(encoded_toks, img_len);
-                /* Compute starting vision-token index if this chunk starts mid-image. */
-                uint32_t vis_idx = 0u;
-                if (prompt_tok_offset > img_start && gw > 0u) {
-                    const uint32_t rel = prompt_tok_offset - img_start;
-                    const uint32_t row_stride = gw + 1u;
-                    vis_idx = (rel / row_stride) * gw + std::min(rel % row_stride, gw);
-                }
-                const uint32_t t_begin = (img_start > prompt_tok_offset) ? (img_start - prompt_tok_offset) : 0u;
-                const uint32_t t_end   = std::min(T, img_end - prompt_tok_offset);
-
-                /* Scatter only into [IMG] token runs so [IMG_BREAK] / [IMG_END] stay intact. */
-                uint32_t t = t_begin;
-                while (t < t_end && vis_idx < max_vis) {
-                    if (tokens[t] != c.image_token_id) {
-                        ++t;
-                        continue;
-                    }
-                    const uint32_t run_start = t;
-                    uint32_t run_len = 0u;
-                    while (t < t_end && vis_idx + run_len < max_vis && tokens[t] == c.image_token_id) {
-                        ++t;
-                        ++run_len;
-                    }
-                    launch_scatter_vision_to_streams(
-                        d_vis_buf + (size_t)vis_idx * c.hidden_size,
-                        eng->d_streams, run_start, run_len,
-                        c.wide_streams, c.hidden_size, c.residual_in_fp32, st);
-                    vis_idx += run_len;
-                }
-            }
-            if (d_vis_tmp) {
-                cudaStreamSynchronize(st);
-                cudaFree(d_vis_tmp);
-            }
-        }
-    }
+    if (!m5_kv_ensure_session_mapped(eng, sess, start_pos + T, st)) return false;
+    if (!m5_gdp_ensure_slot_mapped(eng, sess, st)) return false;
 
     const bool dbg_layers = g_m5_debug_layers.load(std::memory_order_relaxed) && compute_next_token;
     const bool steer_prefill = eng->sync_slot_steering_async(1u, &sess, /*for_prefill=*/true);
+
+    /* Stage 3B-3: Dispatch pre-warmed B=1 Fork-Join decode CUDA Graph on T == 1 replay / N-1 -> N tails
+     * (100% bit-exact lossless; cuts cold & novel-tail T=1 from ~50-150 ms eager down to ~11-15 ms). */
+    const bool sess_masked_t1 = (sess < eng->h_vocab_mask_active.size() && eng->h_vocab_mask_active[sess] != 0u);
+    if (T == 1u && start_pos > 0u && compute_next_token && num_images == 0u &&
+        !dbg_layers && !steer_prefill && !sess_masked_t1 && eng->opts.use_cuda_graph) {
+        M5SamplingParams sp_orig = sampling ? *sampling : M5SamplingParams{};
+        M5SamplingParams sp_exec = sp_orig;
+        if (sp_exec.presence_reset && sp_exec.presence_penalty == 0.0f) {
+            if (eng->d_seen_mask && eng->seen_mask_words > 0u) {
+                cudaMemsetAsync(eng->d_seen_mask + (size_t)sess * eng->seen_mask_words, 0,
+                                eng->seen_mask_words * sizeof(uint32_t), st);
+            }
+            sp_exec.presence_reset = false;
+        }
+        int32_t tok = 0;
+        if (!m5_engine_decode_slots(eng, 1u, &sess, tokens, &sp_exec, &tok)) {
+            return false;
+        }
+        eng->prefill_tok_ring.mark_all_idle();
+        if (next_token_out) *next_token_out = tok;
+        const bool captured_greedy =
+            (sp_orig.temperature <= 0.0f || sp_orig.top_k == 1u) && (sp_orig.presence_penalty == 0.0f);
+        if (saved_link.snap != nullptr) {
+            record_exact_replay_step1(eng, saved_link, sess, tokens[0], start_pos,
+                                      captured_greedy, tok);
+        }
+        return true;
+    }
+
     const bool has_mtp_prefill = (eng->mtp && m5_mtp_is_ready(eng->mtp));
-    run_single_slot_layers(eng, sess, start_pos, T, dbg_layers, steer_prefill,
-                           /*tail_last_only=*/(!has_mtp_prefill && !dbg_layers));
+    const bool tail_last_only = (!has_mtp_prefill && !dbg_layers);
+
+    if (!eng->prefill_tok_ring.stage_tokens_async(tokens, T, eng->d_token_ids, st)) return false;
+
+    const bool ran_graphed = (num_images == 0u && !dbg_layers && !steer_prefill) &&
+                             try_run_prefill_chunk_graphed(eng, sess, start_pos, T, tail_last_only);
+    if (!ran_graphed) {
+        launch_embed_to_wide_streams(eng->embed_tokens, eng->d_token_ids, eng->d_streams,
+                                     T, c.wide_streams, c.hidden_size, c.residual_in_fp32, st);
+
+        if (num_images > 0u && images && eng->vision && m5_vision_is_ready(eng->vision)) {
+            for (uint32_t im = 0u; im < num_images; ++im) {
+                const uint32_t img_start = images[im].meta.tok_offset;
+                const uint32_t img_len   = images[im].meta.tok_len;
+                if (img_len == 0u) continue;
+                const uint32_t gh = images[im].meta.grid_h;
+                const uint32_t gw = images[im].meta.grid_w;
+                /* Account for [IMG_BREAK] / [IMG_END] delimiters emitted after each row. */
+                const uint32_t span_len = (gh > 0u && gw > 0u)
+                    ? std::max(img_len, gh * (gw + 1u))
+                    : img_len;
+                const uint32_t img_end = img_start + span_len;
+                const uint32_t chunk_end = prompt_tok_offset + T;
+                if (img_end <= prompt_tok_offset || img_start >= chunk_end) continue;
+
+                __nv_bfloat16* d_vis_buf = eng->d_x_norm;
+                __nv_bfloat16* d_vis_tmp = nullptr;
+                if (img_len > eng->max_work_tokens) {
+                    if (cudaMalloc(&d_vis_tmp, (size_t)img_len * c.hidden_size * sizeof(__nv_bfloat16)) != cudaSuccess) {
+                        return false;
+                    }
+                    d_vis_buf = d_vis_tmp;
+                }
+
+                uint32_t encoded_toks = 0u;
+                if (m5_vision_encode_to_gpu(eng->vision, images[im], d_vis_buf,
+                                            &encoded_toks, st) && encoded_toks > 0u) {
+                    const uint32_t max_vis = std::min(encoded_toks, img_len);
+                    /* Compute starting vision-token index if this chunk starts mid-image. */
+                    uint32_t vis_idx = 0u;
+                    if (prompt_tok_offset > img_start && gw > 0u) {
+                        const uint32_t rel = prompt_tok_offset - img_start;
+                        const uint32_t row_stride = gw + 1u;
+                        vis_idx = (rel / row_stride) * gw + std::min(rel % row_stride, gw);
+                    }
+                    const uint32_t t_begin = (img_start > prompt_tok_offset) ? (img_start - prompt_tok_offset) : 0u;
+                    const uint32_t t_end   = std::min(T, img_end - prompt_tok_offset);
+
+                    /* Scatter only into [IMG] token runs so [IMG_BREAK] / [IMG_END] stay intact. */
+                    uint32_t t = t_begin;
+                    while (t < t_end && vis_idx < max_vis) {
+                        if (tokens[t] != c.image_token_id) {
+                            ++t;
+                            continue;
+                        }
+                        const uint32_t run_start = t;
+                        uint32_t run_len = 0u;
+                        while (t < t_end && vis_idx + run_len < max_vis && tokens[t] == c.image_token_id) {
+                            ++t;
+                            ++run_len;
+                        }
+                        launch_scatter_vision_to_streams(
+                            d_vis_buf + (size_t)vis_idx * c.hidden_size,
+                            eng->d_streams, run_start, run_len,
+                            c.wide_streams, c.hidden_size, c.residual_in_fp32, st);
+                        vis_idx += run_len;
+                    }
+                }
+                if (d_vis_tmp) {
+                    cudaStreamSynchronize(st);
+                    eng->prefill_tok_ring.mark_all_idle();
+                    cudaFree(d_vis_tmp);
+                }
+            }
+        }
+
+        run_single_slot_layers(eng, sess, start_pos, T, dbg_layers, steer_prefill,
+                               /*tail_last_only=*/tail_last_only);
+    }
     eng->sess_pos[sess] = start_pos + T;
     eng->observe_slot_suffix_span(sess, start_pos, tokens, T);
 
@@ -4355,6 +5503,7 @@ bool m5_engine_prefill_chunk_multimodal(M5Engine* eng,
         int32_t tok = 0;
         cudaMemcpyAsync(&tok, eng->d_out_tokens, sizeof(int32_t), cudaMemcpyDeviceToHost, st);
         cudaStreamSynchronize(st);
+        eng->prefill_tok_ring.mark_all_idle();
         eng->observe_slot_suffix_cur(sess, start_pos + T, tok);
         if (next_token_out) *next_token_out = tok;
         captured_tok    = tok;
@@ -4491,15 +5640,18 @@ bool m5_engine_prefill_chunk_logprobs(M5Engine* eng,
 
     const M5ModelConfig& c = eng->cfg;
     cudaStream_t st = eng->stream;
-    if (!m5_vmm_ensure_session_kv_mapped(eng, sess, start_pos + T, st)) return false;
-
-    cudaMemcpyAsync(eng->d_token_ids, tokens, T * sizeof(int32_t), cudaMemcpyHostToDevice, st);
-    launch_embed_to_wide_streams(eng->embed_tokens, eng->d_token_ids, eng->d_streams,
-                                 T, c.wide_streams, c.hidden_size, c.residual_in_fp32, st);
+    if (!m5_kv_ensure_session_mapped(eng, sess, start_pos + T, st)) return false;
+    if (!m5_gdp_ensure_slot_mapped(eng, sess, st)) return false;
 
     const bool dbg_layers = g_m5_debug_layers.load(std::memory_order_relaxed) && compute_next_token;
     const bool steer_prefill = eng->sync_slot_steering_async(1u, &sess, /*for_prefill=*/true);
-    run_single_slot_layers(eng, sess, start_pos, T, dbg_layers, steer_prefill);
+    if (!eng->prefill_tok_ring.stage_tokens_async(tokens, T, eng->d_token_ids, st)) return false;
+    if (!((!dbg_layers && !steer_prefill) &&
+          try_run_prefill_chunk_graphed(eng, sess, start_pos, T, /*tail_last_only=*/false))) {
+        launch_embed_to_wide_streams(eng->embed_tokens, eng->d_token_ids, eng->d_streams,
+                                     T, c.wide_streams, c.hidden_size, c.residual_in_fp32, st);
+        run_single_slot_layers(eng, sess, start_pos, T, dbg_layers, steer_prefill);
+    }
     eng->sess_pos[sess] = start_pos + T;
     eng->observe_slot_suffix_span(sess, start_pos, tokens, T);
 
@@ -4569,6 +5721,7 @@ bool m5_engine_prefill_chunk_logprobs(M5Engine* eng,
         cudaMemcpyAsync(out_logprobs + r0, d_lp_buf, (size_t)mb * sizeof(float),
                         cudaMemcpyDeviceToHost, st);
         if (cudaStreamSynchronize(st) != cudaSuccess) return false;
+        eng->prefill_tok_ring.mark_all_idle();
 
         if (is_last_tile && compute_next_token) {
             float* d_last_row = eng->d_logits + (size_t)(mb - 1u) * c.vocab_size;
@@ -4634,7 +5787,8 @@ bool run_ragged_prefill_superbatch(M5Engine* eng,
         if (s >= eng->opts.max_batch || !items[i].tokens || L == 0u) return false;
         const uint32_t sp = eng->sess_pos[s];
         if (sp + L > eng->opts.max_ctx) return false;
-        if (!m5_vmm_ensure_session_kv_mapped(eng, s, sp + L, st)) return false;
+        if (!m5_kv_ensure_session_mapped(eng, s, sp + L, st)) return false;
+        if (!m5_gdp_ensure_slot_mapped(eng, s, st)) return false;
         offsets[i]   = T_total;
         start_pos[i] = sp;
         T_total     += L;
@@ -5235,7 +6389,8 @@ bool m5_engine_forward_verify_batch(M5Engine* eng, uint32_t B, const uint32_t* s
         eng->clear_slot_snap_links(s);
         start_pos[b] = eng->sess_pos[s];
         if (start_pos[b] + K > eng->opts.max_ctx) return false;
-        if (!m5_vmm_ensure_session_kv_mapped(eng, s, start_pos[b] + K, st)) return false;
+        if (!m5_kv_ensure_session_mapped(eng, s, start_pos[b] + K, st)) return false;
+        if (!m5_gdp_ensure_slot_mapped(eng, s, st)) return false;
         if (start_pos[b] + K > max_end_pos) max_end_pos = start_pos[b] + K;
     }
 
@@ -5306,10 +6461,10 @@ bool m5_engine_forward_verify_batch(M5Engine* eng, uint32_t B, const uint32_t* s
         for (uint32_t b = 0u; b < B; ++b) {
             const M5SamplingParams& sp = g_tl_stoch_verify.params[b];
             if (sp.presence_reset ||
-                !sparkles::sm121::lm_head_exact_stoch::can_use_exact_stoch_screen(
+                !sparkles::sm121::lm_head_exact_stoch::can_use_exact_stoch_or_topk_screen(
                     sp.temperature, sp.min_p, sp.top_k,
                     /*need_logprobs=*/false, /*echo=*/false, /*has_logit_bias=*/false,
-                    /*has_penalties=*/(sp.presence_penalty != 0.0f))) {
+                    /*has_penalties=*/(sp.presence_penalty != 0.0f), sp.top_p)) {
                 use_stoch_verify = false;
                 break;
             }
@@ -5389,7 +6544,8 @@ bool m5_engine_forward_verify_slot(M5Engine* eng, uint32_t sess, const int32_t* 
 
     const M5ModelConfig& c = eng->cfg;
     cudaStream_t st = eng->stream;
-    if (!m5_vmm_ensure_session_kv_mapped(eng, sess, start_pos + K, st)) return false;
+    if (!m5_kv_ensure_session_mapped(eng, sess, start_pos + K, st)) return false;
+    if (!m5_gdp_ensure_slot_mapped(eng, sess, st)) return false;
 
     const bool steer_verify = eng->sync_slot_steering_async(1u, &sess, /*for_prefill=*/false);
     if (d_tokens_in) {
@@ -5449,7 +6605,8 @@ bool m5_engine_forward_verify_batch_q2(M5Engine* eng, uint32_t B, const uint32_t
         eng->clear_slot_snap_links(s);
         start_pos[b] = eng->sess_pos[s];
         if (start_pos[b] + K > eng->opts.max_ctx) return false;
-        if (!m5_vmm_ensure_session_kv_mapped(eng, s, start_pos[b] + K, st)) return false;
+        if (!m5_kv_ensure_session_mapped(eng, s, start_pos[b] + K, st)) return false;
+        if (!m5_gdp_ensure_slot_mapped(eng, s, st)) return false;
         if (start_pos[b] + K > max_end_pos) max_end_pos = start_pos[b] + K;
     }
 
@@ -5562,7 +6719,8 @@ bool m5_engine_forward_verify_slot_q2(M5Engine* eng, uint32_t sess, const int32_
 
     const M5ModelConfig& c = eng->cfg;
     cudaStream_t st = eng->stream;
-    if (!m5_vmm_ensure_session_kv_mapped(eng, sess, start_pos + K, st)) return false;
+    if (!m5_kv_ensure_session_mapped(eng, sess, start_pos + K, st)) return false;
+    if (!m5_gdp_ensure_slot_mapped(eng, sess, st)) return false;
 
     const bool steer_verify = eng->sync_slot_steering_async(1u, &sess, /*for_prefill=*/false);
     if (d_tokens_in) {
@@ -5652,11 +6810,13 @@ bool m5_engine_decode_slots(M5Engine* eng, uint32_t B, const uint32_t* slot_ids,
                             !debug_on;
     for (uint32_t b = 0u; b < B; ++b) {
         const uint32_t s = slot_ids[b];
-        if (s >= eng->opts.max_batch || eng->sess_pos[s] >= eng->opts.max_ctx) return false;
+        if (s >= eng->opts.max_batch) return false;
         eng->clear_slot_snap_links(s);
         const uint32_t pos = eng->sess_pos[s];
         const uint32_t seq = pos + 1u;
-        if (!m5_vmm_ensure_session_kv_mapped(eng, s, seq, st)) return false;
+        if (pos >= eng->opts.max_ctx) return false;
+        if (!m5_kv_ensure_session_mapped(eng, s, seq, st)) return false;
+        if (!m5_gdp_ensure_slot_mapped(eng, s, st)) return false;
         if (has_pinned) {
             h_tok[b]  = input_tokens[b];
             h_slot[b] = s;
@@ -5677,14 +6837,15 @@ bool m5_engine_decode_slots(M5Engine* eng, uint32_t B, const uint32_t* slot_ids,
         }
         if (use_stoch_decode) {
             if (h_sp[b].presence_reset ||
-                !sparkles::sm121::lm_head_exact_stoch::can_use_exact_stoch_screen(
+                !sparkles::sm121::lm_head_exact_stoch::can_use_exact_stoch_or_topk_screen(
                     h_sp[b].temperature,
                     h_sp[b].min_p,
                     h_sp[b].top_k,
                     /*need_logprobs=*/false,
                     /*echo=*/false,
                     /*has_logit_bias=*/false,
-                    /*has_penalties=*/(h_sp[b].presence_penalty != 0.0f))) {
+                    /*has_penalties=*/(h_sp[b].presence_penalty != 0.0f),
+                    h_sp[b].top_p)) {
                 use_stoch_decode = false;
             }
         }
@@ -5692,20 +6853,54 @@ bool m5_engine_decode_slots(M5Engine* eng, uint32_t B, const uint32_t* slot_ids,
     }
     if (use_q2_decode) use_stoch_decode = false;
 
-    cudaMemcpyAsync(eng->d_token_ids, has_pinned ? h_tok  : input_tokens, B * sizeof(int32_t),          cudaMemcpyHostToDevice, st);
-    cudaMemcpyAsync(eng->d_slot_ids,  has_pinned ? h_slot : slot_ids,     B * sizeof(uint32_t),         cudaMemcpyHostToDevice, st);
-    cudaMemcpyAsync(eng->d_positions, h_pos,                              B * sizeof(uint32_t),         cudaMemcpyHostToDevice, st);
-    cudaMemcpyAsync(eng->d_seq_lens,  h_seq,                              B * sizeof(uint32_t),         cudaMemcpyHostToDevice, st);
+    const bool need_sparse = engine_has_sdsa_layers(eng) && (max_seqlen > c.index_topk);
+    const bool can_graph   = !batch_has_vocab_mask && eng->opts.use_cuda_graph && !debug_on && (B <= M5DecodeGraphCache::MAX_GRAPH_B);
+
+    /* Stage 3B-1: Bucket B in [9..32] into pre-warmed {12, 16, 24, 32} CUDA Graphs using
+     * isolated scratch pad slots [max_batch .. max_batch + pad - 1] so padded lanes NEVER
+     * touch live slot KV caches, GDP states, seen masks, or hidden/logit buffers! */
+    uint32_t exec_B = B;
+    if (can_graph && has_pinned && eng->vmm.pad_slot_ready && B > 8u && B <= 32u) {
+        const uint32_t bk = m5_decode_graph_bucket(B, eng->opts.max_batch);
+        const uint32_t pad_n = (bk > B) ? (bk - B) : 0u;
+        const bool lm_cap_ok =
+            (!use_q2_decode || bk <= eng->q2_lm_head->max_T) &&
+            (!use_stoch_decode || bk <= eng->q2_lm_head->stoch_max_T);
+        if (pad_n > 0u && pad_n <= eng->vmm.pad_slot_count &&
+            bk <= eng->decode_graphs.pinned_cap && lm_cap_ok) {
+            bool pad_ok = true;
+            for (uint32_t p = 0u; p < pad_n; ++p) {
+                const uint32_t ps = eng->vmm.pad_slot_base + p;
+                if (!m5_gdp_ensure_slot_mapped(eng, ps, st)) {
+                    pad_ok = false;
+                    break;
+                }
+                const uint32_t lane = B + p;
+                h_tok[lane]  = 0;
+                h_slot[lane] = ps;
+                h_pos[lane]  = 0u;
+                h_seq[lane]  = 1u;
+                h_sp[lane]   = h_sp[0];
+                h_sp[lane].presence_reset = false;
+            }
+            if (pad_ok) exec_B = bk;
+        }
+    }
+
+    cudaMemcpyAsync(eng->d_token_ids, has_pinned ? h_tok  : input_tokens, exec_B * sizeof(int32_t),          cudaMemcpyHostToDevice, st);
+    cudaMemcpyAsync(eng->d_slot_ids,  has_pinned ? h_slot : slot_ids,     exec_B * sizeof(uint32_t),         cudaMemcpyHostToDevice, st);
+    cudaMemcpyAsync(eng->d_positions, h_pos,                              exec_B * sizeof(uint32_t),         cudaMemcpyHostToDevice, st);
+    cudaMemcpyAsync(eng->d_seq_lens,  h_seq,                              exec_B * sizeof(uint32_t),         cudaMemcpyHostToDevice, st);
     if (use_stoch_decode) {
         M5LmHeadQ2State* q2s = eng->q2_lm_head;
-        for (uint32_t b = 0u; b < B; ++b) {
+        for (uint32_t b = 0u; b < exec_B; ++b) {
             q2s->h_stoch_params[b] = to_stoch_params(h_sp[b]);
         }
         cudaMemcpyAsync(q2s->d_stoch_params, q2s->h_stoch_params,
-                        (size_t)B * sizeof(sparkles::sm121::lm_head_exact_stoch::StochSampleParams),
+                        (size_t)exec_B * sizeof(sparkles::sm121::lm_head_exact_stoch::StochSampleParams),
                         cudaMemcpyHostToDevice, st);
     } else if (!use_q2_decode) {
-        cudaMemcpyAsync(eng->d_sampling, h_sp,                            B * sizeof(M5SamplingParams), cudaMemcpyHostToDevice, st);
+        cudaMemcpyAsync(eng->d_sampling, h_sp,                            exec_B * sizeof(M5SamplingParams), cudaMemcpyHostToDevice, st);
     }
 
     if (eng->mtp && m5_mtp_is_ready(eng->mtp)) {
@@ -5716,30 +6911,27 @@ bool m5_engine_decode_slots(M5Engine* eng, uint32_t B, const uint32_t* slot_ids,
 
     eng->sync_slot_steering_async(B, slot_ids, /*for_prefill=*/false);
 
-    const bool need_sparse = engine_has_sdsa_layers(eng) && (max_seqlen > c.index_topk);
-    const bool can_graph   = !batch_has_vocab_mask && eng->opts.use_cuda_graph && !debug_on && (B <= M5DecodeGraphCache::MAX_GRAPH_B);
-
     if (use_q2_decode) {
-        if (can_graph && ensure_decode_graph(eng, B, need_sparse, M5LmHeadMode::kQ2Greedy)) {
+        if (can_graph && ensure_decode_graph(eng, exec_B, need_sparse, M5LmHeadMode::kQ2Greedy)) {
             const int mode = need_sparse ? 1 : 0;
-            if (cudaGraphLaunch(eng->decode_graphs.decode_q2[mode][B].exec, st) != cudaSuccess) {
+            if (cudaGraphLaunch(eng->decode_graphs.decode_q2[mode][exec_B].exec, st) != cudaSuccess) {
                 return false;
             }
         } else {
             enqueue_decode_step(eng, B, need_sparse, st, nullptr, nullptr, nullptr, M5LmHeadMode::kQ2Greedy);
         }
     } else if (use_stoch_decode) {
-        if (can_graph && ensure_decode_graph(eng, B, need_sparse, M5LmHeadMode::kExactStoch)) {
+        if (can_graph && ensure_decode_graph(eng, exec_B, need_sparse, M5LmHeadMode::kExactStoch)) {
             const int mode = need_sparse ? 1 : 0;
-            if (cudaGraphLaunch(eng->q2_lm_head->decode_stoch[mode][B].exec, st) != cudaSuccess) {
+            if (cudaGraphLaunch(eng->q2_lm_head->decode_stoch[mode][exec_B].exec, st) != cudaSuccess) {
                 return false;
             }
         } else {
             enqueue_decode_step(eng, B, need_sparse, st, nullptr, nullptr, nullptr, M5LmHeadMode::kExactStoch);
         }
-    } else if (can_graph && ensure_decode_graph(eng, B, need_sparse, M5LmHeadMode::kExactFull)) {
+    } else if (can_graph && ensure_decode_graph(eng, exec_B, need_sparse, M5LmHeadMode::kExactFull)) {
         const int mode = need_sparse ? 1 : 0;
-        if (cudaGraphLaunch(eng->decode_graphs.decode[mode][B].exec, st) != cudaSuccess) {
+        if (cudaGraphLaunch(eng->decode_graphs.decode[mode][exec_B].exec, st) != cudaSuccess) {
             return false;
         }
     } else {
@@ -5782,15 +6974,47 @@ bool m5_engine_decode_slots(M5Engine* eng, uint32_t B, const uint32_t* slot_ids,
     return true;
 }
 
+bool m5_engine_spec_step_slot0_ex(M5Engine* eng, int32_t cur_tok, uint32_t max_emit, bool allow_mtp,
+                                  int32_t* out_tokens, uint32_t* out_count,
+                                  uint64_t* out_drafted, uint64_t* out_accepted,
+                                  const M5SamplingParams* sampling,
+                                  bool ignore_eos) {
+    if (!eng || !eng->mtp || !m5_mtp_is_ready(eng->mtp)) return false;
+    eng->clear_slot_snap_links(0u);
+    if (!m5_gdp_ensure_slot_mapped(eng, 0u, eng->stream)) return false;
+    M5StochVerifyScope stoch_scope(eng, sampling, sampling ? 1u : 0u);
+    return m5_mtp_run_spec_step_slot0(eng, eng->mtp, cur_tok, max_emit, allow_mtp,
+                                      out_tokens, out_count, out_drafted, out_accepted,
+                                      sampling, ignore_eos);
+}
+
 bool m5_engine_spec_step_slot0(M5Engine* eng, int32_t cur_tok, uint32_t max_emit, bool allow_mtp,
                                int32_t* out_tokens, uint32_t* out_count,
                                uint64_t* out_drafted, uint64_t* out_accepted,
                                const M5SamplingParams* sampling) {
+    return m5_engine_spec_step_slot0_ex(eng, cur_tok, max_emit, allow_mtp,
+                                        out_tokens, out_count, out_drafted, out_accepted,
+                                        sampling, false);
+}
+
+bool m5_engine_spec_step_batch_ex(M5Engine* eng, uint32_t B, const uint32_t* slot_ids,
+                                  const int32_t* input_tokens, const uint32_t* max_emit_per_slot,
+                                  uint32_t req_kd, int32_t* out_tokens_stride8, uint32_t* out_counts,
+                                  uint64_t* out_drafted, uint64_t* out_accepted, uint32_t* out_used_kd,
+                                  const M5SamplingParams* sampling_params,
+                                  const uint8_t* ignore_eos_mask) {
     if (!eng || !eng->mtp || !m5_mtp_is_ready(eng->mtp)) return false;
-    eng->clear_slot_snap_links(0u);
-    M5StochVerifyScope stoch_scope(eng, sampling, sampling ? 1u : 0u);
-    return m5_mtp_run_spec_step_slot0(eng, eng->mtp, cur_tok, max_emit, allow_mtp,
-                                      out_tokens, out_count, out_drafted, out_accepted, sampling);
+    if (slot_ids) {
+        for (uint32_t b = 0u; b < B; ++b) {
+            eng->clear_slot_snap_links(slot_ids[b]);
+            if (!m5_gdp_ensure_slot_mapped(eng, slot_ids[b], eng->stream)) return false;
+        }
+    }
+    M5StochVerifyScope stoch_scope(eng, sampling_params, sampling_params ? B : 0u);
+    return m5_mtp_run_spec_step_batch(eng, eng->mtp, B, slot_ids, input_tokens, max_emit_per_slot,
+                                      req_kd, out_tokens_stride8, out_counts,
+                                      out_drafted, out_accepted, out_used_kd,
+                                      sampling_params, ignore_eos_mask);
 }
 
 bool m5_engine_spec_step_batch(M5Engine* eng, uint32_t B, const uint32_t* slot_ids,
@@ -5798,14 +7022,10 @@ bool m5_engine_spec_step_batch(M5Engine* eng, uint32_t B, const uint32_t* slot_i
                                uint32_t req_kd, int32_t* out_tokens_stride8, uint32_t* out_counts,
                                uint64_t* out_drafted, uint64_t* out_accepted, uint32_t* out_used_kd,
                                const M5SamplingParams* sampling_params) {
-    if (!eng || !eng->mtp || !m5_mtp_is_ready(eng->mtp)) return false;
-    if (slot_ids) {
-        for (uint32_t b = 0u; b < B; ++b) eng->clear_slot_snap_links(slot_ids[b]);
-    }
-    M5StochVerifyScope stoch_scope(eng, sampling_params, sampling_params ? B : 0u);
-    return m5_mtp_run_spec_step_batch(eng, eng->mtp, B, slot_ids, input_tokens, max_emit_per_slot,
-                                      req_kd, out_tokens_stride8, out_counts,
-                                      out_drafted, out_accepted, out_used_kd, sampling_params);
+    return m5_engine_spec_step_batch_ex(eng, B, slot_ids, input_tokens, max_emit_per_slot,
+                                        req_kd, out_tokens_stride8, out_counts,
+                                        out_drafted, out_accepted, out_used_kd,
+                                        sampling_params, nullptr);
 }
 
 bool m5_engine_get_last_logits(M5Engine* eng, uint32_t sess, float* host_out_vocab) {
@@ -5851,7 +7071,8 @@ bool m5_engine_eval_logits(M5Engine* eng,
     const M5ModelConfig& c = eng->cfg;
     cudaStream_t st = eng->stream;
     m5_engine_reset_session(eng, 0u);
-    if (!m5_vmm_ensure_session_kv_mapped(eng, 0u, T, st)) return false;
+    if (!m5_kv_ensure_session_mapped(eng, 0u, T, st)) return false;
+    if (!m5_gdp_ensure_slot_mapped(eng, 0u, st)) return false;
 
     const uint32_t chunk_cap = std::min(eng->opts.prefill_chunk, eng->max_work_tokens);
     if (chunk_cap == 0u) return false;
@@ -5862,12 +7083,9 @@ bool m5_engine_eval_logits(M5Engine* eng,
     uint32_t offset = 0u;
     while (offset < T) {
         const uint32_t chunk = std::min(T - offset, chunk_cap);
-        if (cudaMemcpyAsync(eng->d_token_ids, tokens + offset,
-                            chunk * sizeof(int32_t), cudaMemcpyHostToDevice, st) != cudaSuccess) {
+        if (!eng->prefill_tok_ring.stage_tokens_async(tokens + offset, chunk, eng->d_token_ids, st)) {
             return false;
         }
-        launch_embed_to_wide_streams(eng->embed_tokens, eng->d_token_ids, eng->d_streams,
-                                     chunk, c.wide_streams, c.hidden_size, c.residual_in_fp32, st);
 
         const bool is_last_chunk = (offset + chunk == T);
         const bool dbg_this = (dump_layer_debug || g_m5_debug_layers.load(std::memory_order_relaxed)) && is_last_chunk;
@@ -5880,8 +7098,14 @@ bool m5_engine_eval_logits(M5Engine* eng,
                 break;
             }
         }
-        run_single_slot_layers(eng, 0u, offset, chunk, dbg_this, steer_prefill,
-                               /*tail_last_only=*/(!has_mtp_eval && !dbg_this && !need_non_last_eval));
+        const bool tail_last_only = (!has_mtp_eval && !dbg_this && !need_non_last_eval);
+        if (!((!dbg_this && !steer_prefill) &&
+              try_run_prefill_chunk_graphed(eng, 0u, offset, chunk, tail_last_only))) {
+            launch_embed_to_wide_streams(eng->embed_tokens, eng->d_token_ids, eng->d_streams,
+                                         chunk, c.wide_streams, c.hidden_size, c.residual_in_fp32, st);
+            run_single_slot_layers(eng, 0u, offset, chunk, dbg_this, steer_prefill,
+                                   /*tail_last_only=*/tail_last_only);
+        }
         eng->sess_pos[0] = offset + chunk;
         if (eng->mtp && m5_mtp_is_ready(eng->mtp)) {
             if (!m5_mtp_ingest_prefill_chunk(eng, eng->mtp, 0u, offset,
@@ -5929,6 +7153,7 @@ bool m5_engine_eval_logits(M5Engine* eng,
                     return false;
                 }
                 if (cudaStreamSynchronize(st) != cudaSuccess) return false;
+                eng->prefill_tok_ring.mark_all_idle();
                 *out_next_token = tok;
             }
         }

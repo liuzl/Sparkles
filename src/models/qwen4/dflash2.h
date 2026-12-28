@@ -433,6 +433,19 @@ struct DFlash2SwitchInput {
     int32_t  spec_stop_tok;
 };
 
+/* Stage 3C: Zero-sync sampled B=1 SWITCH input (supports both GPU-side drafter selection
+ * with use_draft=1 and suffix-hit/host-populated d_vst passthrough with use_draft=0). */
+struct DFlash2SampledSwitchInput {
+    int32_t  anchor_token;
+    uint32_t pos0;
+    uint32_t kd_min;
+    uint32_t kd_max;
+    uint32_t use_draft;
+    int32_t  rope_delta;
+    uint32_t ignore_eos;
+    int32_t  spec_stop_tok;
+};
+
 struct DFlash2TreeVerifyState {
     int32_t  vtoks[DFLASH2_MAX_TREE];
     int32_t  ver_argmax[DFLASH2_MAX_TREE];
@@ -639,7 +652,9 @@ bool dflash2_read_batch_drafts_and_policy(
     DFlash2BatchParams* h_out,
     cudaStream_t stream);
 
-/* Batched CUDA-Graph-safe tap commit from step-major verify taps [B*(kd+1), num_taps*E] using d_bvst->n_acc[s]. */
+/* Batched CUDA-Graph-safe tap commit from step-major verify taps [B*(kd+1), num_taps*E] using d_bvst->n_acc[s].
+ * When preserve_lev is true (sampled B=1..4 overlap), preserves active per-session DFlash2DraftSampleCfg,
+ * advances counter += n_acc[s]+1, and stages extra_pres_tok[0..n_acc[s]] on GPU without host sync! */
 bool dflash2_commit_taps_batch_from_vst(
     DFlash2State* st,
     const DFlash2BatchVerifyState* d_bvst,
@@ -648,7 +663,8 @@ bool dflash2_commit_taps_batch_from_vst(
     uint32_t kd,
     cudaStream_t stream,
     bool prep_next_draft = false,
-    bool allow_chain = false);
+    bool allow_chain = false,
+    bool preserve_lev = false);
 
 /* Launch captured B-session draft pass directly (when d_batch_params was already populated on GPU). */
 bool dflash2_launch_draft_batch_only(DFlash2State* st, uint32_t B, cudaStream_t stream);
@@ -656,9 +672,10 @@ bool dflash2_launch_draft_batch_only(DFlash2State* st, uint32_t B, cudaStream_t 
 /* Query whether B-session batch draft CUDA Graph is ready for zero-sync 1-round-ahead overlap. */
 bool dflash2_batch_overlap_ready(const DFlash2State* st, uint32_t B);
 
-/* Zero-sync 1-round-ahead serving B=2..4 overlap helper: commits accepted taps from d_bvst,
+/* Zero-sync 1-round-ahead serving B=1..4 overlap helper: commits accepted taps from d_bvst,
  * populates next-round d_batch_params on GPU from d_bvst->ver_argmax[n_acc[s]*B+s], and immediately
- * launches captured batch_draft_graph_exec[B] asynchronously (ZERO host sync!). */
+ * launches captured batch_draft_graph_exec[B] asynchronously (ZERO host sync!).
+ * Set preserve_lev=true for lossless sampled Leviathan overlap (advances counter & extra_pres_tok on GPU). */
 bool dflash2_commit_taps_batch_and_draft_async_from_vst(
     DFlash2State* st,
     const DFlash2BatchVerifyState* d_bvst,
@@ -666,7 +683,8 @@ bool dflash2_commit_taps_batch_and_draft_async_from_vst(
     uint32_t B,
     uint32_t kd,
     cudaStream_t stream,
-    bool allow_chain = false);
+    bool allow_chain = false,
+    bool preserve_lev = false);
 
 /* Non-SWITCH eager companion to launch_dflash2_batch_switch_select_prep (zero host sync between draft & verify). */
 void launch_dflash2_batch_prep_eager(
@@ -676,12 +694,22 @@ void launch_dflash2_batch_prep_eager(
     cudaStream_t stream);
 
 #if CUDART_VERSION >= 12080
-/* Head kernel for batched B in [2,4] CUDA Conditional SWITCH verify graph (zero host sync between draft & verify!). */
+/* Head kernel for batched B in [1,4] CUDA Conditional SWITCH verify graph (zero host sync between draft & verify!). */
 void launch_dflash2_batch_switch_select_prep(
     cudaGraphConditionalHandle cond_handle,
     DFlash2BatchVerifyState* d_bvst,
     const DFlash2State* st,
     const DFlash2BatchSwitchInput* d_sw_in,
+    cudaStream_t stream);
+
+/* Stage 3C: Zero-sync sampled B in [1,4] SWITCH head kernel (clamps kd <= kd_cap and clears k_eff=0 on any
+ * suffix-overridden slots in st->d_batch_draft_dists so mixed suffix+DFlash2 verify stays 0.000000 KL lossless!). */
+void launch_dflash2_batch_switch_select_prep_sampled(
+    cudaGraphConditionalHandle cond_handle,
+    DFlash2BatchVerifyState* d_bvst,
+    DFlash2State* st,
+    const DFlash2BatchSwitchInput* d_sw_in,
+    uint32_t kd_cap,
     cudaStream_t stream);
 #endif
 
@@ -766,6 +794,29 @@ void launch_dflash2_switch_select_prep_external_draft(
     const uint32_t* d_recommended_kd,
     const DFlash2SwitchInput* d_sw_in,
     DecodeControl* d_ctrl,
+    cudaStream_t stream);
+
+/* Stage 3C: Zero-sync sampled B=1 DFlash2 SWITCH head kernel (kd in [0..kd_cap] <= 14).
+ * Respects chain_triggered when use_draft=1; passes through pre-populated d_vst when use_draft=0 (suffix hit). */
+void launch_dflash2_sampled_switch_select_prep(
+    cudaGraphConditionalHandle cond_handle,
+    DFlash2VerifyState* d_vst,
+    const DFlash2State* st,
+    const DFlash2SampledSwitchInput* d_sw_in,
+    DecodeControl* d_ctrl,
+    uint32_t kd_cap,
+    cudaStream_t stream);
+
+/* Stage 3C: Zero-sync sampled B=1 external-drafter SWITCH head kernel (e.g. DSpark-24 kd in [0..kd_cap] <= 23).
+ * Eliminates dspark16_read_recommended_kd() host sync when use_draft=1; supports suffix passthrough when use_draft=0. */
+void launch_dflash2_sampled_switch_select_prep_external(
+    cudaGraphConditionalHandle cond_handle,
+    DFlash2VerifyState* d_vst,
+    const int32_t* d_draft_tokens,
+    const uint32_t* d_recommended_kd,
+    const DFlash2SampledSwitchInput* d_sw_in,
+    DecodeControl* d_ctrl,
+    uint32_t kd_cap,
     cudaStream_t stream);
 #endif
 

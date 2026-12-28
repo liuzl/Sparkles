@@ -115,16 +115,17 @@ inline DenseRhtPrefillLayerPolicy dense_rht_legacy_prefill_policy() {
     return p;
 }
 
-/* Sprint 38C/38E certified Pareto Tier-1 policy (32K NLL 0.6181..0.6192, Short 1.3281 <= 1.3285):
+/* Sprint 41A certified Pareto Tier-1 policy on v3.18.0 (5-rep 32K NLL mean=0.618818, max=0.619716 [5/5 <= 0.6198],
+ * std=0.000854, Short=1.327019 <= 1.3282; +225 tok/s @ 8K, +67 @ 32K, +63 @ 64K, +83 @ 128K, +2 @ 256K):
  *   - gdn_qkv: L10..L38 (22 GDN layers; preserves stem L2..L9 in 2-term to prevent 32K recurrence drift)
  *   - gdn_z  : L10..L38 (22 GDN layers; shares rotated 1-term activation with gdn_qkv)
- *   - qsa_q  : L23..L31 (3 late-trunk QSA layers: L23,27,31; excludes sensitive L3,7,11,15,19,35)
- * Total: 47 DENSEW4R1 prefill tables (+3 over v3.15.0's 44 tables), strict prefill win across 8K..256K. */
+ *   - qsa_q  : L19..L31 (4 trunk QSA layers: L19,23,27,31; excludes sensitive L3,7,11,15,35,39)
+ * Total: 48 DENSEW4R1 prefill tables (+4 over v3.18.0's 44 tables), strict 5/5 NLL & prefill win! */
 inline DenseRhtPrefillLayerPolicy dense_rht_default_pareto_policy() {
     DenseRhtPrefillLayerPolicy p{};
     p.set_range(static_cast<uint32_t>(DENSE_RHT_GDN_QKV), 10u, 38u);
     p.set_range(static_cast<uint32_t>(DENSE_RHT_GDN_Z),   10u, 38u);
-    p.set_range(static_cast<uint32_t>(DENSE_RHT_QSA_Q),   23u, 31u);
+    p.set_range(static_cast<uint32_t>(DENSE_RHT_QSA_Q),   19u, 31u);
     p.explicit_policy = true;
     return p;
 }
@@ -209,8 +210,9 @@ inline bool dense_rht_parse_layer_expr(const char* expr, size_t len, uint64_t& o
             ++i;
         }
         uint32_t b = a;
-        if (i < len && (expr[i] == '-' || expr[i] == ':')) {
-            ++i;
+        if (i < len && (expr[i] == '-' || expr[i] == ':' ||
+                        (expr[i] == '.' && (i + 1u) < len && expr[i + 1u] == '.'))) {
+            i += (expr[i] == '.') ? 2u : 1u;
             if (i >= len || !std::isdigit(static_cast<unsigned char>(expr[i]))) return false;
             b = 0u;
             while (i < len && std::isdigit(static_cast<unsigned char>(expr[i]))) {
@@ -262,10 +264,13 @@ inline bool dense_rht_parse_prefill_policy(const char* spec, DenseRhtPrefillLaye
     while (*p) {
         while (*p && (std::isspace(static_cast<unsigned char>(*p)) || *p == ',')) ++p;
         if (!*p) break;
-        const char* eq = std::strchr(p, '=');
+        const char* comma = std::strchr(p, ',');
+        const char* end = comma ? comma : (p + std::strlen(p));
+        const char* eq = nullptr;
+        for (const char* q = p; q < end; ++q) {
+            if (*q == '=' || *q == ':') { eq = q; break; }
+        }
         if (!eq) return false;
-        const char* comma = std::strchr(eq + 1, ',');
-        const char* end = comma ? comma : (eq + 1 + std::strlen(eq + 1));
         const char* kstart = p;
         size_t klen = static_cast<size_t>(eq - p);
         while (klen > 0u && std::isspace(static_cast<unsigned char>(kstart[klen - 1u]))) --klen;
@@ -576,16 +581,18 @@ bool launch_dense_rht_nvfp4_prefill_1term_prequant(
     uint32_t       force_bn,
     cudaStream_t   stream);
 
-/* Explicit kernel-selection mode for Sprint 38C A/B benchmarking & verification:
- *   AUTO     : production shape-optimal dispatch (bn256_3s / 16w_v2 / core)
+/* Explicit kernel-selection mode for Sprint 38C / 42B A/B benchmarking & verification:
+ *   AUTO     : production shape-optimal dispatch (w4_3s / bn256_3s / 16w / core)
  *   CORE     : sm121_nvfp4_prefill.cuh k_nvfp4_dense_omma_tma_1term (2-stage)
  *   K16W     : 16-warp/SM BN=128 3-stage TMA STG.256 (direction-aware L2)
- *   BN256_3S : 8-warp/SM BN=256 3-stage TMA STG.256 (direction-aware L2) */
+ *   BN256_3S : 8-warp/SM BN=256 3-stage TMA STG.256 (direction-aware L2)
+ *   W4_3S    : Sprint 42B 4-warp/CTA x 2-CTA/SM BN=128 3-stage TMA + 2D snake swizzle + STG.256 */
 enum class DenseRht1TermGemmMode : uint32_t {
     AUTO     = 0u,
     CORE     = 1u,
     K16W     = 2u,
     BN256_3S = 3u,
+    W4_3S    = 4u,
 };
 
 bool launch_dense_rht_nvfp4_prefill_1term_prequant_mode(

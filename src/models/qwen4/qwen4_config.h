@@ -480,6 +480,11 @@ bool qwen4_engine_copy_kv_page(Qwen4Engine* eng,
                                int32_t dst_page,
                                int32_t src_page);
 
+/* Demand-paged KV VMM trim: synchronizes stream and unmaps trailing physical VMM chunks
+ * strictly above max_live_page_plus_one (preserving page 0 for CUDA Graph pointer safety).
+ * Returns physical bytes freed. */
+size_t qwen4_engine_trim_kv_vmm(Qwen4Engine* eng, uint32_t max_live_page_plus_one);
+
 /* GPU-resident snapshot of synchronized hybrid state:
  * 30 GDN recurrent states + 30 GDN conv hists + PLE conv hist/prev + <=3 pending QSA ik_cache frames
  * + optional compact speculative state (1-layer MTP KV/tail_R and/or DFlash2 tap ring). */

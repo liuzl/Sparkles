@@ -396,17 +396,26 @@ bool qwen4_lm_head_pca32_reset_stats(const Qwen4LmHeadPca32* st, cudaStream_t st
  * Wraps sparkles::sm121::lm_head_exact_stoch (src/core/lm_head_pca32.cuh):
  *   - Built directly on GPU at model load from live FP8_ROW or BF16 lm_head (~274 MiB table,
  *     < 0.05s build time, zero disk sidecar).
- *   - 100% mathematically lossless for BOTH:
- *       (a) min_p > 0 (M5 / general sampled decode), AND
- *       (b) min_p == 0 && top_k in [1..64] (Qwen4 standard top_k=20..64, any top_p).
+ *   - 100% mathematically lossless (0.000000 KL) for ALL THREE stochastic modes:
+ *       (a) min_p > 0 (top_k != 1; general sampled decode),
+ *       (b) min_p == 0 && top_k in [1..64] (Qwen4 standard top_k=20..64, any top_p), AND
+ *       (c) min_p == 0 && top_k == 0 && 0 < top_p < 1 (top_p-only Cauchy-Schwarz pruned-mass cert).
  *   - 100% CUDA-Graph-capture-safe with zero-host-sync exact full-vocab device fallback
- *     whenever survivors overflow max_candidates or any non-finite/sanity check triggers.
+ *     whenever survivors overflow, top_p certificate fails, or any non-finite/sanity check triggers.
  *   - Outputs exact FP32 logits for every certified survivor and -INFINITY for pruned rows,
  *     directly compatible with kernels_sampler.cu & launch_dflash2_verify_sampled.
  * ============================================================================ */
 
 static constexpr uint32_t QWEN4_AFFQ4_MAX_T    = 32u;
 static constexpr uint32_t QWEN4_AFFQ4_MAX_TOPK = 64u;
+
+/* AffQ4 fallback status bitmask (mirrors sparkles::sm121::lm_head_exact_stoch::kFlag*). */
+static constexpr uint32_t QWEN4_AFFQ4_FLAG_NONE             = 0u;
+static constexpr uint32_t QWEN4_AFFQ4_FLAG_OVERFLOW         = 1u << 0;
+static constexpr uint32_t QWEN4_AFFQ4_FLAG_NONFINITE_EMPTY  = 1u << 1;
+static constexpr uint32_t QWEN4_AFFQ4_FLAG_INVALID_PARAMS   = 1u << 2;
+static constexpr uint32_t QWEN4_AFFQ4_FLAG_SAMPLER_OVERFLOW = 1u << 3;
+static constexpr uint32_t QWEN4_AFFQ4_FLAG_TOPP_CERT_FAIL   = 1u << 4;
 
 /* Layout-identical to sparkles::sm121::lm_head_exact_stoch::StochSampleParams. */
 struct alignas(16) Qwen4AffQ4RowParams {
@@ -500,8 +509,8 @@ bool qwen4_lm_head_affq4_init_bf16(
 /* Free all owned device allocations and reset *st cleanly (idempotent). */
 void qwen4_lm_head_affq4_free(Qwen4LmHeadAffQ4* st);
 
-/* Safe eligibility gate: T in [1..min(max_T, 32)], temp > 0, no echo/logprobs/grammar/bias/penalties,
- * and (min_p > 0 || (top_k >= 1 && top_k <= 64)). */
+/* Safe eligibility gate: T in [1..min(max_T, QWEN4_AFFQ4_MAX_T)], temp > 0, no echo/logprobs/grammar/bias/penalties,
+ * and (min_p > 0 [top_k != 1] || (min_p == 0 && top_k in [1..64]) || (min_p == 0 && top_k == 0 && 0 < top_p < 1)). */
 bool qwen4_lm_head_affq4_can_use(
     const Qwen4LmHeadAffQ4* st,
     uint32_t                T,
@@ -515,7 +524,8 @@ bool qwen4_lm_head_affq4_can_use(
     bool                    has_logit_bias     = false,
     bool                    has_grammar_mask   = false,
     uint32_t                V_limit            = 0u,
-    bool                    bypass_env_check   = false);
+    bool                    bypass_env_check   = false,
+    float                   top_p              = 1.0f);
 
 /* CUDA-Graph-capture-safe sampled LM-head launcher (FP32 hidden state [T, H], per-row device params).
  * Writes exact FP32 logits for every certified survivor and -INFINITY for pruned rows (with automatic

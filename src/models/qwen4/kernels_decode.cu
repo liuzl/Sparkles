@@ -1653,14 +1653,14 @@ static __global__ void __launch_bounds__(128, 3) gemv_nvfp4_tc_v9_n16_kw4_m1_ker
     const uint64_t nvfp4_rb = (uint64_t)Kp >> 1;
     const uint64_t l2_pol   = l2_evict_first_policy();
 
-    for (uint32_t k0 = kw * 256u; k0 < K; k0 += 1024u) {
+    uint32_t k0 = kw * 256u;
+    uint4 q0a = make_uint4(0u, 0u, 0u, 0u), q0b = make_uint4(0u, 0u, 0u, 0u);
+    uint4 q1a = make_uint4(0u, 0u, 0u, 0u), q1b = make_uint4(0u, 0u, 0u, 0u);
+    uint32_t s0_u32 = 0u, s1_u32 = 0u;
+    if (k0 < K) {
         const uint32_t k_lane   = k0 + t * 64u;
         const uint64_t byte_off = (uint64_t)(k_lane >> 1);
         const uint64_t j_lane   = (uint64_t)(k_lane >> 4);
-
-        uint4 q0a = make_uint4(0u, 0u, 0u, 0u), q0b = make_uint4(0u, 0u, 0u, 0u);
-        uint4 q1a = make_uint4(0u, 0u, 0u, 0u), q1b = make_uint4(0u, 0u, 0u, 0u);
-        uint32_t s0_u32 = 0u, s1_u32 = 0u;
         if (valid_r0) {
             ld_evict_first_256b_u8(w_data + (uint64_t)r0 * nvfp4_rb + byte_off, l2_pol, q0a, q0b);
             s0_u32 = ld_nc_u32(w_bscales + q4gb10_nvfp4_scale_offset(r0, j_lane, J));
@@ -1669,7 +1669,9 @@ static __global__ void __launch_bounds__(128, 3) gemv_nvfp4_tc_v9_n16_kw4_m1_ker
             ld_evict_first_256b_u8(w_data + (uint64_t)r1 * nvfp4_rb + byte_off, l2_pol, q1a, q1b);
             s1_u32 = ld_nc_u32(w_bscales + q4gb10_nvfp4_scale_offset(r1, j_lane, J));
         }
+    }
 
+    for (; k0 < K; k0 += 1024u) {
         #pragma unroll
         for (uint32_t idx = lane; idx < 8u * K_Q4; idx += 32u) {
             const uint32_t tok = idx >> 6;
@@ -1687,6 +1689,24 @@ static __global__ void __launch_bounds__(128, 3) gemv_nvfp4_tc_v9_n16_kw4_m1_ker
             }
         }
         __syncwarp();
+
+        uint4 n0a = make_uint4(0u, 0u, 0u, 0u), n0b = make_uint4(0u, 0u, 0u, 0u);
+        uint4 n1a = make_uint4(0u, 0u, 0u, 0u), n1b = make_uint4(0u, 0u, 0u, 0u);
+        uint32_t ns0 = 0u, ns1 = 0u;
+        const uint32_t kn = k0 + 1024u;
+        if (kn < K) {
+            const uint32_t k_ln   = kn + t * 64u;
+            const uint64_t bo_n   = (uint64_t)(k_ln >> 1);
+            const uint64_t jl_n   = (uint64_t)(k_ln >> 4);
+            if (valid_r0) {
+                ld_evict_first_256b_u8(w_data + (uint64_t)r0 * nvfp4_rb + bo_n, l2_pol, n0a, n0b);
+                ns0 = ld_nc_u32(w_bscales + q4gb10_nvfp4_scale_offset(r0, jl_n, J));
+            }
+            if (valid_r1) {
+                ld_evict_first_256b_u8(w_data + (uint64_t)r1 * nvfp4_rb + bo_n, l2_pol, n1a, n1b);
+                ns1 = ld_nc_u32(w_bscales + q4gb10_nvfp4_scale_offset(r1, jl_n, J));
+            }
+        }
 
         uint32_t s0a, s0b, s0c, s0d, s1a, s1b, s1c, s1d;
         e4m3x4_to_bf16x2_quad_sm121(s0_u32, s0a, s0b, s0c, s0d);
@@ -1712,6 +1732,8 @@ static __global__ void __launch_bounds__(128, 3) gemv_nvfp4_tc_v9_n16_kw4_m1_ker
             mma_m16n8k16_bf16_f32(d0, d1, d2, d3, a0_1, a1_1, a2_1, a3_1, xh1.x, xh1.y);
             mma_m16n8k16_bf16_f32(d0, d1, d2, d3, a0_1, a1_1, a2_1, a3_1, xl1.x, xl1.y);
         }
+        q0a = n0a; q0b = n0b; q1a = n1a; q1b = n1b;
+        s0_u32 = ns0; s1_u32 = ns1;
         __syncwarp();
     }
     __syncthreads();
@@ -1774,13 +1796,13 @@ static __global__ void __launch_bounds__(KW * 32, (KW == 4) ? 6 : 3) gemv_nvfp4_
     const uint64_t l2_pol   = l2_evict_first_policy();
     const uint32_t swz_g    = (g & 1u) ^ ((g & 2u) << 2);
 
-    for (uint32_t k0 = kw * 128u; k0 < K; k0 += K_STEP) {
+    uint32_t k0 = kw * 128u;
+    uint4 q0 = make_uint4(0u, 0u, 0u, 0u), q1 = make_uint4(0u, 0u, 0u, 0u);
+    uint16_t s0_u16 = 0u, s1_u16 = 0u;
+    if (k0 < K) {
         const uint32_t k_lane   = k0 + t * 32u;
         const uint64_t byte_off = (uint64_t)(k_lane >> 1);
         const uint64_t j_lane   = (uint64_t)(k_lane >> 4);
-
-        uint4 q0 = make_uint4(0u, 0u, 0u, 0u), q1 = make_uint4(0u, 0u, 0u, 0u);
-        uint16_t s0_u16 = 0u, s1_u16 = 0u;
         if (valid_r0) {
             q0     = ld_evict_first_u4(w_data + (uint64_t)r0 * nvfp4_rb + byte_off, l2_pol);
             s0_u16 = ld_nc_u16(w_bscales + q4gb10_nvfp4_scale_offset(r0, j_lane, J));
@@ -1789,7 +1811,9 @@ static __global__ void __launch_bounds__(KW * 32, (KW == 4) ? 6 : 3) gemv_nvfp4_
             q1     = ld_evict_first_u4(w_data + (uint64_t)r1 * nvfp4_rb + byte_off, l2_pol);
             s1_u16 = ld_nc_u16(w_bscales + q4gb10_nvfp4_scale_offset(r1, j_lane, J));
         }
+    }
 
+    for (; k0 < K; k0 += K_STEP) {
         #pragma unroll
         for (uint32_t idx = lane; idx < 8u * K_Q4; idx += 32u) {
             const uint32_t tok = idx >> 5;
@@ -1807,6 +1831,23 @@ static __global__ void __launch_bounds__(KW * 32, (KW == 4) ? 6 : 3) gemv_nvfp4_
             }
         }
         __syncwarp();
+
+        uint4 nq0 = make_uint4(0u, 0u, 0u, 0u), nq1 = make_uint4(0u, 0u, 0u, 0u);
+        uint16_t ns0 = 0u, ns1 = 0u;
+        const uint32_t kn = k0 + K_STEP;
+        if (kn < K) {
+            const uint32_t k_ln = kn + t * 32u;
+            const uint64_t bo_n = (uint64_t)(k_ln >> 1);
+            const uint64_t jl_n = (uint64_t)(k_ln >> 4);
+            if (valid_r0) {
+                nq0 = ld_evict_first_u4(w_data + (uint64_t)r0 * nvfp4_rb + bo_n, l2_pol);
+                ns0 = ld_nc_u16(w_bscales + q4gb10_nvfp4_scale_offset(r0, jl_n, J));
+            }
+            if (valid_r1) {
+                nq1 = ld_evict_first_u4(w_data + (uint64_t)r1 * nvfp4_rb + bo_n, l2_pol);
+                ns1 = ld_nc_u16(w_bscales + q4gb10_nvfp4_scale_offset(r1, jl_n, J));
+            }
+        }
 
         uint32_t s0a, s0b, s1a, s1b;
         e4m3x2_to_bf16x2_pair_sm121(s0_u16, s0a, s0b);
@@ -1830,6 +1871,8 @@ static __global__ void __launch_bounds__(KW * 32, (KW == 4) ? 6 : 3) gemv_nvfp4_
             mma_m16n8k16_bf16_f32(d0, d1, d2, d3, a0_1, a1_1, a2_1, a3_1, xh1.x, xh1.y);
             mma_m16n8k16_bf16_f32(d0, d1, d2, d3, a0_1, a1_1, a2_1, a3_1, xl1.x, xl1.y);
         }
+        q0 = nq0; q1 = nq1;
+        s0_u16 = ns0; s1_u16 = ns1;
         __syncwarp();
     }
     __syncthreads();
@@ -1998,9 +2041,9 @@ static __global__ void __launch_bounds__(128, (M_TILES <= 2) ? 6 : 5) gemv_nvfp4
 
 /* (Removed dead gemv_nvfp4_tc_v9_n16_kw4_m1_kernel — replaced by higher-occupancy v10_n16_kw_m1_kernel) */
 
-/* Sprint 33C: K_TILE=128 Single-Pass All-Token NVFP4 BF16-TC (hi+lo) GEMM (MT in 2..4, T in 9..32):
- * - 2-stage SMEM ping-pong for MT=2 (16 KiB -> 6 CTAs/SM, 1 barrier/tile!).
- * - Single-pass ALL 24/32 tokens for MT=3 (12 KiB) & MT=4 (16 KiB) -> 6 CTAs/SM, halves weight unpack & barriers vs v8! */
+/* Sprint 33C + Track 41D: K_TILE=128 Single-Pass All-Token NVFP4 BF16-TC (hi+lo) GEMM (MT in 2..4, T in 9..32):
+ * - 2-stage SMEM ping-pong for MT=2 (16 KiB -> 6 CTAs/SM); single-pass MT=3/4 (12/16 KiB -> 6/5 CTAs/SM).
+ * - MT-interleaved MMA phases (xh0 -> xl0 -> xh1 -> xl1) break back-to-back accumulator stalls with 100% BIT-EXACT reduction order! */
 template <int M_TILES>
 static __global__ void __launch_bounds__(128, (M_TILES <= 3) ? 6 : 5) gemv_nvfp4_tc_v9_n64_k128_splitk_kernel(
     float* __restrict__ out,

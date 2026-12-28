@@ -12,6 +12,7 @@
 #include "m5_vision.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -20,6 +21,19 @@
 
 namespace sparkles {
 namespace {
+
+static uint32_t m5_default_solo_prefill_chunk() {
+    uint32_t val = 8192u;
+    const char* env = std::getenv("SPARKLES_M5_DEFAULT_PREFILL_CHUNK");
+    if (env && *env) {
+        char* endp = nullptr;
+        const unsigned long parsed = std::strtoul(env, &endp, 10);
+        if (endp && endp != env && parsed >= 64ul && parsed <= 65536ul) {
+            val = static_cast<uint32_t>(parsed);
+        }
+    }
+    return val;
+}
 
 bool parse_m5_backend_args(const std::vector<std::string>& args,
                            M5RuntimeOptions& opts,
@@ -103,7 +117,8 @@ public:
         caps_.max_batch            = m5_engine_max_batch(eng_);
         caps_.max_ctx              = m5_engine_max_ctx(eng_);
         caps_.vocab_size           = cfg ? cfg->vocab_size : M5_VOCAB_SIZE;
-        caps_.prefill_chunk_cap    = m5_engine_prefill_chunk_cap(eng_);
+        caps_.prefill_chunk_cap          = m5_engine_prefill_chunk_cap(eng_);
+        caps_.default_solo_prefill_chunk = m5_default_solo_prefill_chunk();
         caps_.paged_kv             = m5_engine_is_paged_kv(eng_);
         caps_.kv_page_tokens       = M5_KV_PAGE_TOKENS;
         caps_.kv_pool_pages        = m5_engine_kv_pool_pages(eng_);
@@ -165,6 +180,9 @@ public:
         fields.push_back(HealthField::make_bool("lm_head_q2_enabled", m5_engine_has_lm_head_q2(eng_)));
         fields.push_back(HealthField::make_u64("lm_head_q2_calls", m5_engine_q2_calls(eng_)));
         fields.push_back(HealthField::make_u64("lm_head_q2_fallbacks", m5_engine_q2_fallbacks(eng_)));
+        fields.push_back(HealthField::make_u64("lm_head_stoch_calls", m5_engine_stoch_calls(eng_)));
+        fields.push_back(HealthField::make_u64("lm_head_stoch_fallbacks", m5_engine_stoch_fallbacks(eng_)));
+        fields.push_back(HealthField::make_u64("kv_pool_pages", m5_engine_kv_pool_pages(eng_)));
         fields.push_back(HealthField::make_u64("lazy_graph_captures", m5_engine_lazy_graph_captures(eng_)));
         fields.push_back(HealthField::make_double("default_min_p", (double)caps_.default_min_p));
         const auto& svecs = m5_engine_steering_vectors(eng_);
@@ -190,6 +208,9 @@ public:
     bool copy_kv_page(int32_t dst_page, int32_t src_page) override {
         return m5_engine_copy_kv_page(eng_, dst_page, src_page);
     }
+    size_t trim_kv_vmm(uint32_t max_live_page_plus_one) override {
+        return m5_engine_trim_kv_vmm(eng_, max_live_page_plus_one);
+    }
 
     BackendSnapshot alloc_snapshot() override { return m5_engine_alloc_snapshot(eng_); }
     void free_snapshot(BackendSnapshot snap) override {
@@ -197,9 +218,11 @@ public:
     }
     size_t snapshot_bytes() const override { return m5_engine_snapshot_bytes(eng_); }
     bool save_snapshot(uint32_t sess, BackendSnapshot snap) override {
+        if (!m5_engine_ensure_gdp_slot_mapped(eng_, sess)) return false;
         return m5_engine_save_snapshot(eng_, sess, static_cast<M5StateSnapshot*>(snap));
     }
     bool restore_snapshot(uint32_t sess, BackendSnapshot snap, uint32_t restored_pos) override {
+        if (!m5_engine_ensure_gdp_slot_mapped(eng_, sess)) return false;
         return m5_engine_restore_snapshot(eng_, sess, static_cast<const M5StateSnapshot*>(snap), restored_pos);
     }
     bool snapshot_has_mtp(BackendSnapshot snap) const override {
@@ -209,12 +232,14 @@ public:
     uint64_t snapshot_fingerprint() const override { return m5_engine_snapshot_fingerprint(eng_); }
     bool serialize_checkpoint(BackendSnapshot snap, const int32_t* pages, uint32_t num_pages,
                               uint32_t token_len, std::vector<uint8_t>& out_payload) override {
+        if (num_pages > 0u && !m5_engine_ensure_kv_pages_mapped_list(eng_, pages, num_pages)) return false;
         return m5_engine_serialize_checkpoint(eng_, static_cast<const M5StateSnapshot*>(snap),
                                               pages, num_pages, token_len, out_payload);
     }
     bool deserialize_checkpoint(const uint8_t* payload, size_t payload_bytes,
                                 BackendSnapshot dst_snap, const int32_t* dst_pages,
                                 uint32_t num_pages, uint32_t expected_token_len) override {
+        if (num_pages > 0u && !m5_engine_ensure_kv_pages_mapped_list(eng_, dst_pages, num_pages)) return false;
         return m5_engine_deserialize_checkpoint(eng_, payload, payload_bytes,
                                                 static_cast<M5StateSnapshot*>(dst_snap),
                                                 dst_pages, num_pages, expected_token_len);
@@ -289,7 +314,7 @@ public:
         (void)allow_block_spec;
         int32_t buf[M5_SUFFIX_BIGJUMP_MAX_K]{};
         uint32_t cnt = 0u;
-        const bool ok = m5_mtp_engine_spec_step_slot0(
+        const bool ok = m5_engine_spec_step_slot0_ex(
             eng_, cur_tok, std::min(max_emit, M5_SUFFIX_BIGJUMP_MAX_K), allow_mtp,
             buf, &cnt, out_drafted, out_accepted, sampling, ignore_eos);
         if (!ok) return false;
@@ -321,7 +346,7 @@ public:
             heap_tmp8.resize((size_t)B * 8u, 0);
             tmp8 = heap_tmp8.data();
         }
-        if (!m5_mtp_engine_spec_step_batch(
+        if (!m5_engine_spec_step_batch_ex(
                 eng_, B, slot_ids, input_tokens, max_emit_per_slot, result.req_kd,
                 tmp8, result.out_counts,
                 &result.drafted, &result.accepted, &result.used_kd,
@@ -372,6 +397,7 @@ class M5BackendFactory final : public BackendFactory {
 public:
     const char* arch_name() const override { return "m5"; }
     const char* default_model_name() const override { return "Mistral-5"; }
+    uint32_t default_solo_prefill_chunk() const override { return m5_default_solo_prefill_chunk(); }
 
     bool can_load_model(const std::string& model_path) const override {
         return m5_is_model_dir(model_path);
@@ -433,10 +459,32 @@ public:
             return nullptr;
         }
 
+        const auto t_load0 = std::chrono::steady_clock::now();
+        const bool     want_mtp          = opts.use_mtp;
+        const bool     want_q2           = opts.use_lm_head_q2;
+        const uint32_t explicit_kv_pages = opts.kv_pool_pages;
+
+        /* Defer MTP & Q2/AffQ4 init and pass minimal placeholder kv_pool_pages=1 to
+         * m5_engine_create so m5_engine_finalize_vmm_and_modules() installs demand-paged
+         * VmmSlab GDP/KV slabs (with UMA-aware kv_pool_pages cap & isolated pad slots)
+         * BEFORE MTP binds eng->gdp_*_states pointers and BEFORE Q2/AffQ4 sizing. */
+        opts.use_mtp        = false;
+        opts.use_lm_head_q2 = false;
+        opts.kv_pool_pages  = 1u;
+
         M5Engine* eng = m5_engine_create(common.model_path.c_str(), &opts, out_load_s);
         if (!eng) {
             err = "m5_engine_create failed for '" + common.model_path + "'";
             return nullptr;
+        }
+        if (!m5_engine_finalize_vmm_and_modules(eng, want_mtp, want_q2, explicit_kv_pages)) {
+            m5_engine_free(eng);
+            err = "m5_engine_finalize_vmm_and_modules failed for '" + common.model_path + "'";
+            return nullptr;
+        }
+        if (out_load_s) {
+            *out_load_s = std::chrono::duration<double>(
+                std::chrono::steady_clock::now() - t_load0).count();
         }
         return std::make_unique<M5Backend>(eng);
     }

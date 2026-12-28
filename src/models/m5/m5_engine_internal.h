@@ -4,28 +4,364 @@
  * m5_engine.cu (Wave 1) and m5_mtp.cu (Wave 2).
  */
 
-#include "m5_config.h"
-#include "m5_kernels.h"
-#include "m5_mtp.h"
-#include "m5_safetensors.h"
-#include "m5_vision.h"
-#include "core/suffix_draft.h"
-
-#include <cuda_bf16.h>
-#include <cuda_fp16.h>
-#include <cuda_runtime.h>
-
 #include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <string>
+#include <utility>
 #include <vector>
 
+#ifndef M5_CONSENSUS_SUFFIX_HOST_ONLY
+#include "m5_config.h"
+#include "m5_kernels.h"
+#include "m5_mtp.h"
+#include "m5_safetensors.h"
+#include "m5_vision.h"
+#include "core/suffix_draft.h"
+#include "core/vmm_slab.h"
+
+#include <cuda_bf16.h>
+#include <cuda_fp16.h>
+#include <cuda_runtime.h>
+#include <memory>
+#include <mutex>
+#endif
+
+/* Wave 23C: Opt-in Cycle & Advancing-Counter Suffix Detector toggle (default OFF so
+ * RigMark structured JSON with unique field values stays at peak 159+ tok/s; set
+ * SPARKLES_M5_SUFFIX_CYCLE=1 for purely repetitive counter templates). */
+inline bool m5_suffix_cycle_enabled() noexcept {
+    const char* env = std::getenv("SPARKLES_M5_SUFFIX_CYCLE");
+    if (!env || env[0] == '\0') return false;
+    return (std::strcmp(env, "1") == 0 || std::strcmp(env, "true") == 0 ||
+            std::strcmp(env, "TRUE") == 0 || std::strcmp(env, "on") == 0 ||
+            std::strcmp(env, "ON") == 0);
+}
+
+/* Wave 23C: Compact, zero-allocation-on-hot-path vocabulary integer table built once at engine init.
+ * Maps Tekken / BPE single-token ASCII integers ("0".."9999", "00".."99", "000".."999") and
+ * optional 1-byte-prefixed digit tokens (e.g. " 1", "_1") <-> numeric values in O(1). */
+struct M5VocabNumTable {
+    static constexpr uint32_t MAX_SINGLE_VAL = 9999u;
+    static constexpr uint32_t FLAG_VALID     = 1u << 31;
+    static constexpr uint32_t FLAG_ZPAD      = 1u << 30;
+
+    bool                                        ready = false;
+    std::vector<uint32_t>                       tok_info;   /* [vocab_size] packed (VALID|ZPAD|prefix|width|val) */
+    std::array<int32_t, MAX_SINGLE_VAL + 1u>    plain_tok;  /* "0".."9999" -> tok_id or -1 */
+    std::array<int32_t, 100u>                   zpad2_tok;  /* "00".."99"  -> tok_id or -1 */
+    std::array<int32_t, 1000u>                  zpad3_tok;  /* "000".."999"-> tok_id or -1 */
+    std::vector<std::pair<uint32_t, int32_t>>   pref_rev;   /* sorted (key, tok_id) for prefix != 0 */
+
+    M5VocabNumTable() { clear(); }
+
+    void clear() {
+        ready = false;
+        tok_info.clear();
+        plain_tok.fill(-1);
+        zpad2_tok.fill(-1);
+        zpad3_tok.fill(-1);
+        pref_rev.clear();
+    }
+
+    static constexpr uint32_t pack_info(uint32_t val, uint8_t width, uint8_t prefix, bool zpad) noexcept {
+        return FLAG_VALID
+             | (zpad ? FLAG_ZPAD : 0u)
+             | ((uint32_t)(prefix & 0x7Fu) << 20)
+             | ((uint32_t)(width  & 0x0Fu) << 16)
+             | (val & 0xFFFFu);
+    }
+
+    static constexpr uint32_t pack_pref_key(uint8_t prefix, bool zpad, uint8_t width, uint32_t val) noexcept {
+        return ((uint32_t)(prefix & 0x7Fu) << 21)
+             | (zpad ? (1u << 20) : 0u)
+             | ((uint32_t)(width & 0x0Fu) << 16)
+             | (val & 0xFFFFu);
+    }
+
+    struct Decoded {
+        uint16_t val    = 0u;
+        uint8_t  width  = 0u;
+        uint8_t  prefix = 0u;
+        bool     zpad   = false;
+        bool     valid  = false;
+    };
+
+    inline Decoded decode(int32_t tok) const noexcept {
+        Decoded d{};
+        if (!ready || tok < 0 || (size_t)tok >= tok_info.size()) return d;
+        const uint32_t info = tok_info[(size_t)tok];
+        if ((info & FLAG_VALID) == 0u) return d;
+        d.valid  = true;
+        d.zpad   = (info & FLAG_ZPAD) != 0u;
+        d.prefix = (uint8_t)((info >> 20) & 0x7Fu);
+        d.width  = (uint8_t)((info >> 16) & 0x0Fu);
+        d.val    = (uint16_t)(info & 0xFFFFu);
+        return d;
+    }
+
+    void register_token(int32_t tok_id, const char* bytes, size_t len) {
+        if (tok_id < 0 || !bytes || len == 0u || len > 5u) return;
+        size_t pos = 0u;
+        uint8_t prefix = 0u;
+        const unsigned char c0 = static_cast<unsigned char>(bytes[0]);
+        if (c0 < '0' || c0 > '9') {
+            /* Optional 1-byte ASCII non-digit prefix (e.g. ' ', '_', '#', ':') followed by 1..4 ASCII digits */
+            if (len < 2u || c0 < 0x20u || c0 > 0x7Eu) return;
+            prefix = c0;
+            pos = 1u;
+        }
+        const size_t n_digits = len - pos;
+        if (n_digits == 0u || n_digits > 4u) return;
+        uint32_t val = 0u;
+        for (size_t i = pos; i < len; ++i) {
+            const unsigned char ch = static_cast<unsigned char>(bytes[i]);
+            if (ch < '0' || ch > '9') return;
+            val = val * 10u + (uint32_t)(ch - '0');
+        }
+        if (val > MAX_SINGLE_VAL) return;
+        const bool zpad = (n_digits > 1u && bytes[pos] == '0');
+        if ((size_t)tok_id >= tok_info.size()) {
+            tok_info.resize((size_t)tok_id + 1u, 0u);
+        }
+        tok_info[(size_t)tok_id] = pack_info(val, (uint8_t)n_digits, prefix, zpad);
+        if (prefix == 0u) {
+            if (!zpad) {
+                if (plain_tok[val] < 0) plain_tok[val] = tok_id;
+            } else if (n_digits == 2u && val < 100u) {
+                if (zpad2_tok[val] < 0) zpad2_tok[val] = tok_id;
+            } else if (n_digits == 3u && val < 1000u) {
+                if (zpad3_tok[val] < 0) zpad3_tok[val] = tok_id;
+            }
+        } else {
+            pref_rev.push_back({pack_pref_key(prefix, zpad, (uint8_t)n_digits, val), tok_id});
+        }
+    }
+
+    void finalize() {
+        std::sort(pref_rev.begin(), pref_rev.end(),
+                  [](const std::pair<uint32_t, int32_t>& a, const std::pair<uint32_t, int32_t>& b) {
+                      return a.first < b.first;
+                  });
+        /* Deduplicate keeping first registered token per key */
+        auto it = std::unique(pref_rev.begin(), pref_rev.end(),
+                              [](const std::pair<uint32_t, int32_t>& a, const std::pair<uint32_t, int32_t>& b) {
+                                  return a.first == b.first;
+                              });
+        pref_rev.erase(it, pref_rev.end());
+        ready = (!tok_info.empty());
+    }
+
+    int32_t find_pref_tok(uint8_t prefix, bool zpad, uint8_t width, uint32_t val) const noexcept {
+        if (pref_rev.empty() || val > MAX_SINGLE_VAL) return -1;
+        const uint32_t key = pack_pref_key(prefix, zpad, width, val);
+        auto it = std::lower_bound(pref_rev.begin(), pref_rev.end(), key,
+                                   [](const std::pair<uint32_t, int32_t>& p, uint32_t k) {
+                                       return p.first < k;
+                                   });
+        if (it != pref_rev.end() && it->first == key) return it->second;
+        return -1;
+    }
+
+    static inline uint8_t decimal_digits(int64_t v) noexcept {
+        if (v < 10) return 1u;
+        if (v < 100) return 2u;
+        if (v < 1000) return 3u;
+        if (v < 10000) return 4u;
+        if (v < 100000) return 5u;
+        return 6u;
+    }
+
+    /* Encode non-negative integer v into 1 or 2 vocabulary tokens matching observed format.
+     * Returns 0 if unrepresentable or any token < min_normal_tok. Zero allocations. */
+    int encode_number(int64_t v, uint8_t prefix, bool zpad, uint8_t zwidth,
+                      bool right_group, int32_t min_normal_tok,
+                      int32_t out_toks[2]) const noexcept {
+        if (!ready || v < 0 || v > 999999) return 0;
+        if (prefix == 0u) {
+            if (zpad) {
+                if (zwidth == 2u && v < 100) {
+                    const int32_t t = (v < 10) ? zpad2_tok[(size_t)v] : plain_tok[(size_t)v];
+                    if (t >= min_normal_tok) { out_toks[0] = t; return 1; }
+                } else if (zwidth == 3u && v < 1000) {
+                    const int32_t t = (v < 100) ? zpad3_tok[(size_t)v] : plain_tok[(size_t)v];
+                    if (t >= min_normal_tok) { out_toks[0] = t; return 1; }
+                }
+            }
+            if (v <= (int64_t)MAX_SINGLE_VAL && plain_tok[(size_t)v] >= min_normal_tok) {
+                out_toks[0] = plain_tok[(size_t)v];
+                return 1;
+            }
+            /* 2-token representation (e.g. Tekken n4-v6 right-grouped "1" + "000" for 1000..999999) */
+            if (v >= 1000) {
+                if (right_group) {
+                    const int64_t hi = v / 1000;
+                    const int64_t lo = v % 1000;
+                    const int32_t t0 = (hi <= (int64_t)MAX_SINGLE_VAL) ? plain_tok[(size_t)hi] : -1;
+                    const int32_t t1 = (lo < 100) ? zpad3_tok[(size_t)lo] : plain_tok[(size_t)lo];
+                    if (t0 >= min_normal_tok && t1 >= min_normal_tok) {
+                        out_toks[0] = t0;
+                        out_toks[1] = t1;
+                        return 2;
+                    }
+                } else if (v < 10000) {
+                    const int64_t hi = v / 10;
+                    const int64_t lo = v % 10;
+                    const int32_t t0 = plain_tok[(size_t)hi];
+                    const int32_t t1 = plain_tok[(size_t)lo];
+                    if (t0 >= min_normal_tok && t1 >= min_normal_tok) {
+                        out_toks[0] = t0;
+                        out_toks[1] = t1;
+                        return 2;
+                    }
+                }
+            }
+            return 0;
+        }
+        /* Prefixed single-token or 2-token (prefix+hi, lo) */
+        const uint8_t d = decimal_digits(v);
+        if (v <= (int64_t)MAX_SINGLE_VAL) {
+            if (zpad && d < zwidth) {
+                const int32_t t = find_pref_tok(prefix, true, zwidth, (uint32_t)v);
+                if (t >= min_normal_tok) { out_toks[0] = t; return 1; }
+            }
+            const int32_t t = find_pref_tok(prefix, false, d, (uint32_t)v);
+            if (t >= min_normal_tok) { out_toks[0] = t; return 1; }
+        }
+        if (v >= 1000 && right_group) {
+            const int64_t hi = v / 1000;
+            const int64_t lo = v % 1000;
+            const int32_t t0 = find_pref_tok(prefix, false, decimal_digits(hi), (uint32_t)hi);
+            const int32_t t1 = (lo < 100) ? zpad3_tok[(size_t)lo] : plain_tok[(size_t)lo];
+            if (t0 >= min_normal_tok && t1 >= min_normal_tok) {
+                out_toks[0] = t0;
+                out_toks[1] = t1;
+                return 2;
+            }
+        }
+        return 0;
+    }
+
+    /* Fast (< 5 ms) lightweight parser for Mistral tekken.json numeric vocabulary entries.
+     * Decodes only short base64 token_bytes (<= 8 base64 chars -> <= 6 raw bytes) so full 262K
+     * vocab scan runs once at init with negligible startup cost and zero extra dependencies. */
+    bool load_from_tekken_json(const std::string& tekken_path) {
+        clear();
+        std::ifstream f(tekken_path, std::ios::binary);
+        if (!f) return false;
+        f.seekg(0, std::ios::end);
+        const std::streamoff fsz = f.tellg();
+        if (fsz <= 0 || fsz > (std::streamoff)(256ull * 1024ull * 1024ull)) return false;
+        f.seekg(0, std::ios::beg);
+        std::string buf(static_cast<size_t>(fsz), '\0');
+        if (!f.read(&buf[0], fsz)) return false;
+
+        int32_t num_special = 1000;
+        {
+            const size_t sp = buf.find("\"default_num_special_tokens\"");
+            if (sp != std::string::npos) {
+                size_t p = buf.find(':', sp);
+                if (p != std::string::npos) {
+                    ++p;
+                    while (p < buf.size() && (buf[p] == ' ' || buf[p] == '\t')) ++p;
+                    const long v = std::strtol(buf.c_str() + p, nullptr, 10);
+                    if (v >= 0 && v <= 100000) num_special = (int32_t)v;
+                }
+            }
+        }
+        const size_t vp = buf.find("\"vocab\"");
+        if (vp == std::string::npos) return false;
+        const size_t arr = buf.find('[', vp);
+        if (arr == std::string::npos) return false;
+
+        static constexpr int8_t kB64[128] = {
+            -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+            -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+            -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,62,-1,-1,-1,63,
+            52,53,54,55,56,57,58,59,60,61,-1,-1,-1,-2,-1,-1,
+            -1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9,10,11,12,13,14,
+            15,16,17,18,19,20,21,22,23,24,25,-1,-1,-1,-1,-1,
+            -1,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,
+            41,42,43,44,45,46,47,48,49,50,51,-1,-1,-1,-1,-1
+        };
+
+        auto decode_b64_short = [&](const char* s, size_t n, char out[8]) -> size_t {
+            if (n == 0u || n > 8u) return 0u;
+            uint32_t acc = 0u;
+            int bits = 0;
+            size_t olen = 0u;
+            for (size_t i = 0u; i < n; ++i) {
+                const unsigned char ch = static_cast<unsigned char>(s[i]);
+                if (ch >= 128u) return 0u;
+                const int8_t v = kB64[ch];
+                if (v == -2) break;
+                if (v < 0) return 0u;
+                acc = (acc << 6) | (uint32_t)v;
+                bits += 6;
+                if (bits >= 8) {
+                    bits -= 8;
+                    if (olen >= 6u) return 0u;
+                    out[olen++] = static_cast<char>((acc >> bits) & 0xFFu);
+                }
+            }
+            return olen;
+        };
+
+        const char* data = buf.data();
+        const size_t sz  = buf.size();
+        size_t pos = arr + 1u;
+        int32_t cur_rank = -1;
+        while (pos < sz) {
+            const char ch = data[pos];
+            if (ch == ']') break;
+            if (ch == '\"') {
+                if (pos + 6u < sz && std::memcmp(data + pos, "\"rank\"", 6u) == 0) {
+                    pos += 6u;
+                    while (pos < sz && (data[pos] == ' ' || data[pos] == ':' || data[pos] == '\t')) ++pos;
+                    char* endp = nullptr;
+                    cur_rank = (int32_t)std::strtol(data + pos, &endp, 10);
+                    pos = (endp != nullptr) ? (size_t)(endp - data) : (pos + 1u);
+                    continue;
+                }
+                if (pos + 13u < sz && std::memcmp(data + pos, "\"token_bytes\"", 13u) == 0) {
+                    pos += 13u;
+                    while (pos < sz && data[pos] != '\"') ++pos;
+                    if (pos >= sz) break;
+                    const size_t s0 = ++pos;
+                    while (pos < sz && data[pos] != '\"') ++pos;
+                    const size_t blen = pos - s0;
+                    if (cur_rank >= 0 && blen > 0u && blen <= 8u) {
+                        char raw[8];
+                        const size_t rlen = decode_b64_short(data + s0, blen, raw);
+                        if (rlen > 0u && rlen <= 5u) {
+                            register_token(cur_rank + num_special, raw, rlen);
+                        }
+                    }
+                    if (pos < sz) ++pos;
+                    continue;
+                }
+                /* Skip any other string literal */
+                ++pos;
+                while (pos < sz && data[pos] != '\"') {
+                    if (data[pos] == '\\' && pos + 1u < sz) pos += 2u;
+                    else ++pos;
+                }
+                if (pos < sz) ++pos;
+                continue;
+            }
+            ++pos;
+        }
+        finalize();
+        return ready;
+    }
+};
+
 struct M5ConsensusSuffixMatch {
-    static constexpr int MAX_TOKENS = 32;
+    static constexpr int MAX_TOKENS = 64;
     int32_t tokens[MAX_TOKENS] = {};
     int     count              = 0; /* consensus-approved continuation tokens */
     int     raw_count          = 0; /* total available continuation tokens */
@@ -134,7 +470,8 @@ public:
 
     M5ConsensusSuffixMatch lookup_with_extra(const int32_t* extra, int n_extra,
                                              int max_tokens, bool allow_2gram = true,
-                                             int32_t min_normal_tok = 0) const noexcept {
+                                             int32_t min_normal_tok = 0,
+                                             const M5VocabNumTable* num_tbl = nullptr) const noexcept {
         M5ConsensusSuffixMatch out{};
         if (max_tokens <= 0 || head3_.empty() || !has_repeat_) return out;
         const int hlen = static_cast<int>(hist_.size());
@@ -235,86 +572,103 @@ public:
             }
         }
 
-        if (best_ml < 1 || n_ties == 0) return out;
-
         const int cap = std::min(max_tokens, M5ConsensusSuffixMatch::MAX_TOKENS);
-        out.match_len = best_ml;
-        out.n_ties    = n_ties;
+        std::array<int, MAX_TIES> div_active{};
+        int div_n_active = 0;
+        int div_k        = -1;
 
-        std::array<int, MAX_TIES> active = ties;
-        int  n_active     = n_ties;
-        bool consensus_ok = true;
-        for (int k = 0; k < cap && n_active > 0; ++k) {
-            std::array<int32_t, MAX_TIES> vals{};
-            std::array<int, MAX_TIES>     freqs{};
-            int uniq         = 0;
-            int valid_active = 0;
-            for (int i = 0; i < n_active; ++i) {
-                const int at = active[static_cast<size_t>(i)] + 1 + k;
-                if (at >= hlen) continue;
-                const int32_t tok = hist_[static_cast<size_t>(at)];
-                if (tok < 0) continue;
-                ++valid_active;
-                int found = -1;
-                for (int u = 0; u < uniq; ++u) {
-                    if (vals[static_cast<size_t>(u)] == tok) {
-                        found = u;
-                        break;
+        if (best_ml >= 1 && n_ties > 0) {
+            out.match_len = best_ml;
+            out.n_ties    = n_ties;
+
+            std::array<int, MAX_TIES> active = ties;
+            int  n_active     = n_ties;
+            bool consensus_ok = true;
+            for (int k = 0; k < cap && n_active > 0; ++k) {
+                std::array<int32_t, MAX_TIES> vals{};
+                std::array<int, MAX_TIES>     freqs{};
+                int uniq         = 0;
+                int valid_active = 0;
+                for (int i = 0; i < n_active; ++i) {
+                    const int at = active[static_cast<size_t>(i)] + 1 + k;
+                    if (at >= hlen) continue;
+                    const int32_t tok = hist_[static_cast<size_t>(at)];
+                    if (tok < 0) continue;
+                    ++valid_active;
+                    int found = -1;
+                    for (int u = 0; u < uniq; ++u) {
+                        if (vals[static_cast<size_t>(u)] == tok) {
+                            found = u;
+                            break;
+                        }
+                    }
+                    if (found >= 0) {
+                        ++freqs[static_cast<size_t>(found)];
+                    } else {
+                        vals[static_cast<size_t>(uniq)]  = tok;
+                        freqs[static_cast<size_t>(uniq)] = 1;
+                        ++uniq;
                     }
                 }
-                if (found >= 0) {
-                    ++freqs[static_cast<size_t>(found)];
-                } else {
-                    vals[static_cast<size_t>(uniq)]  = tok;
-                    freqs[static_cast<size_t>(uniq)] = 1;
-                    ++uniq;
+                if (uniq == 0 || valid_active == 0) break;
+                int best_u = 0;
+                for (int u = 1; u < uniq; ++u) {
+                    if (freqs[static_cast<size_t>(u)] > freqs[static_cast<size_t>(best_u)]) {
+                        best_u = u;
+                    }
                 }
-            }
-            if (uniq == 0 || valid_active == 0) break;
-            int best_u = 0;
-            for (int u = 1; u < uniq; ++u) {
-                if (freqs[static_cast<size_t>(u)] > freqs[static_cast<size_t>(best_u)]) {
-                    best_u = u;
-                }
-            }
-            const int32_t pick      = vals[static_cast<size_t>(best_u)];
-            const int     best_freq = freqs[static_cast<size_t>(best_u)];
-            out.tokens[k]           = pick;
-            out.raw_count           = k + 1;
+                const int32_t pick      = vals[static_cast<size_t>(best_u)];
+                const int     best_freq = freqs[static_cast<size_t>(best_u)];
+                out.tokens[k]           = pick;
+                out.raw_count           = k + 1;
 
-            if (consensus_ok) {
-                bool step_ok = false;
-                if (pick < min_normal_tok) {
-                    /* Never cross Tekken special/control token boundaries ([/INST], [THINK], </s>, etc.) */
-                    step_ok = false;
-                } else if (best_ml == 1) {
-                    step_ok = (valid_active >= 4 && best_freq == valid_active);
-                } else if (best_ml == 2) {
-                    step_ok = (valid_active >= 3 && best_freq * 10 >= valid_active * 9);
-                } else if (valid_active >= 2) {
-                    step_ok = (best_ml >= 4) ? (best_freq * 4 >= valid_active * 3)
-                                             : (best_freq * 5 >= valid_active * 4);
-                } else {
-                    /* Single prior occurrence: require strong verbatim match (>= 12 tokens) to reject
-                     * short prompt echoes inside [THINK] that diverge right after the echoed phrase! */
-                    step_ok = (best_ml >= 12);
+                if (consensus_ok) {
+                    bool step_ok = false;
+                    if (pick < min_normal_tok) {
+                        /* Never cross Tekken special/control token boundaries ([/INST], [THINK], </s>, etc.) */
+                        step_ok = false;
+                    } else if (best_ml == 1) {
+                        step_ok = (valid_active >= 4 && best_freq == valid_active);
+                    } else if (best_ml == 2) {
+                        step_ok = (valid_active >= 3 && best_freq * 10 >= valid_active * 9);
+                    } else if (valid_active >= 2) {
+                        step_ok = (best_ml >= 4) ? (best_freq * 4 >= valid_active * 3)
+                                                 : (best_freq * 5 >= valid_active * 4);
+                    } else {
+                        /* Single prior occurrence: require strong verbatim match (>= 12 tokens) to reject
+                         * short prompt echoes inside [THINK] that diverge right after the echoed phrase! */
+                        step_ok = (best_ml >= 12);
+                    }
+                    if (step_ok) {
+                        out.count = k + 1;
+                    } else {
+                        consensus_ok = false;
+                        if (div_k < 0 && pick >= min_normal_tok) {
+                            div_k        = k;
+                            div_n_active = n_active;
+                            div_active   = active;
+                        }
+                    }
                 }
-                if (step_ok) {
-                    out.count = k + 1;
-                } else {
-                    consensus_ok = false;
-                }
-            }
 
-            int next_active = 0;
-            for (int i = 0; i < n_active; ++i) {
-                const int p  = active[static_cast<size_t>(i)];
-                const int at = p + 1 + k;
-                if (at < hlen && hist_[static_cast<size_t>(at)] == pick) {
-                    active[static_cast<size_t>(next_active++)] = p;
+                int next_active = 0;
+                for (int i = 0; i < n_active; ++i) {
+                    const int p  = active[static_cast<size_t>(i)];
+                    const int at = p + 1 + k;
+                    if (at < hlen && hist_[static_cast<size_t>(at)] == pick) {
+                        active[static_cast<size_t>(next_active++)] = p;
+                    }
                 }
+                n_active = next_active;
             }
-            n_active = next_active;
+        }
+
+        /* Wave 23C: O(1) Cycle & Advancing-Counter Predictor (100% CPU, zero alloc, < 3 us):
+         *   Case A: Exact n-gram consensus diverged on an advancing numeric counter (e.g. "id": 1, 2, 3 -> 4).
+         *   Case B: Query tail sits on or shortly after a novel advancing counter (e.g. "row_3" or "3. "). */
+        if (num_tbl != nullptr && num_tbl->ready && out.count < cap && m5_suffix_cycle_enabled()) {
+            try_cycle_counter_predict(extra, elen, hlen, qlen, max_p, cap, min_normal_tok,
+                                      *num_tbl, best_ml, div_k, div_active, div_n_active, out);
         }
         return out;
     }
@@ -323,6 +677,343 @@ public:
     bool   has_repeat() const noexcept { return has_repeat_; }
 
 private:
+    struct ParsedNum {
+        int64_t val         = 0;
+        int     ntoks       = 0;
+        uint8_t prefix      = 0u;
+        uint8_t zwidth      = 0u;
+        bool    zpad        = false;
+        bool    right_group = true;
+    };
+
+    template <typename Getter>
+    static inline ParsedNum read_num_at(const M5VocabNumTable& tbl, Getter&& get_tok,
+                                        int pos, int limit, int32_t min_normal_tok) noexcept {
+        ParsedNum r{};
+        if (pos < 0 || pos >= limit) return r;
+        const int32_t t0 = get_tok(pos);
+        if (t0 < min_normal_tok) return r;
+        const auto d0 = tbl.decode(t0);
+        if (!d0.valid) return r;
+        r.val    = d0.val;
+        r.ntoks  = 1;
+        r.prefix = d0.prefix;
+        r.zwidth = d0.width;
+        r.zpad   = d0.zpad;
+        if (pos + 1 < limit) {
+            const int32_t t1 = get_tok(pos + 1);
+            if (t1 >= min_normal_tok) {
+                const auto d1 = tbl.decode(t1);
+                if (d1.valid && d1.prefix == 0u && (uint32_t)(d0.width + d1.width) <= 6u) {
+                    int64_t mult = 1;
+                    for (uint8_t j = 0u; j < d1.width; ++j) mult *= 10;
+                    r.val         = r.val * mult + d1.val;
+                    r.ntoks       = 2;
+                    r.zwidth      = (uint8_t)(d0.width + d1.width);
+                    r.right_group = (d1.width == 3u);
+                }
+            }
+        }
+        return r;
+    }
+
+    static inline bool valid_step_delta(int64_t delta, bool triple_confirmed) noexcept {
+        if (delta == 0 || delta < -1000 || delta > 1000) return false;
+        if (triple_confirmed) return true;
+        return (delta == 1 || delta == -1 || delta == 2 || delta == 5 || delta == 10);
+    }
+
+    /* Project a cycle-aligned continuation starting from virtual cursors cur0 > cur1 (both < limit),
+     * advancing any synchronized numeric counters by (v0 - v1) and copying identical template tokens.
+     * Supports multi-cycle projection via virtual reads into already-emitted out_toks! */
+    int project_cycle(const int32_t* extra, int hlen, int qlen,
+                      int cur0, int cur1, int start_k, int cap,
+                      int32_t min_normal_tok, const M5VocabNumTable& num_tbl,
+                      bool triple_confirmed,
+                      int32_t* out_toks,
+                      int& out_template_hits,
+                      int& out_counter_hits) const noexcept {
+        int k = start_k;
+        out_template_hits = 0;
+        out_counter_hits  = 0;
+        int steps = 0;
+        const int max_steps = cap * 2;
+
+        auto vget = [&](int idx) noexcept -> int32_t {
+            if (idx < hlen) return hist_[static_cast<size_t>(idx)];
+            if (idx < qlen) return extra[idx - hlen];
+            return out_toks[idx - qlen];
+        };
+
+        while (k < cap && steps < max_steps) {
+            ++steps;
+            const int vlim = qlen + k;
+            if (cur1 < 0 || cur0 <= cur1 || cur0 >= vlim) break;
+
+            const int32_t a = vget(cur0);
+            const int32_t b = vget(cur1);
+            if (a < min_normal_tok || b < min_normal_tok) break;
+
+            if (a == b) {
+                /* Wait: if a is the 1st token of a 2-token advancing number whose 2nd token differs
+                 * (e.g. "100"+"0" vs "100"+"1", or "2"+"025" vs "2"+"026"), treat the 2-token pair as a counter! */
+                const auto da = num_tbl.decode(a);
+                if (da.valid && cur0 + 1 < vlim && cur1 + 1 < cur0) {
+                    const int32_t a1 = vget(cur0 + 1);
+                    const int32_t b1 = vget(cur1 + 1);
+                    if (a1 != b1 && a1 >= min_normal_tok && b1 >= min_normal_tok) {
+                        const auto da1 = num_tbl.decode(a1);
+                        const auto db1 = num_tbl.decode(b1);
+                        if (da1.valid && db1.valid && da1.prefix == 0u && db1.prefix == 0u) {
+                            const ParsedNum n0 = read_num_at(num_tbl, vget, cur0, vlim, min_normal_tok);
+                            const ParsedNum n1 = read_num_at(num_tbl, vget, cur1, cur0, min_normal_tok);
+                            if (n0.ntoks == 2 && n1.ntoks == 2 && n0.prefix == n1.prefix) {
+                                const int64_t delta = n0.val - n1.val;
+                                if (valid_step_delta(delta, triple_confirmed || out_counter_hits > 0)) {
+                                    int32_t enc[2]{};
+                                    const bool use_zpad = (n0.zpad || n1.zpad);
+                                    const uint8_t zw = std::max(n0.zwidth, n1.zwidth);
+                                    const int nc = num_tbl.encode_number(
+                                        n0.val + delta, n0.prefix, use_zpad, zw,
+                                        n0.right_group, min_normal_tok, enc);
+                                    if (nc > 0 && k + nc <= cap) {
+                                        for (int j = 0; j < nc; ++j) out_toks[k++] = enc[j];
+                                        cur0 += n0.ntoks;
+                                        cur1 += n1.ntoks;
+                                        ++out_counter_hits;
+                                        continue;
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                out_toks[k++] = a;
+                ++cur0;
+                ++cur1;
+                ++out_template_hits;
+                continue;
+            }
+
+            /* Divergent tokens: check if both cursors sit on synchronized advancing numeric counters */
+            const ParsedNum n0 = read_num_at(num_tbl, vget, cur0, vlim, min_normal_tok);
+            const ParsedNum n1 = read_num_at(num_tbl, vget, cur1, cur0, min_normal_tok);
+            if (n0.ntoks == 0 || n1.ntoks == 0 || n0.prefix != n1.prefix) break;
+
+            const int64_t delta = n0.val - n1.val;
+            if (!valid_step_delta(delta, triple_confirmed || out_counter_hits > 0)) break;
+
+            /* Require that at least 1 template token matches after the counter on initial 2-point match
+             * (unless we already confirmed a template/counter alignment). */
+            if (!triple_confirmed && out_template_hits == 0 && out_counter_hits == 0) {
+                const int nxt0 = cur0 + n0.ntoks;
+                const int nxt1 = cur1 + n1.ntoks;
+                if (nxt0 >= vlim || nxt1 >= cur0) break;
+                const int32_t t_a = vget(nxt0);
+                const int32_t t_b = vget(nxt1);
+                if (t_a != t_b || t_a < min_normal_tok) break;
+            }
+
+            int32_t enc[2]{};
+            const bool use_zpad = (n0.zpad || n1.zpad);
+            const uint8_t zw = std::max(n0.zwidth, n1.zwidth);
+            const bool rg = (n0.ntoks == 2) ? n0.right_group : ((n1.ntoks == 2) ? n1.right_group : true);
+            const int nc = num_tbl.encode_number(
+                n0.val + delta, n0.prefix, use_zpad, zw, rg, min_normal_tok, enc);
+            if (nc == 0 || k + nc > cap) break;
+            for (int j = 0; j < nc; ++j) out_toks[k++] = enc[j];
+            cur0 += n0.ntoks;
+            cur1 += n1.ntoks;
+            ++out_counter_hits;
+        }
+        return k;
+    }
+
+    void try_cycle_counter_predict(const int32_t* extra, int elen, int hlen, int qlen,
+                                   int max_p, int cap, int32_t min_normal_tok,
+                                   const M5VocabNumTable& num_tbl,
+                                   int best_ml, int div_k,
+                                   const std::array<int, MAX_TIES>& div_active,
+                                   int div_n_active,
+                                   M5ConsensusSuffixMatch& out) const noexcept {
+        auto hget = [&](int idx) noexcept -> int32_t {
+            return hist_[static_cast<size_t>(idx)];
+        };
+        auto qget = [&](int idx) noexcept -> int32_t {
+            return (idx < hlen) ? hist_[static_cast<size_t>(idx)] : extra[idx - hlen];
+        };
+
+        /* Case A: Exact n-gram consensus stopped at div_k because active ties hold advancing counters. */
+        if (div_k >= 0 && div_n_active >= 2 && best_ml >= 2) {
+            const int p0 = div_active[0];
+            const int p1 = div_active[1];
+            const int at0 = p0 + 1 + div_k;
+            const int at1 = p1 + 1 + div_k;
+            if (p0 > p1 && at0 < hlen && at1 < at0) {
+                const ParsedNum n0 = read_num_at(num_tbl, hget, at0, hlen, min_normal_tok);
+                const ParsedNum n1 = read_num_at(num_tbl, hget, at1, at0,  min_normal_tok);
+                if (n0.ntoks > 0 && n1.ntoks > 0 && n0.prefix == n1.prefix) {
+                    const int64_t delta = n0.val - n1.val;
+                    bool triple_ok = false;
+                    bool triple_conflict = false;
+                    if (div_n_active >= 3) {
+                        const int p2  = div_active[2];
+                        const int at2 = p2 + 1 + div_k;
+                        if (p1 > p2 && at2 < at1) {
+                            const ParsedNum n2 = read_num_at(num_tbl, hget, at2, at1, min_normal_tok);
+                            if (n2.ntoks > 0 && n2.prefix == n1.prefix) {
+                                if (n1.val - n2.val == delta) triple_ok = true;
+                                else triple_conflict = true;
+                            }
+                        }
+                    }
+                    if (!triple_conflict && valid_step_delta(delta, triple_ok) &&
+                        (triple_ok || best_ml >= 3 || (best_ml == 2 && (delta == 1 || delta == -1)))) {
+                        int32_t cand_toks[M5ConsensusSuffixMatch::MAX_TOKENS]{};
+                        for (int j = 0; j < div_k; ++j) cand_toks[j] = out.tokens[j];
+                        int tmpl_hits = 0, cnt_hits = 0;
+                        const int k_end = project_cycle(
+                            extra, hlen, qlen, at0, at1, div_k, cap,
+                            min_normal_tok, num_tbl, triple_ok,
+                            cand_toks, tmpl_hits, cnt_hits);
+                        /* Require confirmed counter + template continuation (or 3-point confirmed counter) */
+                        const int min_tmpl = triple_ok ? 1 : 2;
+                        if (cnt_hits >= 1 && tmpl_hits >= min_tmpl && k_end > out.count) {
+                            for (int j = 0; j < k_end; ++j) out.tokens[j] = cand_toks[j];
+                            out.count     = k_end;
+                            out.raw_count = std::max(out.raw_count, k_end);
+                            out.match_len = std::max(best_ml, std::min(MAX_MATCH, best_ml + tmpl_hits));
+                            out.n_ties    = std::max(out.n_ties, triple_ok ? 3 : 2);
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+
+        /* Case B: Query tail sits ON or within 4 tokens AFTER a novel advancing numeric counter
+         * (e.g. "row_3" or "row_3 = " where "3" never appeared before so exact n-gram failed). */
+        if (out.count >= 3) return;
+        const int max_back = std::min(4, qlen - 3);
+        for (int back = 0; back <= max_back; ++back) {
+            const int num_end = qlen - 1 - back;
+            const int32_t tok_end = qget(num_end);
+            if (tok_end < min_normal_tok) continue;
+            const auto d_end = num_tbl.decode(tok_end);
+            if (!d_end.valid) continue;
+
+            /* Check if num_end is the 2nd token of a 2-token number */
+            int num_start = num_end;
+            if (d_end.prefix == 0u && num_end >= 2) {
+                const int32_t tok_prev = qget(num_end - 1);
+                if (tok_prev >= min_normal_tok) {
+                    const auto d_prev = num_tbl.decode(tok_prev);
+                    if (d_prev.valid && (uint32_t)(d_prev.width + d_end.width) <= 6u) {
+                        num_start = num_end - 1;
+                    }
+                }
+            }
+            const ParsedNum n_cur = read_num_at(num_tbl, qget, num_start, num_end + 1, min_normal_tok);
+            if (n_cur.ntoks == 0) continue;
+
+            const int pref_end = num_start - 1;
+            if (pref_end < 1) continue;
+
+            const int32_t pt0 = qget(pref_end);
+            const int32_t pt1 = qget(pref_end - 1);
+            const int pref_max_p = std::min(max_p, num_start - 2);
+            if (pref_max_p < 1) continue;
+
+            /* Find 2 most recent occurrences of the prefix before the number using head3_ or head2_ */
+            int p_cand[4]{};
+            int n_cand = 0;
+            int pref_ml = 0;
+            if (pref_end >= 2 && pref_max_p >= 2) {
+                const int32_t pt2 = qget(pref_end - 2);
+                const uint32_t h3 = hash3(pt2, pt1, pt0) & static_cast<uint32_t>(BUCKETS - 1);
+                if (head3_gen_[h3] == gen_) {
+                    int probed = 0;
+                    for (int p = head3_[h3]; p >= 2 && probed < MAX_PROBE && n_cand < 4;
+                         p = prev3_[static_cast<size_t>(p)], ++probed) {
+                        if (p > pref_max_p) continue;
+                        if (hist_[static_cast<size_t>(p)] != pt0 ||
+                            hist_[static_cast<size_t>(p - 1)] != pt1 ||
+                            hist_[static_cast<size_t>(p - 2)] != pt2) continue;
+                        p_cand[n_cand++] = p;
+                    }
+                    if (n_cand >= 2) {
+                        pref_ml = 3;
+                        const int max_b = std::min({MAX_MATCH, p_cand[0] + 1, pref_end + 1});
+                        while (pref_ml < max_b &&
+                               hist_[static_cast<size_t>(p_cand[0] - pref_ml)] == qget(pref_end - pref_ml)) {
+                            ++pref_ml;
+                        }
+                    }
+                }
+            }
+            if (n_cand < 2) {
+                n_cand = 0;
+                const uint32_t h2 = hash2(pt1, pt0) & static_cast<uint32_t>(BUCKETS - 1);
+                if (head2_gen_[h2] == gen_) {
+                    int probed = 0;
+                    for (int p = head2_[h2]; p >= 1 && probed < MAX_PROBE && n_cand < 4;
+                         p = prev2_[static_cast<size_t>(p)], ++probed) {
+                        if (p > pref_max_p) continue;
+                        if (hist_[static_cast<size_t>(p)] != pt0 ||
+                            hist_[static_cast<size_t>(p - 1)] != pt1) continue;
+                        p_cand[n_cand++] = p;
+                    }
+                    if (n_cand >= 2) pref_ml = 2;
+                }
+            }
+            if (n_cand < 2) continue;
+
+            const int p0 = p_cand[0];
+            const int p1 = p_cand[1];
+            if (p0 <= p1) continue;
+            const ParsedNum n0 = read_num_at(num_tbl, hget, p0 + 1, num_start, min_normal_tok);
+            const ParsedNum n1 = read_num_at(num_tbl, hget, p1 + 1, p0,        min_normal_tok);
+            if (n0.ntoks == 0 || n1.ntoks == 0) continue;
+            if (n0.prefix != n_cur.prefix || n1.prefix != n_cur.prefix) continue;
+
+            const int64_t delta = n_cur.val - n0.val;
+            if (delta == 0 || delta < -1000 || delta > 1000) continue;
+            if (n0.val - n1.val != delta) continue; /* Exact 3-point arithmetic progression: n1 -> n0 -> n_cur! */
+
+            const int after0 = p0 + 1 + n0.ntoks;
+            const int after1 = p1 + 1 + n1.ntoks;
+            if (after0 + back >= qlen || after1 + back >= after0) continue;
+
+            /* Verify all 'back' post-number tokens in the query match both prior cycles! */
+            bool post_ok = true;
+            for (int j = 0; j < back; ++j) {
+                const int32_t qt = qget(num_end + 1 + j);
+                if (hist_[static_cast<size_t>(after0 + j)] != qt ||
+                    hist_[static_cast<size_t>(after1 + j)] != qt) {
+                    post_ok = false;
+                    break;
+                }
+            }
+            if (!post_ok) continue;
+
+            int32_t cand_toks[M5ConsensusSuffixMatch::MAX_TOKENS]{};
+            int tmpl_hits = 0, cnt_hits = 0;
+            const int k_end = project_cycle(
+                extra, hlen, qlen, after0 + back, after1 + back, 0, cap,
+                min_normal_tok, num_tbl, /*triple_confirmed=*/true,
+                cand_toks, tmpl_hits, cnt_hits);
+            if (k_end > out.count && tmpl_hits >= 2) {
+                for (int j = 0; j < k_end; ++j) out.tokens[j] = cand_toks[j];
+                out.count     = k_end;
+                out.raw_count = std::max(out.raw_count, k_end);
+                out.match_len = std::max(out.match_len, std::min(MAX_MATCH, pref_ml + back + 1 + tmpl_hits));
+                out.n_ties    = std::max(out.n_ties, 3);
+                return;
+            }
+        }
+    }
+
     static constexpr uint32_t hash3(int32_t a, int32_t b, int32_t c) noexcept {
         uint64_t x = static_cast<uint64_t>(static_cast<uint32_t>(a)) * 0x9e3779b185ebca87ull;
         x ^= static_cast<uint64_t>(static_cast<uint32_t>(b)) * 0xc2b2ae3d27d4eb4full;
@@ -433,6 +1124,8 @@ private:
     std::vector<uint16_t> head1_gen_;
 };
 
+#ifndef M5_CONSENSUS_SUFFIX_HOST_ONLY
+
 struct M5LayerWeights {
     M5LayerType type     = M5_LAYER_GDP;
     uint32_t    attn_idx = UINT32_MAX;
@@ -541,14 +1234,16 @@ struct M5DecodeGraphCache {
     static constexpr uint32_t MAX_VERIFY_B       = 8u;
     static constexpr uint32_t MAX_VERIFY_K       = 8u; /* B==1 MTP: K in [2..8] (kd=1..7) */
     static constexpr uint32_t MAX_VERIFY_BATCH_K = 4u; /* B>=2: K in [2..4] (kd=1..3) */
-    static constexpr uint32_t MAX_VERIFY_T       = 32u; /* max(1 * 32, 8 * 4) = 32 */
-    static constexpr uint32_t NUM_BIGJUMP_K      = 2u; /* Wave 21A: [0]=K=16, [1]=K=32 (B==1 Q2 greedy) */
-    static constexpr uint32_t VERIFY_META_WORDS  = 3u * MAX_VERIFY_T + MAX_VERIFY_B; /* 104 */
+    static constexpr uint32_t MAX_VERIFY_T       = 64u; /* Wave 23C: max(1 * 64, 8 * 4) = 64 */
+    static constexpr uint32_t NUM_BIGJUMP_K      = 3u;  /* Wave 23C: [0]=K=16, [1]=K=32, [2]=K=64 (B==1 Q2 greedy) */
+    static constexpr uint32_t VERIFY_META_WORDS  = 3u * MAX_VERIFY_T + MAX_VERIFY_B; /* 200 */
     static constexpr int bigjump_k_index(uint32_t K) noexcept {
-        return (K == 16u) ? 0 : ((K == 32u) ? 1 : -1);
+        return (K == 16u) ? 0 : ((K == 32u) ? 1 : ((K == 64u) ? 2 : -1));
     }
     static constexpr uint32_t verify_ckpt_shift(uint32_t B, uint32_t K) noexcept {
-        return (B == 1u && K == 32u) ? 2u : ((B == 1u && K == 16u) ? 1u : 0u);
+        return (B == 1u && K == 64u) ? 3u
+             : ((B == 1u && K == 32u) ? 2u
+             : ((B == 1u && K == 16u) ? 1u : 0u));
     }
     /* [0] = dense (ctx <= index_topk or !sdsa), [1] = sparse (sdsa & ctx > index_topk) */
     M5DecodeGraphSlot decode[2][MAX_GRAPH_B + 1u]{};
@@ -664,6 +1359,51 @@ struct M5SteerBank {
 
 struct M5LmHeadQ2State;
 
+/* Engine-owned zero-lcuda VmmSlab backing for paged KV + DSA indexer pools and
+ * per-slot GDP conv/SSM states, plus bucketed-decode pad-slot metadata.
+ * Destroyed automatically by ~M5Engine() inside m5_engine_free(). */
+struct M5EngineVmmState {
+    static constexpr uint32_t MAX_BUCKET_PAD_SLOTS = 7u; /* max(12-9, 16-13, 24-17, 32-25) = 7 */
+
+    /* Paged KV + DSA indexer VMM slabs (supports trim_above via M5Backend::trim_kv_vmm) */
+    bool                                            kv_active      = false;
+    std::vector<std::unique_ptr<sparkles::VmmSlab>> kv_slabs;
+    std::vector<sparkles::VmmSlab*>                 kv_data_slabs;
+    std::vector<sparkles::VmmSlab*>                 kv_scale_slabs;
+    std::vector<sparkles::VmmSlab*>                 idx_k_slabs;
+    std::vector<sparkles::VmmSlab*>                 idx_k_scale_slabs;
+    size_t                                          pg_data_b      = 0u;
+    size_t                                          pg_scale_b     = 0u;
+    size_t                                          pg_idx_b       = 0u;
+    size_t                                          pg_idx_scale_b = 0u;
+    uint32_t                                        kv_pool_pages  = 0u;
+    std::atomic<uint32_t>                           kv_mapped_pages{0u};
+    std::atomic<uint64_t>                           kv_mapped_bytes{0ull};
+    uint64_t                                        kv_reserved_bytes = 0ull;
+    mutable std::mutex                              kv_mu;
+
+    /* Demand-paged GDP recurrent state VMM slabs (per-layer, slot 0 mapped at boot) */
+    bool                                            gdp_active        = false;
+    std::vector<std::unique_ptr<sparkles::VmmSlab>> gdp_conv_slabs;
+    std::vector<std::unique_ptr<sparkles::VmmSlab>> gdp_ssm_slabs;
+    size_t                                          gdp_conv_stride_b = 0u;
+    size_t                                          gdp_ssm_stride_b  = 0u;
+    uint32_t                                        gdp_total_slots   = 0u;
+    std::vector<uint8_t>                            gdp_slot_mapped; /* [gdp_total_slots] protected by gdp_mu */
+    std::atomic<uint32_t>                           gdp_contig_slots{0u};
+    std::atomic<uint64_t>                           gdp_mapped_bytes{0ull};
+    mutable std::mutex                              gdp_mu;
+
+    /* Bucketed B=9..32 -> {12, 16, 24, 32} isolated scratch pad slots [max_batch .. max_batch+count-1] */
+    uint32_t                                        pad_slot_base     = 0u;
+    uint32_t                                        pad_slot_count    = 0u;
+    bool                                            pad_slot_ready    = false;
+
+    M5EngineVmmState() = default;
+    M5EngineVmmState(const M5EngineVmmState&) = delete;
+    M5EngineVmmState& operator=(const M5EngineVmmState&) = delete;
+};
+
 struct M5Engine {
     M5ModelConfig    cfg{};
     M5RuntimeOptions opts{};
@@ -715,6 +1455,8 @@ struct M5Engine {
     std::vector<uint32_t>               sess_pos;
     std::vector<sparkles::SuffixIndex>  suffix_indices;
     std::vector<M5ConsensusSuffix>      consensus_suffix;
+    M5VocabNumTable                     vocab_num_table{};
+    bool                                vocab_num_loaded = false;
 
     inline bool suffix_runtime_enabled() const noexcept {
         if (!opts.use_suffix) return false;
@@ -774,7 +1516,8 @@ struct M5Engine {
         const M5ConsensusSuffix* cs = get_slot_suffix_const(sess);
         if (!cs) return M5ConsensusSuffixMatch{};
         const int32_t min_norm = (cfg.vocab_size > 1000u) ? 1000 : 0;
-        return cs->lookup_with_extra(extra, n_extra, max_tokens, allow_2gram, min_norm);
+        const M5VocabNumTable* ntbl = vocab_num_table.ready ? &vocab_num_table : nullptr;
+        return cs->lookup_with_extra(extra, n_extra, max_tokens, allow_2gram, min_norm, ntbl);
     }
 
     inline size_t slot_suffix_size(uint32_t sess) const noexcept {
@@ -842,6 +1585,127 @@ struct M5Engine {
     M5VisionModule*       vision = nullptr;
     M5DecodeGraphCache    decode_graphs{};
     std::atomic<uint64_t> lazy_graph_captures{0ull};
+
+    /* Wave 22A: Pre-warmed Prefill Chunk CUDA Graphs, Pinned Token Ring & Immutable W_sf_T Owner Guard */
+    struct M5PrefillBreak {
+        uint32_t layer_idx   = 0u;
+        bool     is_attn     = false;
+        bool     has_indexer = false;
+    };
+
+    struct M5PrefillGraphCache {
+        /* Per segment s in [0..breaks.size()]:
+         *   - non-final GDP break:  variant 0 only
+         *   - non-final Attn break: variant 0 = dense (k_only), variant 1 = full sparse, variant 2 = straddle0 (0..T across index_topk)
+         *   - final segment:        variant 0 = tail_last_only=false, variant 1 = tail_last_only=true */
+        static constexpr uint32_t MAX_VARIANTS = 3u;
+        uint32_t                                        captured_T   = 0u;
+        bool                                            ready        = false;
+        bool                                            has_straddle = false;
+        std::vector<M5PrefillBreak>                     breaks;
+        std::vector<std::array<M5DecodeGraphSlot, MAX_VARIANTS>> segs;
+
+        M5PrefillGraphCache() = default;
+        M5PrefillGraphCache(const M5PrefillGraphCache&) = delete;
+        M5PrefillGraphCache& operator=(const M5PrefillGraphCache&) = delete;
+
+        void destroy() {
+            for (auto& arr : segs) {
+                for (auto& slot : arr) {
+                    if (slot.exec)  { cudaGraphExecDestroy(slot.exec); slot.exec  = nullptr; }
+                    if (slot.graph) { cudaGraphDestroy(slot.graph);    slot.graph = nullptr; }
+                    slot.failed = false;
+                }
+            }
+            segs.clear();
+            breaks.clear();
+            captured_T   = 0u;
+            ready        = false;
+            has_straddle = false;
+        }
+
+        ~M5PrefillGraphCache() { destroy(); }
+    };
+
+    struct M5PrefillTokenRing {
+        static constexpr uint32_t SLOTS = 2u;
+        uint32_t    cap_tokens         = 0u;
+        int32_t*    h_tokens[SLOTS]    = {nullptr, nullptr};
+        cudaEvent_t ev_h2d_done[SLOTS] = {nullptr, nullptr};
+        bool        slot_busy[SLOTS]   = {false, false};
+        uint32_t    next_slot          = 0u;
+
+        M5PrefillTokenRing() = default;
+        M5PrefillTokenRing(const M5PrefillTokenRing&) = delete;
+        M5PrefillTokenRing& operator=(const M5PrefillTokenRing&) = delete;
+
+        bool init(uint32_t cap) {
+            if (cap == 0u) return false;
+            if (cap_tokens >= cap && h_tokens[0] && h_tokens[1] && ev_h2d_done[0] && ev_h2d_done[1]) {
+                return true;
+            }
+            destroy();
+            for (uint32_t i = 0u; i < SLOTS; ++i) {
+                if (cudaMallocHost(reinterpret_cast<void**>(&h_tokens[i]), (size_t)cap * sizeof(int32_t)) != cudaSuccess ||
+                    cudaEventCreateWithFlags(&ev_h2d_done[i], cudaEventDisableTiming) != cudaSuccess) {
+                    destroy();
+                    return false;
+                }
+                slot_busy[i] = false;
+            }
+            cap_tokens = cap;
+            next_slot  = 0u;
+            return true;
+        }
+
+        bool stage_tokens_async(const int32_t* src, uint32_t T, int32_t* d_dst, cudaStream_t st) {
+            if (!src || !d_dst || T == 0u) return false;
+            if (T <= cap_tokens && h_tokens[0] && h_tokens[1] && ev_h2d_done[0] && ev_h2d_done[1]) {
+                const uint32_t s = next_slot;
+                next_slot = (next_slot + 1u) % SLOTS;
+                if (slot_busy[s]) {
+                    cudaEventSynchronize(ev_h2d_done[s]);
+                    slot_busy[s] = false;
+                }
+                std::memcpy(h_tokens[s], src, (size_t)T * sizeof(int32_t));
+                if (cudaMemcpyAsync(d_dst, h_tokens[s], (size_t)T * sizeof(int32_t),
+                                    cudaMemcpyHostToDevice, st) != cudaSuccess) {
+                    return false;
+                }
+                cudaEventRecord(ev_h2d_done[s], st);
+                slot_busy[s] = true;
+                return true;
+            }
+            return cudaMemcpyAsync(d_dst, src, (size_t)T * sizeof(int32_t),
+                                   cudaMemcpyHostToDevice, st) == cudaSuccess;
+        }
+
+        void mark_all_idle() noexcept {
+            for (uint32_t i = 0u; i < SLOTS; ++i) slot_busy[i] = false;
+        }
+
+        void destroy() {
+            for (uint32_t i = 0u; i < SLOTS; ++i) {
+                if (ev_h2d_done[i]) { cudaEventDestroy(ev_h2d_done[i]); ev_h2d_done[i] = nullptr; }
+                if (h_tokens[i])    { cudaFreeHost(h_tokens[i]);        h_tokens[i]    = nullptr; }
+                slot_busy[i] = false;
+            }
+            cap_tokens = 0u;
+            next_slot  = 0u;
+        }
+
+        ~M5PrefillTokenRing() { destroy(); }
+    };
+
+    struct M5WsfOwnerGuard {
+        const void* owner = nullptr;
+        ~M5WsfOwnerGuard();
+    };
+
+    M5PrefillGraphCache   prefill_graphs{};
+    M5PrefillTokenRing    prefill_tok_ring{};
+    M5WsfOwnerGuard       wsf_owner_guard{};
+    M5EngineVmmState      vmm{};
 
     /* Wave 16C: Shared Exact 2-Stage Q2 Greedy Target lm_head (owned by m5_engine.cu) */
     M5LmHeadQ2State*      q2_lm_head = nullptr;
@@ -1097,6 +1961,16 @@ inline bool m5_exact_replay_enabled() {
              std::strcmp(env, "OFF") == 0);
 }
 
+/* Wave 22A: Default-ON Pre-Warmed Prefill Chunk CUDA Graphs toggle.
+ * Set SPARKLES_M5_PREFILL_GRAPH=0 for clean A/B comparison against eager prefill. */
+inline bool m5_prefill_graph_enabled() {
+    const char* env = std::getenv("SPARKLES_M5_PREFILL_GRAPH");
+    if (!env || env[0] == '\0') return true;
+    return !(std::strcmp(env, "0") == 0 || std::strcmp(env, "false") == 0 ||
+             std::strcmp(env, "FALSE") == 0 || std::strcmp(env, "off") == 0 ||
+             std::strcmp(env, "OFF") == 0);
+}
+
 /* Wave 21A: Default-ON Pre-Warmed B==1 K in {16, 32} Linear Q2-Greedy Suffix Big-Jump toggle.
  * Set SPARKLES_M5_SUFFIX_BIGJUMP=0 to disable big-jump (cap suffix at K<=8) for clean A/B. */
 inline bool m5_suffix_bigjump_enabled() {
@@ -1110,8 +1984,9 @@ inline bool m5_suffix_bigjump_enabled() {
 inline uint32_t m5_suffix_bigjump_max_k() {
     if (!m5_suffix_bigjump_enabled()) return 0u;
     const char* env = std::getenv("SPARKLES_M5_SUFFIX_BIGJUMP_MAX_K");
-    if (!env || env[0] == '\0') return M5_SUFFIX_BIGJUMP_MAX_K;
+    if (!env || env[0] == '\0') return 64u;
     const unsigned long v = std::strtoul(env, nullptr, 10);
+    if (v >= 64ul) return 64u;
     if (v >= 32ul) return 32u;
     if (v >= 16ul) return 16u;
     return 0u;
@@ -1256,5 +2131,34 @@ void launch_wide_write_add_f32(
     bool residual_fp32,
     cudaStream_t stream);
 
+/* Wave 22A: Prefill capture pre-allocation & immutable pre-transposed W_sf_T cache (in kernels_prefill.cu). */
+bool m5_prefill_prealloc_for_capture(
+    uint32_t max_T,
+    uint32_t max_K_dense,
+    uint32_t max_M_dense,
+    uint32_t n_experts,
+    uint32_t top_k,
+    uint32_t latent_dim,
+    cudaStream_t stream);
+
+bool m5_prefill_register_immutable_wsf(
+    const void* owner,
+    const uint8_t* w_scale,
+    uint32_t rows,
+    uint32_t cols,
+    bool is_nvfp4,
+    cudaStream_t stream);
+
+void m5_prefill_unregister_wsf_owner(const void* owner);
+
 } /* namespace m5 */
 } /* namespace sparkles */
+
+inline M5Engine::M5WsfOwnerGuard::~M5WsfOwnerGuard() {
+    if (owner) {
+        sparkles::m5::m5_prefill_unregister_wsf_owner(owner);
+        owner = nullptr;
+    }
+}
+
+#endif /* !M5_CONSENSUS_SUFFIX_HOST_ONLY */

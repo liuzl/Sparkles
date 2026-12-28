@@ -14,6 +14,8 @@
 #include "m5_safetensors.h"
 #include "m5_tokenizer.h"
 #include "m5_vision.h"
+#define M5_CONSENSUS_SUFFIX_HOST_ONLY 1
+#include "m5_engine_internal.h"
 #include "sparkles_json.h"
 #include "sparkles_protocol_adapters.h"
 
@@ -2700,6 +2702,258 @@ int test_m5_json_depth_tool_call_guard(const std::string& tmp_dir) {
     return 0;
 }
 
+int test_m5_suffix_cycle_advancing_counter() {
+    ::setenv("SPARKLES_M5_SUFFIX_CYCLE", "1", 1);
+    /* Build a synthetic Tekken-like numeric vocabulary with min_normal_tok = 1000:
+     *   1000..1999 -> "0".."999" (plain)
+     *   2000..2099 -> "00".."99" (zpad2)
+     *   3000..3999 -> "000".."999" (zpad3)
+     *   4000..4099 -> " 0".." 99" (space-prefixed digits)
+     *   5000+      -> template punctuation / identifiers */
+    M5VocabNumTable tbl;
+    for (int v = 0; v < 1000; ++v) {
+        const std::string s = std::to_string(v);
+        tbl.register_token(1000 + v, s.c_str(), s.size());
+    }
+    for (int v = 0; v < 100; ++v) {
+        char buf[8];
+        std::snprintf(buf, sizeof(buf), "%02d", v);
+        tbl.register_token(2000 + v, buf, 2u);
+    }
+    for (int v = 0; v < 1000; ++v) {
+        char buf[8];
+        std::snprintf(buf, sizeof(buf), "%03d", v);
+        tbl.register_token(3000 + v, buf, 3u);
+    }
+    for (int v = 0; v < 100; ++v) {
+        const std::string s = " " + std::to_string(v);
+        tbl.register_token(4000 + v, s.c_str(), s.size());
+    }
+    tbl.finalize();
+    CHECK(tbl.ready, "M5VocabNumTable must be ready after finalize()");
+
+    constexpr int32_t kMinNorm = 1000;
+    auto T_NUM   = [](int v) -> int32_t { return 1000 + v; };
+    auto T_ZP3   = [](int v) -> int32_t { return 3000 + v; };
+    auto T_SPNUM = [](int v) -> int32_t { return 4000 + v; };
+    constexpr int32_t T_LBRACE = 5001, T_ID = 5002, T_COLON = 5003, T_COMMA = 5004;
+    constexpr int32_t T_OK = 5005, T_RBRACE = 5006, T_NL = 5007;
+    constexpr int32_t T_ROW = 5010, T_UNDER = 5011, T_EQ = 5012, T_VAL = 5013;
+
+    /* 1. Case A: JSON cycle with +1 advancing counter projected across multiple cycles up to 64 tokens */
+    {
+        M5ConsensusSuffix cs;
+        std::vector<int32_t> h;
+        for (int id = 1; id <= 3; ++id) {
+            h.insert(h.end(), {T_LBRACE, T_ID, T_COLON, T_NUM(id), T_COMMA, T_OK, T_RBRACE, T_NL});
+        }
+        h.insert(h.end(), {T_LBRACE, T_ID, T_COLON});
+        cs.observe_span(0u, h.data(), (uint32_t)h.size());
+
+        const auto m = cs.lookup_with_extra(nullptr, 0, 64, true, kMinNorm, &tbl);
+        CHECK(m.count == 64, "JSON +1 cycle must project full 64 tokens across multiple cycles");
+        for (int cyc = 0; cyc < 8; ++cyc) {
+            const int base = cyc * 8;
+            CHECK(m.tokens[base + 0] == T_NUM(4 + cyc), "JSON cycle counter value mismatch");
+            CHECK(m.tokens[base + 1] == T_COMMA && m.tokens[base + 2] == T_OK &&
+                  m.tokens[base + 3] == T_RBRACE && m.tokens[base + 4] == T_NL &&
+                  m.tokens[base + 5] == T_LBRACE && m.tokens[base + 6] == T_ID &&
+                  m.tokens[base + 7] == T_COLON,
+                  "JSON cycle template tokens mismatch");
+        }
+    }
+
+    /* 2. Multi-digit & 1-token -> 2-token Tekken right-grouped transition (998 -> 999 -> 1000 -> 1001) */
+    {
+        M5ConsensusSuffix cs;
+        std::vector<int32_t> h;
+        for (int id = 997; id <= 999; ++id) {
+            h.insert(h.end(), {T_ROW, T_UNDER, T_NUM(id), T_EQ, T_VAL, T_NL});
+        }
+        h.insert(h.end(), {T_ROW, T_UNDER});
+        cs.observe_span(0u, h.data(), (uint32_t)h.size());
+
+        const auto m = cs.lookup_with_extra(nullptr, 0, 32, true, kMinNorm, &tbl);
+        /* Expected: "1", "000", "=", "val", "\n", "row", "_", "1", "001", "=", "val", "\n", ... */
+        CHECK(m.count >= 21, "999->1000->1001 transition must project >= 3 cycles");
+        CHECK(m.tokens[0] == T_NUM(1) && m.tokens[1] == T_ZP3(0) &&
+              m.tokens[2] == T_EQ && m.tokens[3] == T_VAL && m.tokens[4] == T_NL &&
+              m.tokens[5] == T_ROW && m.tokens[6] == T_UNDER &&
+              m.tokens[7] == T_NUM(1) && m.tokens[8] == T_ZP3(1) &&
+              m.tokens[9] == T_EQ && m.tokens[10] == T_VAL && m.tokens[11] == T_NL &&
+              m.tokens[12] == T_ROW && m.tokens[13] == T_UNDER &&
+              m.tokens[14] == T_NUM(1) && m.tokens[15] == T_ZP3(2),
+              "999->1000->1001->1002 multi-token right-grouped counter mismatch");
+    }
+
+    /* 3. Zero-padded 3-digit counter (001 -> 002 -> 003 -> 004 -> 005) */
+    {
+        M5ConsensusSuffix cs;
+        std::vector<int32_t> h;
+        for (int id = 1; id <= 3; ++id) {
+            h.insert(h.end(), {T_ROW, T_UNDER, T_ZP3(id), T_COMMA, T_NL});
+        }
+        h.insert(h.end(), {T_ROW, T_UNDER});
+        cs.observe_span(0u, h.data(), (uint32_t)h.size());
+
+        const auto m = cs.lookup_with_extra(nullptr, 0, 15, true, kMinNorm, &tbl);
+        CHECK(m.count == 15 && m.tokens[0] == T_ZP3(4) && m.tokens[5] == T_ZP3(5) && m.tokens[10] == T_ZP3(6),
+              "zero-padded 001->002->003->004 counter mismatch");
+    }
+
+    /* 4. Step +10 and countdown -1 (safely stops before negative -1!) */
+    {
+        M5ConsensusSuffix cs10;
+        std::vector<int32_t> h10;
+        for (int v : {10, 20, 30}) {
+            h10.insert(h10.end(), {T_ID, T_COLON, T_NUM(v), T_COMMA, T_NL});
+        }
+        h10.insert(h10.end(), {T_ID, T_COLON});
+        cs10.observe_span(0u, h10.data(), (uint32_t)h10.size());
+        const auto m10 = cs10.lookup_with_extra(nullptr, 0, 15, true, kMinNorm, &tbl);
+        CHECK(m10.count == 15 && m10.tokens[0] == T_NUM(40) && m10.tokens[5] == T_NUM(50) && m10.tokens[10] == T_NUM(60),
+              "+10 advancing counter mismatch");
+
+        M5ConsensusSuffix cs_dn;
+        std::vector<int32_t> h_dn;
+        for (int v : {4, 3, 2}) {
+            h_dn.insert(h_dn.end(), {T_ID, T_COLON, T_NUM(v), T_COMMA, T_NL});
+        }
+        h_dn.insert(h_dn.end(), {T_ID, T_COLON});
+        cs_dn.observe_span(0u, h_dn.data(), (uint32_t)h_dn.size());
+        const auto m_dn = cs_dn.lookup_with_extra(nullptr, 0, 20, true, kMinNorm, &tbl);
+        /* Emits: 1, ",", "\n", "id", ":", 0, ",", "\n", "id", ":" (10 tokens), then STOPS before -1! */
+        CHECK(m_dn.count == 10 && m_dn.tokens[0] == T_NUM(1) && m_dn.tokens[5] == T_NUM(0),
+              "-1 countdown must emit 1, 0 and stop cleanly before negative -1");
+    }
+
+    /* 5. Case B: Query tail ON or AFTER a novel advancing counter (row_3 and row_3 =) */
+    {
+        M5ConsensusSuffix cs;
+        std::vector<int32_t> h;
+        for (int id = 0; id <= 2; ++id) {
+            h.insert(h.end(), {T_ROW, T_UNDER, T_NUM(id), T_EQ, T_VAL, T_NL});
+        }
+        h.insert(h.end(), {T_ROW, T_UNDER, T_NUM(3)});
+        cs.observe_span(0u, h.data(), (uint32_t)h.size());
+
+        const auto m_on = cs.lookup_with_extra(nullptr, 0, 18, true, kMinNorm, &tbl);
+        CHECK(m_on.count == 18 &&
+              m_on.tokens[0] == T_EQ && m_on.tokens[1] == T_VAL && m_on.tokens[2] == T_NL &&
+              m_on.tokens[3] == T_ROW && m_on.tokens[4] == T_UNDER && m_on.tokens[5] == T_NUM(4) &&
+              m_on.tokens[11] == T_NUM(5),
+              "Case B on-counter (row_3) prediction mismatch");
+
+        const int32_t extra_eq[1] = {T_EQ};
+        const auto m_after = cs.lookup_with_extra(extra_eq, 1, 14, true, kMinNorm, &tbl);
+        CHECK(m_after.count == 14 &&
+              m_after.tokens[0] == T_VAL && m_after.tokens[1] == T_NL &&
+              m_after.tokens[2] == T_ROW && m_after.tokens[3] == T_UNDER && m_after.tokens[4] == T_NUM(4),
+              "Case B post-counter (row_3 =) prediction mismatch");
+    }
+
+    /* 6. Digit-prefixed tokens (" 1", " 2", " 3" -> " 4") */
+    {
+        M5ConsensusSuffix cs;
+        std::vector<int32_t> h;
+        for (int id = 1; id <= 3; ++id) {
+            h.insert(h.end(), {T_LBRACE, T_ID, T_COLON, T_SPNUM(id), T_RBRACE, T_NL});
+        }
+        h.insert(h.end(), {T_LBRACE, T_ID, T_COLON});
+        cs.observe_span(0u, h.data(), (uint32_t)h.size());
+        const auto m = cs.lookup_with_extra(nullptr, 0, 12, true, kMinNorm, &tbl);
+        CHECK(m.count == 12 && m.tokens[0] == T_SPNUM(4) && m.tokens[6] == T_SPNUM(5),
+              "digit-prefixed token advancing counter mismatch");
+    }
+
+    /* 7. Safety: non-matching irregular numbers must NOT trigger; control token (<1000) barrier must stop */
+    {
+        M5ConsensusSuffix cs_irr;
+        std::vector<int32_t> h_irr;
+        for (int v : {1, 7, 2}) {
+            h_irr.insert(h_irr.end(), {T_ID, T_COLON, T_NUM(v), T_COMMA, T_NL});
+        }
+        h_irr.insert(h_irr.end(), {T_ID, T_COLON});
+        cs_irr.observe_span(0u, h_irr.data(), (uint32_t)h_irr.size());
+        const auto m_irr = cs_irr.lookup_with_extra(nullptr, 0, 16, true, kMinNorm, &tbl);
+        CHECK(m_irr.count == 0, "irregular non-arithmetic numbers (1, 7, 2) must NOT trigger counter prediction");
+
+        M5ConsensusSuffix cs_ctrl;
+        constexpr int32_t T_CTRL_EOS = 2; /* < 1000 control token! */
+        std::vector<int32_t> h_ctrl;
+        for (int id = 1; id <= 3; ++id) {
+            h_ctrl.insert(h_ctrl.end(), {T_LBRACE, T_ID, T_COLON, T_NUM(id), T_COMMA, T_OK, T_CTRL_EOS});
+        }
+        h_ctrl.insert(h_ctrl.end(), {T_LBRACE, T_ID, T_COLON});
+        cs_ctrl.observe_span(0u, h_ctrl.data(), (uint32_t)h_ctrl.size());
+        const auto m_ctrl = cs_ctrl.lookup_with_extra(nullptr, 0, 16, true, kMinNorm, &tbl);
+        /* Must emit ONLY "4", ",", "ok" and stop strictly before T_CTRL_EOS (2 < 1000)! */
+        CHECK(m_ctrl.count == 3 && m_ctrl.tokens[0] == T_NUM(4) &&
+              m_ctrl.tokens[1] == T_COMMA && m_ctrl.tokens[2] == T_OK,
+              "control-token barrier (< 1000) must halt cycle projection before special tokens");
+    }
+
+    /* 8. Default unset / SPARKLES_M5_SUFFIX_CYCLE=0 disables advancing-counter prediction cleanly */
+    {
+        ::unsetenv("SPARKLES_M5_SUFFIX_CYCLE");
+        M5ConsensusSuffix cs;
+        std::vector<int32_t> h;
+        for (int id = 1; id <= 3; ++id) {
+            h.insert(h.end(), {T_LBRACE, T_ID, T_COLON, T_NUM(id), T_COMMA, T_OK, T_RBRACE, T_NL});
+        }
+        h.insert(h.end(), {T_LBRACE, T_ID, T_COLON});
+        cs.observe_span(0u, h.data(), (uint32_t)h.size());
+        const auto m_off = cs.lookup_with_extra(nullptr, 0, 16, true, kMinNorm, &tbl);
+        CHECK(m_off.count == 0, "default unset SPARKLES_M5_SUFFIX_CYCLE must disable advancing-counter proposals");
+        ::setenv("SPARKLES_M5_SUFFIX_CYCLE", "1", 1);
+    }
+
+    /* 9. Latency & real Tekken tekken.json smoke (when real model present) */
+    {
+        const char* m5_dir_env = std::getenv("M5_MODEL_DIR");
+        const std::string real_tekken =
+            (m5_dir_env && m5_dir_env[0] != '\0')
+                ? (std::string(m5_dir_env) + "/tekken.json")
+                : std::string("models/Mistral-5-Nano/tekken.json");
+        if (std::filesystem::exists(real_tekken)) {
+            M5VocabNumTable real_tbl;
+            const auto t0 = std::chrono::steady_clock::now();
+            CHECK(real_tbl.load_from_tekken_json(real_tekken), "load_from_tekken_json failed on real Mistral-5-Nano");
+            const double load_ms = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - t0).count();
+            int32_t enc[2]{};
+            CHECK(real_tbl.encode_number(42, 0u, false, 2u, true, 1000, enc) == 1 && enc[0] >= 1000,
+                  "real Tekken encode(42) failed");
+            CHECK(real_tbl.encode_number(1000, 0u, false, 4u, true, 1000, enc) == 2 &&
+                  enc[0] == real_tbl.plain_tok[1] && enc[1] == real_tbl.zpad3_tok[0],
+                  "real Tekken right-grouped encode(1000) failed");
+
+            /* Measure hot-path lookup latency (< 5 us required!) */
+            M5ConsensusSuffix cs;
+            std::vector<int32_t> h;
+            for (int id = 1; id <= 3; ++id) {
+                h.insert(h.end(), {T_LBRACE, T_ID, T_COLON, real_tbl.plain_tok[id], T_COMMA, T_OK, T_RBRACE, T_NL});
+            }
+            h.insert(h.end(), {T_LBRACE, T_ID, T_COLON});
+            cs.observe_span(0u, h.data(), (uint32_t)h.size());
+            const auto l0 = std::chrono::steady_clock::now();
+            volatile int acc = 0;
+            for (int it = 0; it < 1000; ++it) {
+                acc += cs.lookup_with_extra(nullptr, 0, 64, true, 1000, &real_tbl).count;
+            }
+            const double us_per_call = std::chrono::duration<double, std::micro>(
+                std::chrono::steady_clock::now() - l0).count() / 1000.0;
+            CHECK(acc == 64000 && us_per_call < 5.0, "Cycle/Counter lookup must stay < 5 us/call");
+            std::printf("[BENCH] M5VocabNumTable tekken.json load=%.1f ms | Cycle/Counter 64-tok lookup=%.2f us/call\n",
+                        load_ms, us_per_call);
+        }
+    }
+
+    ::unsetenv("SPARKLES_M5_SUFFIX_CYCLE");
+    std::printf("[PASS] M5ConsensusSuffix Cycle & Advancing-Counter predictor (+1/+10/-1, 999->1000, zpad, Case A/B, control barrier, <5us)\n");
+    return 0;
+}
+
 } /* anonymous namespace */
 
 int main() {
@@ -2724,6 +2978,7 @@ int main() {
     if (rc == 0 && test_m5_completion_bos_and_tool_arg_type_guard(tmp_dir) != 0) rc = 1;
     if (rc == 0 && test_m5_parallel_memoized_bpe_parity_and_speed(tmp_dir) != 0) rc = 1;
     if (rc == 0 && test_m5_json_depth_tool_call_guard(tmp_dir) != 0)             rc = 1;
+    if (rc == 0 && test_m5_suffix_cycle_advancing_counter() != 0)                rc = 1;
 
     std::error_code ec;
     std::filesystem::remove_all(tmp_dir, ec);

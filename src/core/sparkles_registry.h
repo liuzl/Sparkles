@@ -42,6 +42,10 @@ public:
     /* Default OpenAI /v1/models ID when --model-name is omitted */
     virtual const char* default_model_name() const = 0;
 
+    /* Preferred solo-mode prefill chunk when --prefill-chunk is omitted on the CLI.
+     * Queried BEFORE create_backend() so common.prefill_chunk sizes T_cap cleanly. */
+    virtual uint32_t default_solo_prefill_chunk() const { return 4096u; }
+
     /* Auto-detection probe for --arch auto (inspects extension / magic header / config.json) */
     virtual bool can_load_model(const std::string& model_path) const = 0;
 

@@ -16,6 +16,9 @@
 namespace sparkles {
 namespace m5 {
 
+/* Default deterministic seed for Wave 23A block-16 Randomized Hadamard Transform (WHT-16 / DENSEW4R1). */
+constexpr uint32_t M5_WHT16_DEFAULT_SEED = 0x9E3779B9u;
+
 /* Descriptor for a linear projection matrix supporting BF16, MXFP8, MXFP4, NVFP4, or FP8 (tensor/channel/block-128). */
 struct M5LinearWeight {
     M5WeightFormat format    = M5_WEIGHT_BF16;
@@ -30,6 +33,11 @@ struct M5LinearWeight {
      * prompt-logprob fidelity retain full MXFP8 precision on sensitive stem/tail Dense MLPs and gdp_out_proj. */
     const void*    prefill_mxfp8_data  = nullptr; /* Optional E4M3 [rows, cols] for T >= 64 prefill */
     const uint8_t* prefill_mxfp8_scale = nullptr; /* Optional UE8M0 [rows, cols/32] for T >= 64 prefill */
+    /* Wave 23A: Block-16 Randomized Hadamard Transform (WHT-16 / DENSEW4R1) for NVFP4 weights:
+     * when wht16_rht is true, W is quantized as W_rot = W * diag(s) * (1/4 H_16) along K (cols % 16 == 0)
+     * and NVFP4 linear kernels fuse X_rot = X * diag(s) * (1/4 H_16) online with zero extra launches. */
+    bool           wht16_rht  = false;
+    uint32_t       wht16_seed = 0u;
 };
 
 /* Descriptor for stacked 512-expert routed weights [E, out, in]. */
@@ -287,14 +295,18 @@ void launch_idx_wk_w_bf16(
     uint32_t T,
     cudaStream_t stream);
 
-/* Quantize BF16 weight matrix [rows, cols] -> NVFP4 block-16 on GPU during model load. */
+/* Quantize BF16 weight matrix [rows, cols] -> NVFP4 block-16 on GPU during model load.
+ * When wht16_rht is true (cols % 16 == 0), fuses block-16 WHT-16 (W * diag(s) * (1/4 H_16))
+ * in FP32 registers directly before MSE-optimal NVFP4 quantization (zero extra VRAM/BF16 rounding). */
 void launch_quantize_bf16_to_nvfp4(
     const __nv_bfloat16* src,
     uint8_t* dst_packed,   /* [rows, cols/2] */
     uint8_t* dst_scale,    /* [rows, cols/16] E4M3 */
     float* dst_scale2,     /* [1] FP32 global scale_2 */
     uint32_t rows, uint32_t cols,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    bool wht16_rht = false,
+    uint32_t wht16_seed = 0u);
 
 /* Dequantize single 2D FP8 / MXFP8 matrix [src_rows, src_cols] -> BF16 (optionally transposed
  * into [src_cols, src_rows]) for streaming low-peak-RAM FP8/MXFP8 -> NVFP4 quantization. */

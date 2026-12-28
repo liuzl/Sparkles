@@ -50,7 +50,8 @@ struct BackendCapabilities {
     uint32_t             max_batch          = 1u;
     uint32_t             max_ctx            = 4096u;
     uint32_t             vocab_size         = 0u;
-    uint32_t             prefill_chunk_cap  = 0u; /* 0 = unlimited */
+    uint32_t             prefill_chunk_cap          = 0u;    /* 0 = unlimited */
+    uint32_t             default_solo_prefill_chunk = 4096u; /* Preferred solo-mode prefill chunk when --prefill-chunk is omitted */
     bool                 paged_kv           = false;
     uint32_t             kv_page_tokens     = 16u;
     uint32_t             kv_pool_pages      = 0u;
@@ -115,6 +116,14 @@ public:
     virtual uint32_t session_pos(uint32_t sess) const = 0;
     virtual bool     set_session_pages(uint32_t sess, const int32_t* pages, uint32_t num_pages) = 0;
     virtual bool     copy_kv_page(int32_t dst_page, int32_t src_page) = 0;
+    /* Optional demand-paged KV VMM trim hook: unmaps trailing physical VMM chunks
+     * strictly above page index `max_live_page_plus_one` (0 = all pages free).
+     * Implementations must synchronize in-flight GPU work before unmapping.
+     * Returns physical bytes freed (default 0 = unsupported / no-op). */
+    virtual size_t   trim_kv_vmm(uint32_t max_live_page_plus_one) {
+        (void)max_live_page_plus_one;
+        return 0u;
+    }
 
     /* ---- 4. Opaque Hybrid / Recurrent State Snapshots ----
      * Pure paged-KV models (uses_state_snapshots == false) need only update

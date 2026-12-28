@@ -3253,6 +3253,13 @@ static_assert(offsetof(Qwen4AffQ4RowParams, temperature) == offsetof(affq4::Stoc
               offsetof(Qwen4AffQ4RowParams, counter)     == offsetof(affq4::StochSampleParams, counter),
               "Qwen4AffQ4RowParams field layout mismatch");
 
+static_assert(QWEN4_AFFQ4_FLAG_NONE             == affq4::kFlagNone,             "affq4 flag mismatch");
+static_assert(QWEN4_AFFQ4_FLAG_OVERFLOW         == affq4::kFlagOverflow,         "affq4 flag mismatch");
+static_assert(QWEN4_AFFQ4_FLAG_NONFINITE_EMPTY  == affq4::kFlagNonFiniteOrEmpty, "affq4 flag mismatch");
+static_assert(QWEN4_AFFQ4_FLAG_INVALID_PARAMS   == affq4::kFlagInvalidParams,    "affq4 flag mismatch");
+static_assert(QWEN4_AFFQ4_FLAG_SAMPLER_OVERFLOW == affq4::kFlagSamplerOverflow,  "affq4 flag mismatch");
+static_assert(QWEN4_AFFQ4_FLAG_TOPP_CERT_FAIL   == affq4::kFlagTopPCertFail,     "affq4 flag mismatch");
+
 __global__ void __launch_bounds__(32) k_qwen4_affq4_fill_uniform_params(
     affq4::StochSampleParams* __restrict__ dst,
     uint32_t T,
@@ -3261,8 +3268,7 @@ __global__ void __launch_bounds__(32) k_qwen4_affq4_fill_uniform_params(
     float min_p,
     uint32_t top_k)
 {
-    const uint32_t tid = threadIdx.x;
-    if (tid < T) {
+    for (uint32_t i = threadIdx.x; i < T; i += blockDim.x) {
         affq4::StochSampleParams p{};
         p.temperature = temperature;
         p.top_p       = top_p;
@@ -3270,7 +3276,7 @@ __global__ void __launch_bounds__(32) k_qwen4_affq4_fill_uniform_params(
         p.top_k       = top_k;
         p.seed        = 0ull;
         p.counter     = 0ull;
-        dst[tid]      = p;
+        dst[i]        = p;
     }
 }
 
@@ -3541,13 +3547,16 @@ bool qwen4_lm_head_affq4_can_use(
     bool                    has_logit_bias,
     bool                    has_grammar_mask,
     uint32_t                V_limit,
-    bool                    bypass_env_check)
+    bool                    bypass_env_check,
+    float                   top_p)
 {
     if (!bypass_env_check && !qwen4_lm_head_affq4_enabled()) return false;
     if (!st || !st->initialized) return false;
     if (T == 0u || T > st->max_T || T > QWEN4_AFFQ4_MAX_T) return false;
+    if ((st->V & 3u) != 0u && T > 1u) return false;
     if (V_limit > 0u && V_limit < st->V) return false;
     if (!std::isfinite(temperature) || !std::isfinite(min_p) || min_p < 0.0f) return false;
+    if (!std::isfinite(top_p) || top_p <= 0.0f || top_p > 1.0f) return false;
     if (!std::isfinite(st->output_multiplier) || st->output_multiplier <= 0.0f) return false;
 
     const bool has_penalties =
@@ -3561,7 +3570,8 @@ bool qwen4_lm_head_affq4_can_use(
         need_logprobs,
         echo,
         has_logit_bias || has_grammar_mask,
-        has_penalties);
+        has_penalties,
+        top_p);
 }
 
 bool qwen4_lm_head_affq4_launch(

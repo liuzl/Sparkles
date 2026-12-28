@@ -13,6 +13,7 @@ QWEN4_HOST_HEADERS := \
 	$(QWEN4_DIR)/q4gb10_format.h \
 	$(QWEN4_DIR)/qwen4_config.h \
 	$(QWEN4_DIR)/qwen4_kernels.h \
+	$(QWEN4_DIR)/kernels_qsa.h \
 	$(QWEN4_DIR)/sidecar_format.h \
 	$(QWEN4_DIR)/trellis_format.h \
 	$(QWEN4_DIR)/kernels_moe_trellis.h \
@@ -32,6 +33,7 @@ QWEN4_KERNEL_HEADERS := \
 	src/core/sm121_primitives.cuh \
 	$(QWEN4_DIR)/q4gb10_format.h \
 	$(QWEN4_DIR)/qwen4_kernels.h \
+	$(QWEN4_DIR)/kernels_qsa.h \
 	$(QWEN4_DIR)/sidecar_format.h \
 	$(QWEN4_DIR)/kernels_lm_head_q2.h \
 	$(QWEN4_DIR)/qwen4_common.cuh

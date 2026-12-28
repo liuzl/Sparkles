@@ -91,6 +91,19 @@ bool prepare_qwen4_image(const uint8_t* raw_bytes, size_t len, ImageSpanPayload&
 
 namespace {
 
+static uint32_t qwen4_default_solo_prefill_chunk() {
+    uint32_t val = 8192u;
+    const char* env = std::getenv("SPARKLES_QWEN4_DEFAULT_PREFILL_CHUNK");
+    if (env && *env) {
+        char* endp = nullptr;
+        const unsigned long parsed = std::strtoul(env, &endp, 10);
+        if (endp && endp != env && parsed >= 64ul && parsed <= 65536ul) {
+            val = static_cast<uint32_t>(parsed);
+        }
+    }
+    return val;
+}
+
 class Qwen4Backend final : public SparklesBackend {
 public:
     Qwen4Engine* clef_source() { return eng_; }
@@ -169,6 +182,10 @@ public:
 
     bool copy_kv_page(int32_t dst_page, int32_t src_page) override {
         return qwen4_engine_copy_kv_page(eng_, dst_page, src_page);
+    }
+
+    size_t trim_kv_vmm(uint32_t max_live_page_plus_one) override {
+        return qwen4_engine_trim_kv_vmm(eng_, max_live_page_plus_one);
     }
 
     BackendSnapshot alloc_snapshot() override {
@@ -490,7 +507,8 @@ private:
         caps_.max_batch            = qwen4_engine_max_batch(eng_);
         caps_.max_ctx              = qwen4_engine_max_ctx(eng_);
         caps_.vocab_size           = c.vocab_size;
-        caps_.prefill_chunk_cap    = qwen4_engine_prefill_chunk_cap(eng_);
+        caps_.prefill_chunk_cap          = qwen4_engine_prefill_chunk_cap(eng_);
+        caps_.default_solo_prefill_chunk = qwen4_default_solo_prefill_chunk();
         caps_.paged_kv             = qwen4_engine_is_paged_kv(eng_);
         caps_.kv_page_tokens       = 16u;
         caps_.kv_pool_pages        = qwen4_engine_kv_pool_pages(eng_);
@@ -973,6 +991,7 @@ class Qwen4BackendFactory final : public BackendFactory {
 public:
     const char* arch_name() const override { return "qwen4"; }
     const char* default_model_name() const override { return "Qwen4-35B-A3B"; }
+    uint32_t default_solo_prefill_chunk() const override { return qwen4_default_solo_prefill_chunk(); }
 
     bool can_load_model(const std::string& model_path) const override {
         if (has_suffix(model_path, ".q4gb10")) return true;
@@ -1066,9 +1085,9 @@ public:
         }
         const char* kv_mode = parsed.opts.kv_nvfp4 ? "nvfp4" : (parsed.opts.kv_fp8 ? "fp8" : "fp16");
         fprintf(stderr,
-                "[sparkles_server] Loading model %s (arch=qwen4, max_batch=%u, max_ctx=%u, paged_kv=%d, "
+                "[sparkles_server] Loading model %s (arch=qwen4, max_batch=%u, max_ctx=%u, prefill_chunk=%u, paged_kv=%d, "
                 "kv=%s, idx_fp8=%d, gdn=%s, ple_disk=%d, dflash2=%d, tree=%d, suffix=%d, mtp=%u, mtp_adaptive=%d, draft_vocab=%u(auto=%d), vision=%d, vision_fp8=%d)...\n",
-                common.model_path.c_str(), parsed.opts.max_batch, parsed.opts.max_ctx,
+                common.model_path.c_str(), parsed.opts.max_batch, parsed.opts.max_ctx, parsed.opts.prefill_chunk,
                 parsed.opts.paged_kv ? 1 : 0, kv_mode, parsed.opts.indexer_fp8 ? 1 : 0,
                 parsed.opts.gdn_state_bf16 ? "bf16" : "fp32",
                 parsed.opts.ple_disk ? 1 : 0,

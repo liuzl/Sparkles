@@ -37,8 +37,8 @@ static constexpr uint32_t M5_VOCAB_SIZE         = 262144u; /* Tekken n4-v6 */
 static constexpr uint32_t M5_KV_PAGE_TOKENS     = 16u;
 static constexpr uint32_t M5_MTP_MAX_DEPTH       = 7u;      /* Max B==1 MTP speculative draft depth (width <= 8) */
 static constexpr uint32_t M5_MTP_BATCH_MAX_DEPTH = 3u;      /* Max B>=2 batched speculative draft depth (width <= 4) */
-static constexpr uint32_t M5_SUFFIX_BIGJUMP_MAX_K = 32u;    /* Wave 21A: Max B==1 linear Q2-greedy suffix big-jump verify width (K in {16, 32}) */
-static constexpr uint32_t M5_GDP_CKPT_MAX_SLOTS   = 8u;     /* 3 base + 5 demand-paged deep slots (stride 1/2/4 for K<=8/16/32) */
+static constexpr uint32_t M5_SUFFIX_BIGJUMP_MAX_K = 64u;    /* Wave 23C: Max B==1 linear Q2-greedy suffix big-jump verify width (K in {16, 32, 64}) */
+static constexpr uint32_t M5_GDP_CKPT_MAX_SLOTS   = 8u;     /* 3 base + 5 demand-paged deep slots (stride 1/2/4/8 for K<=8/16/32/64) */
 
 static constexpr float M5_RMS_EPS               = 1.0e-5f;
 static constexpr float M5_GDP_L2_EPS            = 1.0e-6f;
@@ -361,10 +361,22 @@ uint64_t             m5_engine_lazy_graph_captures(const M5Engine* eng);
 bool                 m5_engine_has_lm_head_q2(const M5Engine* eng);
 uint64_t             m5_engine_q2_calls(const M5Engine* eng);
 uint64_t             m5_engine_q2_fallbacks(const M5Engine* eng);
+uint64_t             m5_engine_stoch_calls(const M5Engine* eng);
+uint64_t             m5_engine_stoch_fallbacks(const M5Engine* eng);
 void                 m5_engine_set_q2_screen_params_for_test(M5Engine* eng,
                                                              float margin_lo,
                                                              float margin_hi,
                                                              float ambiguity_guard);
+
+/* Post-create VMM slab adoption (demand-paged GDP + KV slabs with UMA-aware kv_pool_pages
+ * cap, bucketed pad slots, and MTP/Q2 initialization) and live KV/GDP VMM trimming. */
+bool     m5_engine_finalize_vmm_and_modules(M5Engine* eng,
+                                            bool enable_mtp,
+                                            bool enable_lm_head_q2,
+                                            uint32_t explicit_kv_pool_pages);
+size_t   m5_engine_trim_kv_vmm(M5Engine* eng, uint32_t max_live_page_plus_one);
+bool     m5_engine_ensure_gdp_slot_mapped(M5Engine* eng, uint32_t sess);
+bool     m5_engine_ensure_kv_pages_mapped_list(M5Engine* eng, const int32_t* pages, uint32_t num_pages);
 
 /* Stream & session management */
 void     m5_engine_sync_stream(M5Engine* eng);
@@ -472,6 +484,17 @@ bool m5_engine_spec_step_slot0(M5Engine* eng,
                                uint64_t* out_accepted,
                                const M5SamplingParams* sampling);
 
+bool m5_engine_spec_step_slot0_ex(M5Engine* eng,
+                                  int32_t cur_tok,
+                                  uint32_t max_emit,
+                                  bool allow_mtp,
+                                  int32_t* out_tokens,
+                                  uint32_t* out_count,
+                                  uint64_t* out_drafted,
+                                  uint64_t* out_accepted,
+                                  const M5SamplingParams* sampling,
+                                  bool ignore_eos);
+
 bool m5_engine_spec_step_batch(M5Engine* eng,
                                uint32_t B,
                                const uint32_t* slot_ids,
@@ -484,6 +507,20 @@ bool m5_engine_spec_step_batch(M5Engine* eng,
                                uint64_t* out_accepted,
                                uint32_t* out_used_kd,
                                const M5SamplingParams* sampling_params);
+
+bool m5_engine_spec_step_batch_ex(M5Engine* eng,
+                                  uint32_t B,
+                                  const uint32_t* slot_ids,
+                                  const int32_t* input_tokens,
+                                  const uint32_t* max_emit_per_slot,
+                                  uint32_t req_kd,
+                                  int32_t* out_tokens_stride8,
+                                  uint32_t* out_counts,
+                                  uint64_t* out_drafted,
+                                  uint64_t* out_accepted,
+                                  uint32_t* out_used_kd,
+                                  const M5SamplingParams* sampling_params,
+                                  const uint8_t* ignore_eos_mask);
 
 /* Diagnostics / parity hooks */
 struct M5LogprobStep {

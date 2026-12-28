@@ -1,4 +1,4 @@
-# Sparkles 3.16.0-gdn
+# Sparkles 3.23.0-gdn
 
 The deployment branch keeps the upstream DFlash2 planner and adds a Qwen4 compatibility profile for SM121a. The engine selects legacy HC, GEMV, QSA and GDN launchers. The profile uses one warp and rounded division for the small router and restores the short-batch HC thresholds.
 

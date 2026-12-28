@@ -18,7 +18,7 @@
  *        writes d_mid_rot_f16 = H128(m * d_down_suh[e]) directly for trellis down!
  *   5. launch_moe_trellis_down_t1 / launch_moe_trellis_down_batch:
  *        Computes router-weighted rotated Down outputs (T=1 fuses NS reduction directly
- *        into d_y_rot [H]; T=2..64 writes d_part [T * NS, H] FP32).
+ *        into d_y_rot [H]; T=2..256 writes d_part [T * NS, H] FP32).
  *   6. launch_moe_trellis_reduce_had128_hc:
  *        Fused final reduction + ONCE-per-token inverse H128 * signs_out + shared expert
  *        + Hyper-Connections (HC) stream injection!
@@ -38,7 +38,7 @@ bool launch_had128_sign_f32_to_f16(
     uint32_t sign_seed,
     cudaStream_t stream);
 
-/* 2. Active-expert CSR packing for batched decode (T in 1..64, NE <= 256, NS <= 16). */
+/* 2. Active-expert CSR packing for batched decode (T in 1..256, NE <= 256, NS <= 16). */
 bool launch_moe_trellis_pack_active_experts(
     int32_t* d_active_exp,
     uint32_t* d_active_off,
@@ -61,7 +61,7 @@ bool launch_moe_trellis_gate_up_t1(
     uint32_t H,
     cudaStream_t stream);
 
-/* 3b. Batched T=1..64 16x16 Trellis Gate/Up projection -> d_gu_rot [T * NS, 2, I] FP32. */
+/* 3b. Batched T=1..256 16x16 Trellis Gate/Up projection -> d_gu_rot [T * NS, 2, I] FP32. */
 bool launch_moe_trellis_gate_up_batch(
     float* d_gu_rot,
     const __half* d_x_rot_f16,
@@ -104,7 +104,7 @@ bool launch_moe_trellis_down_t1(
     uint32_t I,
     cudaStream_t stream);
 
-/* 5b. Batched T=1..64 16x16 Trellis Down -> d_part [T * NS, H] FP32 (router-weighted, rotated). */
+/* 5b. Batched T=1..256 16x16 Trellis Down -> d_part [T * NS, H] FP32 (router-weighted, rotated). */
 bool launch_moe_trellis_down_batch(
     float* d_part,
     const __half* d_mid_rot_f16,

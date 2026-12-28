@@ -490,9 +490,9 @@ struct PrefillSegmentedGraphCache {
  * 3. Canonical Tail-Tp Ladder & Cold-Start cuBLASLt Pre-Warm Shape Table
  * ============================================================================ */
 
-static constexpr uint32_t kCanonicalTailTpCount = 8u;
+static constexpr uint32_t kCanonicalTailTpCount = 9u;
 static constexpr uint32_t kCanonicalTailTpLadder[kCanonicalTailTpCount] = {
-    64u, 128u, 256u, 512u, 1024u, 2048u, 4096u, 8192u
+    64u, 128u, 256u, 512u, 1024u, 2048u, 4096u, 8192u, 16384u
 };
 
 static inline uint32_t align_up_u32(uint32_t v, uint32_t a) {
@@ -503,12 +503,13 @@ static inline uint32_t align_up_u32(uint32_t v, uint32_t a) {
  * Map active chunk length T to padded Tp for cuBLASLt GEMMs.
  *   - For T <= 32: uses custom decode/verify TC kernels, returns align_up(T, 16).
  *   - When `snap_tail_buckets` is true (default for cold-tail elimination): snaps
- *     T > 32 to the compact 8-bucket ladder {64, 128, 256, 512, 1024, 2048, 4096, 8192}
- *     (clamped at Tp_cap, so Tp_cap <= 4096 incurs zero extra warmup/memory overhead,
- *     while prefill-chunk=8192 snaps 4097..8192 including 8191 cleanly to 8192),
+ *     T > 32 to the compact 9-bucket ladder {64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384}
+ *     (clamped at Tp_cap, so Tp_cap <= 4096 or 8192 incurs zero extra warmup/memory overhead,
+ *     while prefill-chunk=8192 snaps 4097..8192 including 8191 cleanly to 8192 and
+ *     prefill-chunk=16384 snaps 8193..16384 including 16383 cleanly to 16384),
  *     guaranteeing 100% pre-warmed cuBLASLt heuristic hits on every prompt length
  *     and avoiding cold splitKreduce_kernel / nvjet lazy module loads (~20.8 ms).
- *   - Note: T == 4096 -> 4096, T == 8192 -> 8192, and T == 1024 -> 1024 are exact.
+ *   - Note: T == 4096 -> 4096, T == 8192 -> 8192, T == 16384 -> 16384, and T == 1024 -> 1024 are exact.
  */
 static inline uint32_t canonical_prefill_tp(
     uint32_t T,

@@ -140,10 +140,18 @@ bool launch_fp8_hc_down_silu_quant_tc_gs(
     uint32_t gs_mode = 3u,
     bool keep_x_l2 = true);
 
-/* Sprint 38B Single-Kernel Hardware-TMA BM=64 BN=256 Split-K Fused HC Down (N == 256, K == 8192).
- * Minimal W_down L2 reads (M/64x), lock-free deterministic in-CTA split-K reduce + SiLU + FP8 quant
- * + L2 discard of d_part, eliminating hc_down_red_gs_kernel (-4,864 launches / -41.5 ms @ 32K!).
- * sk_mode: 1 = BK64_S3 (62 KiB SMEM, 1 CTA/SM), 2 = BK128_S2 (82 KiB SMEM, 1 CTA/SM, SWIZZLE_128B). */
+/* Sprint 38B / 40B Single-Kernel Hardware-TMA Split-K Fused HC Down (N == 256, K == 8192).
+ * Lock-free deterministic in-CTA split-K reduce + SiLU + FP8 quant + L2 discard of d_part,
+ * eliminating hc_down_red_gs_kernel (-4,973 launches / -48.5 ms @ 32K!).
+ * sk_mode:
+ *   1 = BM64xBN256 BK64_S3  (62 KiB SMEM, 1 CTA/SM)
+ *   2 = BM64xBN256 BK128_S2 (82 KiB SMEM, 1 CTA/SM, SWIZZLE_128B)
+ *   3 = BM64xBN256 BK64_S2  (42 KiB SMEM, 2 CTAs/SM)
+ *   4 = BM64xBN128 BK64_S3  (37 KiB SMEM, 2 CTAs/SM, 2x CTA parallelism @ strip=512/768/1024!)
+ *   5 = BM64xBN128 BK128_S2 (49 KiB SMEM, 2 CTAs/SM, SWIZZLE_128B, half barriers!)
+ *   6 = BM128xBN128 BK128_S2 (64 KiB SMEM, 512T 1 CTA/SM=16w/SM, -50% W_down L2 reads! Writes d_part + PDL -> hc_down_red)
+ *   7 = BM128xBN128 BK64_S2  (32 KiB SMEM, 256T 2 CTAs/SM, CO-RESIDENT w/ NQI, -50% W_down L2 reads! + PDL -> hc_down_red)
+ *   8 = BM128xBN128 BK64_S3  (48 KiB SMEM, 256T 2 CTAs/SM, CO-RESIDENT w/ NQI, -50% W_down L2 reads! + PDL -> hc_down_red) */
 bool launch_fp8_hc_down_tma_splitk_fused_gs(
     uint8_t* dst_fp8,
     float* dst_scale,
@@ -163,11 +171,15 @@ bool launch_fp8_hc_down_tma_splitk_fused_gs(
     uint32_t sk_mode = 2u,
     bool keep_x_l2 = true);
 
-/* Sprint 38B Single-Kernel Hardware-TMA BM=64 BN=128 Fused HC-Up + Sigmoid + 4-Stream Mix + Post-Quant/ShGate.
- * Full 128-tile occupancy (minimal W_up L2 reads M/64x), 8 barriers/tile (BK=128) or 2 CTAs/SM (BK=64),
- * in-register amax + sh_gate partial + lock-free deterministic last-EB reduce & L2-hot FP8 quantize.
- * Eliminates hc_post_pdl_gs_kernel (-4,864 launches / -39.1 ms @ 32K!).
- * up_mode: 1 = BK64 (40 KiB, 2 CTAs/SM), 2 = BK128 (56 KiB, 1 CTA/SM, SWIZZLE_128B, half barriers). */
+/* Sprint 38B / 40B Hardware-TMA BM=64 BN=128 HC-Up (+ optional Post-Quant/ShGate).
+ * up_mode:
+ *   1 = Fused BK64  (40 KiB, 2 CTAs/SM)
+ *   2 = Fused BK128 (56 KiB, 1 CTA/SM, SWIZZLE_128B)
+ *   3 = Pure TMA HC-Up BK64_S2 (40 KiB, 2 CTAs/SM) + PDL -> hc_post_pdl
+ *   4 = Pure TMA HC-Up BK64_S3 (48 KiB, 2 CTAs/SM, continuous 3-stage W_up + step=0 xn prefetch!) + PDL
+ *   5 = Pure TMA HC-Up BK64_S2 (40 KiB, 2 CTAs/SM, step=0 xn prefetch!) + PDL
+ *   6 = Pure TMA HC-Up BM128xBN128 BK128_S2 (80 KiB, 512T 1 CTA/SM=16w/SM, -50% W_up L2 reads, 8 barriers!) + PDL
+ *   7 = Pure TMA HC-Up BM128xBN64  BK64_S2  (48 KiB, 256T 2 CTAs/SM, CO-RESIDENT w/ NQI, -50% W_up L2 reads!) + PDL */
 bool launch_fp8_hc_up_tma_post_fused_gs(
     const uint8_t* lo_fp8,
     const float* lo_sc,
@@ -202,7 +214,8 @@ bool launch_fp8_hc_up_tma_post_fused_gs(
  *
  * Requires N == 512 (Qwen4 shared_ff == 512), K >= 64, (K & 63) == 0, 16B aligned inputs.
  * ZERO intermediate buffers (eliminates d_sh_gate 4 MiB + d_sh_up 4 MiB + swiglu_scale_quant_fp8!).
- * swiglu_mode: 0 = auto (BM=48 for M>=2048, BM=32 for M>=512, BM=16 for small M), 1=BM16, 2=BM32, 3=BM48.
+ * swiglu_mode: 0 = auto, 1=BM16, 2=BM32, 3=BM48(256T 1-pass), 4=BM64(256T 2-pass),
+ *              5=BM96(384T 2-pass), 6=BM48(384T 1-pass), 7=BM64(512T 2-pass 3sW), 8=BM32(512T 1-pass).
  */
 bool launch_fp8_shared_gate_up_swiglu_quant_tc(
     uint8_t* dst_fp8,
@@ -219,5 +232,26 @@ bool launch_fp8_shared_gate_up_swiglu_quant_tc(
     uint32_t K,
     cudaStream_t stream,
     uint32_t swiglu_mode = 0u);
+
+/*
+ * Sprint 42C Hardware-TMA BF16 Router GEMM + Inline Softmax + Top-K (NE == 256, NS <= 16):
+ *   - Drop-in replacement for launch_moe_router_bf16_topk_prefill_tc (100% exact Top-K, rel_l2 < 1e-6).
+ *   - Decoupled 4-stage TMA X prefetch (L2::evict_first) + 2-stage TMA W prefetch (L2::evict_last),
+ *     single-pass BN=256 (reads 32 MiB X 1.00x), zero-redundant-expf Top-K + coalesced stores.
+ *   - router_mode: 0 = auto, 1=BM64_BK32_2CTA, 2=BM64_BK64_1CTA, 3=BM128_BK32_512T,
+ *                  4=BM32_BK32_2CTA, 5=BM96_BK32_384T.
+ */
+bool launch_moe_router_bf16_topk_prefill_tma_tc(
+    int32_t*             d_selected,
+    float*               d_weights,
+    const __nv_bfloat16* d_router_w_bf16,
+    const __nv_bfloat16* d_x_bf16,
+    uint32_t             T,
+    uint32_t             NE,
+    uint32_t             NS,
+    uint32_t             E,
+    int                  topk_norm_mode,
+    cudaStream_t         stream,
+    uint32_t             router_mode = 0u);
 
 } // namespace qwen4

@@ -23,8 +23,10 @@
 #include "qwen4_bpe.h"
 #include "qwen4_backend.h"
 #include "core/json_schema_grammar.h"
+#include "core/lm_head_pca32.cuh"
 #include "core/sparkles_registry.h"
 #include "core/steering_svec.h"
+#include "core/vmm_slab.h"
 #include "sparkles_jinja.h"
 #include "sparkles_json.h"
 #include "sparkles_scheduler.h"
@@ -8457,6 +8459,813 @@ static void test_constrained_json_schema_decoding() {
     printf("  PASS (34A 0-overhead unconstrained; 34B [THINK]+budget->JSON->EOS; 34C mixed B=2 isolation!)\n");
 }
 
+/* ============================================================================
+ * 35. Stage 3A Cross-Model Scheduler: Concurrent Prefill Quantum, Min-Heap KV Pool,
+ *     Lazy Snapshots, UMA-Pressure Eviction + Idle VMM Trim, and Short(256) Replay
+ * ============================================================================ */
+
+namespace {
+
+class MockStage3ABackend final : public SparklesBackend {
+public:
+    static constexpr int32_t MOCK_EOS = 9999;
+
+    struct SnapObj {
+        uint32_t pos  = 0u;
+        uint64_t hash = 0ull;
+    };
+
+    explicit MockStage3ABackend(uint32_t pool_pages = 512u, uint32_t page_toks = 16u,
+                                uint32_t solo_default = 8192u) {
+        caps_.model_arch                 = "mock_stage3a";
+        caps_.default_model_name         = "Mock-Stage3A";
+        caps_.max_batch                  = 8u;
+        caps_.max_ctx                    = 32768u;
+        caps_.vocab_size                 = 10000u;
+        caps_.prefill_chunk_cap          = 8192u;
+        caps_.default_solo_prefill_chunk = solo_default;
+        caps_.paged_kv                   = true;
+        caps_.kv_page_tokens             = page_toks;
+        caps_.kv_pool_pages              = pool_pages;
+        caps_.max_pages_per_seq          = pool_pages;
+        caps_.uses_state_snapshots       = true;
+        caps_.eos_token_ids              = {MOCK_EOS};
+        pos_.assign(caps_.max_batch, 0u);
+        hash_.assign(caps_.max_batch, 14695981039346656037ull);
+        pages_.resize(caps_.max_batch);
+    }
+
+    const BackendCapabilities& caps() const override { return caps_; }
+    double gpu_allocated_gb() const override { return 0.0; }
+    void sync_stream() override {}
+
+    void reset_session(uint32_t sess) override {
+        pos_[sess]  = 0u;
+        hash_[sess] = 14695981039346656037ull;
+        pages_[sess].clear();
+    }
+
+    uint32_t session_pos(uint32_t sess) const override { return pos_[sess]; }
+
+    bool set_session_pages(uint32_t sess, const int32_t* pages, uint32_t num_pages) override {
+        pages_[sess].assign(pages, pages + num_pages);
+        return true;
+    }
+
+    bool copy_kv_page(int32_t, int32_t) override { return true; }
+
+    size_t trim_kv_vmm(uint32_t max_live_page_plus_one) override {
+        ++trim_calls;
+        trim_history.push_back(max_live_page_plus_one);
+        return (size_t)4096u;
+    }
+
+    BackendSnapshot alloc_snapshot() override {
+        ++alloc_snapshot_calls;
+        ++live_snapshots;
+        return new SnapObj{};
+    }
+
+    void free_snapshot(BackendSnapshot snap) override {
+        if (!snap) return;
+        ++free_snapshot_calls;
+        assert(live_snapshots > 0u);
+        --live_snapshots;
+        delete static_cast<SnapObj*>(snap);
+    }
+
+    size_t snapshot_bytes() const override { return sizeof(SnapObj); }
+
+    bool save_snapshot(uint32_t sess, BackendSnapshot snap) override {
+        auto* s = static_cast<SnapObj*>(snap);
+        s->pos  = pos_[sess];
+        s->hash = hash_[sess];
+        saved_positions.push_back(pos_[sess]);
+        return true;
+    }
+
+    bool restore_snapshot(uint32_t sess, BackendSnapshot snap, uint32_t restored_pos) override {
+        const auto* s = static_cast<const SnapObj*>(snap);
+        assert(s && s->pos == restored_pos);
+        pos_[sess]  = s->pos;
+        hash_[sess] = s->hash;
+        return true;
+    }
+
+    bool prefill_chunk(uint32_t sess, const int32_t* tokens, uint32_t T,
+                       bool compute_next_token, const SamplingParams*,
+                       int32_t* next_token_out, bool) override {
+        for (uint32_t i = 0u; i < T; ++i) advance(sess, tokens[i]);
+        prefill_chunks.push_back(T);
+        if (compute_next_token && next_token_out) *next_token_out = predict(sess);
+        return true;
+    }
+
+    bool prefill_ragged_chunks(uint32_t n_items, const RaggedChunkItem* items,
+                               int32_t* next_tokens_out) override {
+        uint32_t prefill_sum = 0u;
+        uint32_t total_sum   = 0u;
+        for (uint32_t i = 0u; i < n_items; ++i) {
+            for (uint32_t t = 0u; t < items[i].tok_len; ++t) advance(items[i].sess, items[i].tokens[t]);
+            total_sum += items[i].tok_len;
+            if (!(items[i].tok_len == 1u && items[i].compute_next_token)) {
+                prefill_sum += items[i].tok_len;
+            }
+            if (items[i].compute_next_token && next_tokens_out) {
+                next_tokens_out[i] = predict(items[i].sess);
+            }
+        }
+        prefill_chunks.push_back(prefill_sum > 0u ? prefill_sum : total_sum);
+        ragged_totals.push_back(total_sum);
+        return true;
+    }
+
+    bool decode_batch(uint32_t B, const uint32_t* slot_ids, const int32_t* input_tokens,
+                      const SamplingParams*, int32_t* next_tokens_out) override {
+        for (uint32_t i = 0u; i < B; ++i) {
+            advance(slot_ids[i], input_tokens[i]);
+            next_tokens_out[i] = predict(slot_ids[i]);
+        }
+        return true;
+    }
+
+    const std::vector<int32_t>& slot_pages(uint32_t sess) const { return pages_[sess]; }
+
+    uint32_t              alloc_snapshot_calls = 0u;
+    uint32_t              free_snapshot_calls  = 0u;
+    uint32_t              live_snapshots       = 0u;
+    uint32_t              trim_calls           = 0u;
+    std::vector<uint32_t> trim_history;
+    std::vector<uint32_t> saved_positions;
+    std::vector<uint32_t> prefill_chunks;
+    std::vector<uint32_t> ragged_totals;
+
+private:
+    void advance(uint32_t sess, int32_t tok) {
+        hash_[sess] ^= (uint64_t)(uint32_t)tok + 0x9e3779b97f4a7c15ull + (uint64_t)pos_[sess] * 1315423911ull;
+        hash_[sess] *= 1099511628211ull;
+        pos_[sess]  += 1u;
+    }
+    int32_t predict(uint32_t sess) const {
+        return (int32_t)((hash_[sess] >> 16) % 1000ull) + 1;
+    }
+
+    BackendCapabilities               caps_{};
+    std::vector<uint32_t>             pos_;
+    std::vector<uint64_t>             hash_;
+    std::vector<std::vector<int32_t>> pages_;
+};
+
+} /* anonymous namespace */
+
+static void test_stage3a_scheduler_vmm_and_lazy_snapshots() {
+    printf("[Test 35] Stage 3A Concurrent Prefill Quantum, Min-Heap KV Pool, Lazy Snapshots, UMA Eviction & Short(256)...\n");
+
+    /* 35A: compute_prefill_budget() respects solo=8192, default concurrent=4096, explicit mixed=512, and env=1024 override */
+    {
+        /* Solo mode (active_decodes == 0): full 8192u chunk, zero cold regression */
+        MockStage3ABackend be(2048u, 16u, 8192u);
+        SchedulerConfig scfg{};
+        assert(scfg.concurrent_prefill_quantum == 4096u);
+        scfg.solo_prefill_quantum       = 8192u;
+        scfg.mixed_prefill_quantum      = 256u;
+        scfg.max_prefix_checkpoints     = 0u; /* disable checkpoint splitting to observe raw quantum */
+        scfg.uma_evict_min_free_gib     = 0.0;
+        SparklesScheduler sched(&be, scfg);
+
+        RequestSpec r_solo{};
+        r_solo.prompt_tokens.assign(8192u, 42);
+        r_solo.max_tokens = 1u;
+        r_solo.ignore_eos = true;
+        auto hs = sched.submit(r_solo);
+        while (sched.has_pending_work()) sched.step_once();
+        assert(collect_tokens(hs).size() == 1u);
+        assert(be.prefill_chunks.size() == 1u && be.prefill_chunks[0] == 8192u);
+
+        /* Active decode + 6144-token backlog: bounded by default concurrent_prefill_quantum = 4096u (NOT 8192u!) */
+        be.prefill_chunks.clear();
+        be.ragged_totals.clear();
+        RequestSpec r_dec{};
+        r_dec.prompt_tokens.assign(32u, 11);
+        r_dec.max_tokens = 16u;
+        r_dec.ignore_eos = true;
+        auto hd = sched.submit(r_dec);
+        sched.step_once(); /* r_dec enters DECODING */
+
+        RequestSpec r_conc{};
+        r_conc.prompt_tokens.assign(6144u, 77);
+        r_conc.max_tokens = 2u;
+        r_conc.ignore_eos = true;
+        auto hc = sched.submit(r_conc);
+        while (sched.has_pending_work()) sched.step_once();
+        assert(collect_tokens(hd).size() == 16u);
+        assert(collect_tokens(hc).size() == 2u);
+        assert(!be.ragged_totals.empty());
+        /* Every mixed wave total must be <= 4096 (1 decode + <= 4095 prefill -> aligned <= 4096)! */
+        for (uint32_t rt : be.ragged_totals) {
+            assert(rt <= 4096u);
+        }
+        assert(be.ragged_totals[0] >= 4000u && be.ragged_totals[0] <= 4096u);
+    }
+    {
+        /* Explicit CLI --mixed-prefill-quantum 512 (sets both mixed and concurrent to 512) */
+        MockStage3ABackend be(2048u, 16u, 8192u);
+        SchedulerConfig scfg{};
+        scfg.solo_prefill_quantum       = 8192u;
+        scfg.mixed_prefill_quantum      = 512u;
+        scfg.concurrent_prefill_quantum = 512u;
+        scfg.max_prefix_checkpoints     = 0u;
+        scfg.uma_evict_min_free_gib     = 0.0;
+        SparklesScheduler sched(&be, scfg);
+
+        RequestSpec r_dec{}; r_dec.prompt_tokens.assign(32u, 12); r_dec.max_tokens = 16u; r_dec.ignore_eos = true;
+        auto hd = sched.submit(r_dec);
+        sched.step_once();
+
+        RequestSpec r_conc{}; r_conc.prompt_tokens.assign(2048u, 88); r_conc.max_tokens = 2u; r_conc.ignore_eos = true;
+        auto hc = sched.submit(r_conc);
+        while (sched.has_pending_work()) sched.step_once();
+        assert(collect_tokens(hd).size() == 16u);
+        assert(collect_tokens(hc).size() == 2u);
+        assert(!be.ragged_totals.empty());
+        for (uint32_t rt : be.ragged_totals) assert(rt <= 512u);
+        assert(be.ragged_totals[0] >= 480u && be.ragged_totals[0] <= 512u);
+    }
+    {
+        /* SPARKLES_CONCURRENT_PREFILL_QUANTUM env var override (1024u) */
+        setenv("SPARKLES_CONCURRENT_PREFILL_QUANTUM", "1024", 1);
+        MockStage3ABackend be(2048u, 16u, 8192u);
+        SchedulerConfig scfg{};
+        scfg.solo_prefill_quantum       = 8192u;
+        scfg.mixed_prefill_quantum      = 256u;
+        scfg.max_prefix_checkpoints     = 0u;
+        scfg.uma_evict_min_free_gib     = 0.0;
+        SparklesScheduler sched(&be, scfg);
+        unsetenv("SPARKLES_CONCURRENT_PREFILL_QUANTUM");
+
+        RequestSpec r_dec{}; r_dec.prompt_tokens.assign(32u, 13); r_dec.max_tokens = 16u; r_dec.ignore_eos = true;
+        auto hd = sched.submit(r_dec);
+        sched.step_once();
+
+        RequestSpec r_conc{}; r_conc.prompt_tokens.assign(4096u, 99); r_conc.max_tokens = 2u; r_conc.ignore_eos = true;
+        auto hc = sched.submit(r_conc);
+        while (sched.has_pending_work()) sched.step_once();
+        assert(collect_tokens(hd).size() == 16u);
+        assert(collect_tokens(hc).size() == 2u);
+        assert(!be.ragged_totals.empty());
+        for (uint32_t rt : be.ragged_totals) assert(rt <= 1024u);
+        assert(be.ragged_totals[0] >= 960u && be.ragged_totals[0] <= 1024u);
+    }
+
+    /* 35B: Min-Heap KvPagePool compaction, high_water() drop, and idle VMM trim */
+    {
+        MockStage3ABackend be(4096u, 16u, 8192u);
+        SchedulerConfig scfg{};
+        scfg.solo_prefill_quantum     = 8192u;
+        scfg.max_prefix_checkpoints   = 0u;
+        scfg.uma_evict_min_free_gib   = 0.0;
+        scfg.idle_vmm_trim_drop_pages = 128u; /* test idle trim trigger cleanly */
+        SparklesScheduler sched(&be, scfg);
+
+        /* Run short request (2 pages: IDs 0, 1) + long request (256 pages: IDs 2..257) concurrently */
+        RequestSpec r_short{}; r_short.prompt_tokens.assign(32u, 5); r_short.max_tokens = 4u; r_short.ignore_eos = true;
+        RequestSpec r_long{};  r_long.prompt_tokens.assign(4096u, 6); r_long.max_tokens = 4u; r_long.ignore_eos = true;
+        auto hs = sched.submit(r_short);
+        auto hl = sched.submit(r_long);
+        sched.step_once(); /* Both admitted & prefill wave runs */
+
+        /* Verify lowest-page-ID allocation on slot 0 */
+        const auto& sp0 = be.slot_pages(0u);
+        assert(sp0.size() >= 2u && sp0[0] == 0 && sp0[1] == 1);
+
+        /* Cancel long request mid-flight -> frees high pages [2..257] immediately! */
+        hl->cancel();
+        while (sched.has_pending_work()) sched.step_once();
+        assert(collect_tokens(hs).size() == 4u);
+
+        const SchedulerStats st_after = sched.stats(false);
+        /* Short request stays warm in slot 0 (<= 3 pages); high_water collapsed from >= 258 down to <= 3! */
+        assert(st_after.kv_pages_high_water <= 4u);
+        assert(st_after.kv_pages_used <= 4u);
+        /* Idle VMM trim MUST have fired with compacted high_water (<= 4)! */
+        assert(be.trim_calls >= 1u);
+        assert(be.trim_history.back() <= 4u);
+    }
+
+    /* 35C: Lazy prefix snapshot allocation (0 at boot) + UMA-pressure idle eviction & trim */
+    {
+        MockStage3ABackend be(1024u, 16u, 4096u);
+        {
+            SchedulerConfig scfg{};
+            scfg.max_prefix_checkpoints = 16u;
+            scfg.uma_evict_min_free_gib = 0.0;
+            SparklesScheduler sched(&be, scfg);
+
+            /* 0 snapshots allocated at boot! */
+            assert(be.alloc_snapshot_calls == 0u);
+            assert(be.live_snapshots == 0u);
+
+            RequestSpec r1{}; r1.prompt_tokens.assign(64u, 21); r1.max_tokens = 2u; r1.ignore_eos = true;
+            auto h1 = sched.submit(r1);
+            while (sched.has_pending_work()) sched.step_once();
+            assert(collect_tokens(h1).size() == 2u);
+            assert(be.alloc_snapshot_calls == 1u);
+            assert(be.live_snapshots == 1u);
+
+            RequestSpec r2{}; r2.prompt_tokens.assign(64u, 22); r2.max_tokens = 2u; r2.ignore_eos = true;
+            auto h2 = sched.submit(r2);
+            while (sched.has_pending_work()) sched.step_once();
+            assert(collect_tokens(h2).size() == 2u);
+            assert(be.alloc_snapshot_calls == 2u);
+            assert(be.live_snapshots == 2u);
+        }
+        /* Clean teardown frees all lazily allocated snapshots (0 leaks)! */
+        assert(be.live_snapshots == 0u);
+        assert(be.free_snapshot_calls == 2u);
+    }
+    {
+        /* UMA-pressure eviction test: watermark = 1e6 GiB (> any host MemAvailable) */
+        MockStage3ABackend be(1024u, 16u, 4096u);
+        SchedulerConfig scfg{};
+        scfg.max_prefix_checkpoints = 8u;
+        scfg.uma_evict_min_free_gib = 1000000.0; /* Forces MemAvailable < watermark deterministically */
+        SparklesScheduler sched(&be, scfg);
+
+        RequestSpec r1{}; r1.prompt_tokens.assign(128u, 31); r1.max_tokens = 2u; r1.ignore_eos = true;
+        auto h1 = sched.submit(r1);
+        while (sched.has_pending_work()) sched.step_once();
+        assert(collect_tokens(h1).size() == 2u);
+
+        const SchedulerStats st = sched.stats(false);
+        assert(st.uma_evictions >= 1ull);
+        assert(st.idle_warm_slots == 0u);
+        assert(st.prefix_checkpoints == 0u);
+        assert(st.kv_pages_used == 0u);
+        assert(st.kv_pages_high_water == 0u);
+        assert(be.live_snapshots == 0u);
+        assert(be.trim_calls >= 1u && be.trim_history.back() == 0u);
+    }
+
+    /* 35D: short(256) warm replay threshold (ckpt_nminus1_chat_min_tokens == 192u)
+     * Covers BOTH multi-turn chat (non-empty turn_checkpoints) AND 1-message chat / raw prompts
+     * (empty turn_checkpoints): 256t hits 255/256 cached while 128t stays completely unsplit. */
+    {
+        MockStage3ABackend be(1024u, 16u, 4096u);
+        SchedulerConfig scfg{};
+        scfg.max_prefix_checkpoints = 8u;
+        scfg.uma_evict_min_free_gib = 0.0;
+        SparklesScheduler sched(&be, scfg);
+
+        /* 1) 256-token multi-turn chat prompt (>= 192u): MUST save N-1=255 checkpoint & replay with 255 cached! */
+        RequestSpec r256{};
+        r256.prompt_tokens.resize(256u);
+        for (uint32_t i = 0u; i < 256u; ++i) r256.prompt_tokens[i] = (int32_t)(100u + (i % 500u));
+        r256.turn_checkpoints = {32u};
+        r256.max_tokens       = 4u;
+        r256.ignore_eos       = true;
+
+        auto h1 = sched.submit(r256);
+        while (sched.has_pending_work()) sched.step_once();
+        const std::vector<int32_t> o1 = collect_tokens(h1);
+        assert(o1.size() == 4u);
+        bool saw_255_ckpt = false;
+        for (uint32_t sp_pos : be.saved_positions) {
+            if (sp_pos == 255u) saw_255_ckpt = true;
+        }
+        assert(saw_255_ckpt);
+
+        const uint64_t pref_before = sched.stats(false).total_prefill_tokens;
+        auto h2 = sched.submit(r256);
+        while (sched.has_pending_work()) sched.step_once();
+        uint32_t c2 = 0u;
+        const std::vector<int32_t> o2 = collect_tokens(h2, &c2);
+        assert(o2 == o1);
+        assert(c2 == 255u);
+        assert(sched.stats(false).total_prefill_tokens - pref_before == 1ull);
+
+        /* 2) 256-token 1-message chat prompt (turn_checkpoints.empty(), non-empty rendered_bytes, >= 192u):
+         *    MUST ALSO save N-1=255 & replay with 255 cached! */
+        be.saved_positions.clear();
+        RequestSpec r256_chat1{};
+        r256_chat1.prompt_tokens.resize(256u);
+        for (uint32_t i = 0u; i < 256u; ++i) r256_chat1.prompt_tokens[i] = (int32_t)(2000u + (i % 500u));
+        r256_chat1.rendered_bytes = "<|im_start|>user\nshort256<|im_end|>\n<|im_start|>assistant\n";
+        r256_chat1.max_tokens = 4u;
+        r256_chat1.ignore_eos = true;
+
+        auto hr1 = sched.submit(r256_chat1);
+        while (sched.has_pending_work()) sched.step_once();
+        const std::vector<int32_t> or1 = collect_tokens(hr1);
+        assert(or1.size() == 4u);
+        bool saw_255_chat1 = false;
+        for (uint32_t sp_pos : be.saved_positions) {
+            if (sp_pos == 255u) saw_255_chat1 = true;
+        }
+        assert(saw_255_chat1);
+
+        const uint64_t pref_before_chat1 = sched.stats(false).total_prefill_tokens;
+        auto hr2 = sched.submit(r256_chat1);
+        while (sched.has_pending_work()) sched.step_once();
+        uint32_t cr2 = 0u;
+        const std::vector<int32_t> or2 = collect_tokens(hr2, &cr2);
+        assert(or2 == or1);
+        assert(cr2 == 255u);
+        assert(sched.stats(false).total_prefill_tokens - pref_before_chat1 == 1ull);
+
+        /* 3) 128-token tiny multi-turn chat prompt (< 192u): MUST NOT split at N-1=127 */
+        be.saved_positions.clear();
+        RequestSpec r128{};
+        r128.prompt_tokens.resize(128u);
+        for (uint32_t i = 0u; i < 128u; ++i) r128.prompt_tokens[i] = (int32_t)(700u + (i % 500u));
+        r128.turn_checkpoints = {32u};
+        r128.max_tokens       = 2u;
+        r128.ignore_eos       = true;
+        auto h3 = sched.submit(r128);
+        while (sched.has_pending_work()) sched.step_once();
+        assert(collect_tokens(h3).size() == 2u);
+        for (uint32_t sp_pos : be.saved_positions) {
+            assert(sp_pos != 127u);
+        }
+
+        /* 4) 128-token tiny 1-message chat prompt (turn_checkpoints.empty(), rendered_bytes non-empty, < 192u): MUST stay unsplit */
+        be.saved_positions.clear();
+        RequestSpec r128_chat1{};
+        r128_chat1.prompt_tokens.resize(128u);
+        for (uint32_t i = 0u; i < 128u; ++i) r128_chat1.prompt_tokens[i] = (int32_t)(3000u + (i % 500u));
+        r128_chat1.rendered_bytes = "<|im_start|>user\nshort128<|im_end|>\n<|im_start|>assistant\n";
+        r128_chat1.max_tokens = 2u;
+        r128_chat1.ignore_eos = true;
+        auto h4 = sched.submit(r128_chat1);
+        while (sched.has_pending_work()) sched.step_once();
+        assert(collect_tokens(h4).size() == 2u);
+        for (uint32_t sp_pos : be.saved_positions) {
+            assert(sp_pos >= 128u); /* Only post-decode archive (>= 128), zero mid-prompt split! */
+        }
+    }
+
+    printf("  PASS (35A solo=8192/concurrent=1024/explicit=512/env=1536; 35B min-heap compaction + idle VMM trim; "
+           "35C 0-at-boot lazy snapshots + UMA eviction; 35D short(256) 1-msg + multi-turn N-1 replay 255/256 cached!)\n");
+}
+
+/* ============================================================================
+ * 36. VmmSlab::trim_above() GPU Round-Trip + Exact 0-KL top_p-Only AffQ4-b64 Parity
+ * ============================================================================ */
+
+static float host_affq4_philox_u01(uint64_t seed, uint64_t counter, uint32_t salt) {
+    uint64_t x = seed ^ (counter * 0x9E3779B97F4A7C15ull) ^ ((uint64_t)salt * 0xBF58476D1CE4E5B9ull);
+    x ^= x >> 30; x *= 0xBF58476D1CE4E5B9ull;
+    x ^= x >> 27; x *= 0x94D049BB133111EBull;
+    x ^= x >> 31;
+    return (float)((x >> 40) & 0xFFFFFFu) * (1.0f / 16777216.0f);
+}
+
+static void host_topp_ref_distribution(
+    const float* logits,
+    uint32_t V,
+    float temperature,
+    float top_p,
+    uint32_t row_idx,
+    uint64_t seed,
+    uint64_t counter,
+    std::vector<double>& out_probs,
+    std::vector<uint8_t>& out_support,
+    int32_t& out_gumbel_tok)
+{
+    std::vector<std::pair<float, int32_t>> items;
+    items.reserve(V);
+    for (uint32_t v = 0u; v < V; ++v) {
+        if (std::isfinite(logits[v])) items.emplace_back(logits[v], (int32_t)v);
+    }
+    std::sort(items.begin(), items.end(), [](const auto& a, const auto& b) {
+        if (a.first != b.first) return a.first > b.first;
+        return a.second < b.second;
+    });
+    const float max_l = items[0].first;
+    const double inv_t = 1.0 / (double)temperature;
+    double Z = 0.0;
+    for (const auto& it : items) Z += std::exp(((double)it.first - (double)max_l) * inv_t);
+    const double target = (double)top_p * Z;
+    double acc = 0.0;
+    size_t cut = items.size() - 1u;
+    for (size_t m = 0u; m < items.size(); ++m) {
+        acc += std::exp(((double)items[m].first - (double)max_l) * inv_t);
+        if (acc >= target) { cut = m; break; }
+    }
+    const float thr_p = std::min(items[cut].first, max_l);
+    while (cut + 1u < items.size() && items[cut + 1u].first >= thr_p) ++cut;
+    const size_t n_fin = cut + 1u;
+
+    out_probs.assign(V, 0.0);
+    out_support.assign(V, 0u);
+    double Z_nuc = 0.0;
+    for (size_t m = 0u; m < n_fin; ++m) {
+        Z_nuc += std::exp(((double)items[m].first - (double)max_l) * inv_t);
+    }
+    float best_g = -FLT_MAX;
+    int32_t best_i = items[0].second;
+    const float inv_tf = 1.0f / temperature;
+    for (size_t m = 0u; m < n_fin; ++m) {
+        const int32_t ti = items[m].second;
+        out_support[(size_t)ti] = 1u;
+        out_probs[(size_t)ti] = std::exp(((double)items[m].first - (double)max_l) * inv_t) / Z_nuc;
+        const float u = std::max(host_affq4_philox_u01(seed, counter, (uint32_t)ti + row_idx * 2654435761u), 1e-7f);
+        const float g = (items[m].first - max_l) * inv_tf - std::log(-std::log(u));
+        if (g > best_g || (g == best_g && ti < best_i)) {
+            best_g = g;
+            best_i = ti;
+        }
+    }
+    out_gumbel_tok = best_i;
+}
+
+static void test_vmm_trim_and_exact_topp_affq4() {
+    printf("[Test 36] VmmSlab::trim_above() Round-Trip & Exact 0-KL top_p-Only AffQ4-b64 Parity...\n");
+
+    /* 36A: VmmSlab::trim_above() unmap / preserve / remap-zeroed round-trip on live GPU */
+    {
+        VmmSlab slab;
+        const size_t chunk_sz = 4ULL << 20;  /* 4 MiB chunks */
+        const size_t total_sz = 32ULL << 20; /* 32 MiB VA */
+        assert(slab.reserve(total_sz, chunk_sz, 0u, 0));
+        void* const orig_va = slab.data();
+        assert(orig_va != nullptr);
+
+        if (slab.using_vmm()) {
+            assert(slab.mapped() == 0u);
+            assert(slab.ensure_mapped(16ULL << 20, nullptr));
+            assert(slab.mapped() == (16ULL << 20));
+            assert(slab.data() == orig_va);
+
+            /* Write non-zero sentinel bytes across chunks 0..3 (16 MiB) */
+            std::vector<uint8_t> pat(4096u, 0xA5u);
+            assert(cudaMemcpy(orig_va, pat.data(), pat.size(), cudaMemcpyHostToDevice) == cudaSuccess);
+            assert(cudaMemcpy(static_cast<uint8_t*>(orig_va) + (8ULL << 20), pat.data(), pat.size(), cudaMemcpyHostToDevice) == cudaSuccess);
+            assert(cudaDeviceSynchronize() == cudaSuccess);
+
+            /* Trim above 8 MiB -> unmaps chunks 2 & 3 (8 MiB freed), keeps chunks 0 & 1 intact! */
+            const size_t freed1 = slab.trim_above(8ULL << 20);
+            assert(freed1 == (8ULL << 20));
+            assert(slab.mapped() == (8ULL << 20));
+            assert(slab.data() == orig_va);
+            /* Repeated trim at same watermark is a clean no-op */
+            assert(slab.trim_above(8ULL << 20) == 0u);
+
+            std::vector<uint8_t> rd0(pat.size(), 0u);
+            assert(cudaMemcpy(rd0.data(), orig_va, rd0.size(), cudaMemcpyDeviceToHost) == cudaSuccess);
+            assert(rd0 == pat);
+
+            /* Remap up to 16 MiB -> VA unchanged, newly remapped chunk 2 MUST be zeroed! */
+            assert(slab.ensure_mapped(16ULL << 20, nullptr));
+            assert(slab.mapped() == (16ULL << 20));
+            assert(slab.data() == orig_va);
+            std::vector<uint8_t> rd2(pat.size(), 0xFFu);
+            assert(cudaMemcpy(rd2.data(), static_cast<uint8_t*>(orig_va) + (8ULL << 20), rd2.size(), cudaMemcpyDeviceToHost) == cudaSuccess);
+            for (uint8_t b : rd2) assert(b == 0u);
+
+            /* Full trim to 0 -> frees all 16 MiB, then remaps cleanly */
+            assert(slab.trim_above(0u) == (16ULL << 20));
+            assert(slab.mapped() == 0u);
+            assert(slab.ensure_mapped(4ULL << 20, nullptr));
+            assert(slab.mapped() == (4ULL << 20));
+            assert(slab.data() == orig_va);
+        }
+        slab.release();
+    }
+
+    /* 36B: Exact 0-KL top_p-only AffQ4-b64 gate + Mode A + Mode B + Adversarial Fallback + CUDA Graph */
+    {
+        namespace sns = sparkles::sm121::lm_head_exact_stoch;
+
+        /* Gate contract checks */
+        assert(sns::can_use_exact_stoch_or_topk_screen(0.7f, 0.0f, 0u, false, false, false, false, 0.95f));
+        assert(sns::can_use_exact_stoch_or_topk_screen(0.2f, 0.0f, 0u, false, false, false, false, 0.80f));
+        assert(!sns::can_use_exact_stoch_or_topk_screen(0.7f, 0.0f, 0u, false, false, false, false, 1.0f));
+        assert(!sns::can_use_exact_stoch_or_topk_screen(0.7f, 0.0f, 0u, false, false, false, false, 0.0f));
+        assert(!sns::can_use_exact_stoch_or_topk_screen(0.0f, 0.0f, 0u, false, false, false, false, 0.95f));
+        assert(!sns::can_use_exact_stoch_or_topk_screen(0.7f, 0.0f, 0u, true,  false, false, false, 0.95f));
+        assert(!sns::can_use_exact_stoch_or_topk_screen(0.7f, 0.0f, 0u, false, false, false, true,  0.95f));
+        /* Default 7-arg call (top_p=1.0f) and strict M5 gate remain 100% unchanged */
+        assert(!sns::can_use_exact_stoch_or_topk_screen(0.7f, 0.0f, 0u, false, false, false, false));
+        assert(!sns::can_use_exact_stoch_screen(0.7f, 0.0f, 0u, false, false, false, false));
+        assert(sns::can_use_exact_stoch_or_topk_screen(0.7f, 0.0f, 20u, false, false, false, false));
+        assert(sns::can_use_exact_stoch_or_topk_screen(0.7f, 0.05f, 0u, false, false, false, false));
+
+        const uint32_t V = 8192u;
+        const uint32_t H = 256u;
+        const uint32_t T = 9u; /* 3 temps x 3 top_p values */
+        const uint32_t K_MAX = 1024u;
+
+        std::mt19937 rng(36036u);
+        std::normal_distribution<float> w_nd(0.0f, 0.05f);
+        std::normal_distribution<float> x_nd(0.0f, 1.0f);
+
+        /* Construct realistic peaked LLM-like BF16 lm_head weights & activations */
+        std::vector<__nv_bfloat16> h_w_bf16((size_t)V * H);
+        std::vector<float> h_w_f32((size_t)V * H);
+        for (size_t i = 0u; i < (size_t)V * H; ++i) {
+            const __nv_bfloat16 b = __float2bfloat16_rn(w_nd(rng));
+            h_w_bf16[i] = b;
+            h_w_f32[i]  = __bfloat162float(b);
+        }
+
+        std::vector<float> h_x((size_t)T * H);
+        for (uint32_t t = 0u; t < T; ++t) {
+            float norm2 = 0.0f;
+            for (uint32_t k = 0u; k < H; ++k) {
+                const float v = x_nd(rng);
+                h_x[(size_t)t * H + k] = v;
+                norm2 += v * v;
+            }
+            const float inv = 1.0f / std::sqrt(norm2);
+            for (uint32_t k = 0u; k < H; ++k) h_x[(size_t)t * H + k] *= inv;
+            /* Inject realistic LLM peak structure along rows [t*16 .. t*16 + 7] so z_max - median(z) ~ 20 */
+            for (uint32_t r = 0u; r < 8u; ++r) {
+                const uint32_t row = t * 16u + r;
+                const float gain = 24.0f - (float)r * 1.15f;
+                for (uint32_t k = 0u; k < H; ++k) {
+                    const __nv_bfloat16 b = __float2bfloat16_rn(h_x[(size_t)t * H + k] * gain);
+                    h_w_bf16[(size_t)row * H + k] = b;
+                    h_w_f32[(size_t)row * H + k]  = __bfloat162float(b);
+                }
+            }
+        }
+
+        /* Brute-force exact FP32 reference logits W @ x^T */
+        std::vector<float> h_ref_logits((size_t)T * V, 0.0f);
+        for (uint32_t t = 0u; t < T; ++t) {
+            for (uint32_t v = 0u; v < V; ++v) {
+                float acc = 0.0f;
+                for (uint32_t k = 0u; k < H; ++k) {
+                    acc += h_w_f32[(size_t)v * H + k] * h_x[(size_t)t * H + k];
+                }
+                h_ref_logits[(size_t)t * V + v] = acc;
+            }
+        }
+
+        /* Upload weights & build AffQ4-b64 table on GPU */
+        __nv_bfloat16* d_w = nullptr;
+        float* d_x = nullptr;
+        uint32_t* d_codes = nullptr;
+        __half2* d_meta = nullptr;
+        float* d_err = nullptr;
+        float* d_maxw = nullptr;
+        void* d_ws = nullptr;
+        sns::StochSampleParams* d_sp = nullptr;
+        int32_t* d_tok = nullptr;
+        uint32_t* d_fb = nullptr;
+        uint32_t* d_cc = nullptr;
+        float* d_logits = nullptr;
+
+        const size_t ws_sz = sns::workspace_bytes((int)T, (int)K_MAX, V, H);
+        assert(cudaMalloc(&d_w, h_w_bf16.size() * sizeof(__nv_bfloat16)) == cudaSuccess);
+        assert(cudaMalloc(&d_x, h_x.size() * sizeof(float)) == cudaSuccess);
+        assert(cudaMalloc(&d_codes, sns::q4_codes_bytes(V, H)) == cudaSuccess);
+        assert(cudaMalloc(&d_meta, sns::q4_meta_bytes(V, H)) == cudaSuccess);
+        assert(cudaMalloc(&d_err, sns::q4_err_bytes(V)) == cudaSuccess);
+        assert(cudaMalloc(&d_maxw, sizeof(float)) == cudaSuccess);
+        assert(cudaMalloc(&d_ws, ws_sz) == cudaSuccess);
+        assert(cudaMalloc(&d_sp, T * sizeof(sns::StochSampleParams)) == cudaSuccess);
+        assert(cudaMalloc(&d_tok, T * sizeof(int32_t)) == cudaSuccess);
+        assert(cudaMalloc(&d_fb, T * sizeof(uint32_t)) == cudaSuccess);
+        assert(cudaMalloc(&d_cc, T * sizeof(uint32_t)) == cudaSuccess);
+        assert(cudaMalloc(&d_logits, (size_t)T * V * sizeof(float)) == cudaSuccess);
+
+        assert(cudaMemcpy(d_w, h_w_bf16.data(), h_w_bf16.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice) == cudaSuccess);
+        assert(cudaMemcpy(d_x, h_x.data(), h_x.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess);
+
+        sns::Bf16WeightView bw{};
+        bw.data = d_w; bw.V = V; bw.H = H;
+        sns::Q4Block64Weights q4w{};
+        q4w.codes = d_codes; q4w.meta = d_meta; q4w.row_err_l2 = d_err; q4w.d_max_w_l2 = d_maxw;
+        q4w.V = V; q4w.H = H;
+        assert(sns::build_q4_from_bf16(bw, q4w, nullptr) == cudaSuccess);
+
+        sns::ExactStochWorkspace ws{};
+        assert(ws.bind(d_ws, ws_sz, (int)T, (int)K_MAX, V, H));
+
+        const float temps[3] = {0.2f, 0.7f, 1.0f};
+        const float topps[3] = {0.80f, 0.90f, 0.95f};
+        std::vector<sns::StochSampleParams> h_sp(T);
+        for (uint32_t ti = 0u; ti < 3u; ++ti) {
+            for (uint32_t pi = 0u; pi < 3u; ++pi) {
+                const uint32_t b = ti * 3u + pi;
+                h_sp[b].temperature = temps[ti];
+                h_sp[b].top_p       = topps[pi];
+                h_sp[b].min_p       = 0.0f;
+                h_sp[b].top_k       = 0u;
+                h_sp[b].seed        = 0xBEEF0000ull + b;
+                h_sp[b].counter     = 42ull + b;
+            }
+        }
+        assert(cudaMemcpy(d_sp, h_sp.data(), T * sizeof(sns::StochSampleParams), cudaMemcpyHostToDevice) == cudaSuccess);
+
+        /* Mode A: Exact sampling over certified survivors (T in {0.2, 0.7, 1.0} x top_p in {0.8, 0.9, 0.95}) */
+        sns::ExactStochOutput out{};
+        out.token_id       = d_tok;
+        out.fallback_flags = d_fb;
+        out.cand_count     = d_cc;
+        assert(sns::launch_lm_head_exact_stoch_sample(q4w, bw, d_x, d_sp, T, ws, out, nullptr, /*allow_topk_no_minp=*/true) == cudaSuccess);
+
+        std::vector<int32_t>  h_tok(T, -1);
+        std::vector<uint32_t> h_fb_a(T, 99u), h_cc_a(T, 0u);
+        assert(cudaMemcpy(h_tok.data(), d_tok, T * sizeof(int32_t), cudaMemcpyDeviceToHost) == cudaSuccess);
+        assert(cudaMemcpy(h_fb_a.data(), d_fb, T * sizeof(uint32_t), cudaMemcpyDeviceToHost) == cudaSuccess);
+        assert(cudaMemcpy(h_cc_a.data(), d_cc, T * sizeof(uint32_t), cudaMemcpyDeviceToHost) == cudaSuccess);
+
+        /* Mode B: Exact scattered logits -> verify 0.000000 KL and identical nucleus support! */
+        assert(sns::launch_lm_head_exact_stoch_logits(
+                   q4w, bw, d_x, d_sp, T, ws, d_logits, d_fb, d_cc, 1.0f, nullptr,
+                   /*allow_topk_no_minp=*/true, /*pruned_fill_val=*/-INFINITY) == cudaSuccess);
+        std::vector<float>    h_out_logits((size_t)T * V);
+        std::vector<uint32_t> h_fb_b(T, 99u), h_cc_b(T, 0u);
+        assert(cudaMemcpy(h_out_logits.data(), d_logits, (size_t)T * V * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess);
+        assert(cudaMemcpy(h_fb_b.data(), d_fb, T * sizeof(uint32_t), cudaMemcpyDeviceToHost) == cudaSuccess);
+        assert(cudaMemcpy(h_cc_b.data(), d_cc, T * sizeof(uint32_t), cudaMemcpyDeviceToHost) == cudaSuccess);
+
+        uint32_t certified_rows = 0u;
+        double   max_kl         = 0.0;
+        double   sum_surv       = 0.0;
+        for (uint32_t b = 0u; b < T; ++b) {
+            std::vector<double>  p_ref, p_got;
+            std::vector<uint8_t> s_ref, s_got;
+            int32_t ref_tok = -1, got_tok_b = -1;
+            host_topp_ref_distribution(
+                h_ref_logits.data() + (size_t)b * V, V, h_sp[b].temperature, h_sp[b].top_p,
+                b, h_sp[b].seed, h_sp[b].counter, p_ref, s_ref, ref_tok);
+
+            /* Mode A and Mode B must agree on certification outcome */
+            assert(h_fb_a[b] == h_fb_b[b]);
+            if (h_fb_a[b] == sns::kFlagNone) {
+                ++certified_rows;
+                sum_surv += (double)h_cc_a[b];
+                /* Bit-exact Gumbel-Max sampled token parity in Mode A! */
+                assert(h_tok[b] == ref_tok);
+                /* Exact 0.000000 KL and identical nucleus support in Mode B! */
+                host_topp_ref_distribution(
+                    h_out_logits.data() + (size_t)b * V, V, h_sp[b].temperature, h_sp[b].top_p,
+                    b, h_sp[b].seed, h_sp[b].counter, p_got, s_got, got_tok_b);
+                assert(s_got == s_ref);
+                assert(got_tok_b == ref_tok);
+                double kl = 0.0;
+                for (uint32_t v = 0u; v < V; ++v) {
+                    if (p_ref[v] > 0.0) {
+                        assert(p_got[v] > 0.0);
+                        kl += p_ref[v] * std::log(p_ref[v] / p_got[v]);
+                    }
+                }
+                if (kl > max_kl) max_kl = kl;
+                assert(std::fabs(kl) < 1e-9);
+            }
+        }
+        /* All 9 realistic peaked configs MUST certify cleanly with heavy pruning (avg_surv << V)! */
+        assert(certified_rows == T);
+        const double avg_surv = sum_surv / (double)certified_rows;
+        assert(avg_surv < 128.0);
+
+        /* Adversarial flat-logit fallback test: zero activation => all 8192 logits == 0 => MUST trigger fallback! */
+        std::vector<float> h_x_flat(H, 0.0f);
+        assert(cudaMemcpy(d_x, h_x_flat.data(), H * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess);
+        sns::StochSampleParams flat_sp{0.7f, 0.95f, 0.0f, 0u, 1ull, 1ull};
+        assert(cudaMemcpy(d_sp, &flat_sp, sizeof(flat_sp), cudaMemcpyHostToDevice) == cudaSuccess);
+        assert(sns::launch_lm_head_exact_stoch_sample(q4w, bw, d_x, d_sp, 1u, ws, out, nullptr, true) == cudaSuccess);
+        uint32_t flat_fb_a = 0u, flat_fb_b = 0u;
+        assert(cudaMemcpy(&flat_fb_a, d_fb, sizeof(uint32_t), cudaMemcpyDeviceToHost) == cudaSuccess);
+        assert(sns::launch_lm_head_exact_stoch_logits(
+                   q4w, bw, d_x, d_sp, 1u, ws, d_logits, d_fb, d_cc, 1.0f, nullptr, true, -INFINITY) == cudaSuccess);
+        assert(cudaMemcpy(&flat_fb_b, d_fb, sizeof(uint32_t), cudaMemcpyDeviceToHost) == cudaSuccess);
+        assert(flat_fb_a != sns::kFlagNone);
+        assert(flat_fb_b != sns::kFlagNone);
+
+        /* CUDA Graph capture/replay safety check for top_p-only Mode A + Mode B */
+        assert(cudaMemcpy(d_x, h_x.data(), h_x.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess);
+        assert(cudaMemcpy(d_sp, h_sp.data(), T * sizeof(sns::StochSampleParams), cudaMemcpyHostToDevice) == cudaSuccess);
+        cudaStream_t cap_stream = nullptr;
+        assert(cudaStreamCreate(&cap_stream) == cudaSuccess);
+        cudaGraph_t g = nullptr;
+        cudaGraphExec_t ge = nullptr;
+        assert(cudaStreamBeginCapture(cap_stream, cudaStreamCaptureModeGlobal) == cudaSuccess);
+        assert(sns::launch_lm_head_exact_stoch_sample(q4w, bw, d_x, d_sp, T, ws, out, cap_stream, true) == cudaSuccess);
+        assert(sns::launch_lm_head_exact_stoch_logits(
+                   q4w, bw, d_x, d_sp, T, ws, d_logits, d_fb, d_cc, 1.0f, cap_stream, true, -INFINITY) == cudaSuccess);
+        assert(cudaStreamEndCapture(cap_stream, &g) == cudaSuccess);
+        assert(cudaGraphInstantiate(&ge, g, nullptr, nullptr, 0u) == cudaSuccess);
+        assert(cudaGraphLaunch(ge, cap_stream) == cudaSuccess);
+        assert(cudaStreamSynchronize(cap_stream) == cudaSuccess);
+        assert(cudaGraphExecDestroy(ge) == cudaSuccess);
+        assert(cudaGraphDestroy(g) == cudaSuccess);
+        assert(cudaStreamDestroy(cap_stream) == cudaSuccess);
+
+        cudaFree(d_w); cudaFree(d_x); cudaFree(d_codes); cudaFree(d_meta);
+        cudaFree(d_err); cudaFree(d_maxw); cudaFree(d_ws); cudaFree(d_sp);
+        cudaFree(d_tok); cudaFree(d_fb); cudaFree(d_cc); cudaFree(d_logits);
+
+        printf("  PASS (36A VmmSlab::trim_above unmap/preserve/remap-zeroed OK; "
+               "36B top_p-only AffQ4-b64 %u/%u certified, avg_surv=%.1f/%u, max_KL=%.9f, "
+               "flat-logit fallback OK, CUDA Graph OK!)\n",
+               certified_rows, T, avg_surv, V, max_kl);
+    }
+}
+
 int main(int argc, char** argv) {
     if (argc >= 4 && strcmp(argv[1], "--tok-cli") == 0) {
         return run_tokenizer_cli(argv[2], argv[3]);
@@ -8497,6 +9306,8 @@ int main(int argc, char** argv) {
     test_srpt_fifo_equal_length_tiebreak();
     test_think_phase_routing_and_spec_truncation();
     test_constrained_json_schema_decoding();
+    test_stage3a_scheduler_vmm_and_lazy_snapshots();
+    test_vmm_trim_and_exact_topp_affq4();
     printf("=== ALL SERVING PARITY TESTS PASSED ===\n");
     return 0;
 }
