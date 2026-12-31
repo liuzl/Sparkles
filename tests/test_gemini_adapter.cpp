@@ -201,6 +201,24 @@ static void test_sse_stream_and_error_cases() {
         json_only, &jerr));
     assert(proto::parse_gemini_generate_request(json_only, "qwen4-35b-a3b", 8192, false, no_replay(), req, perr));
     assert(req.grammar != nullptr);
+
+    /* Explicit presencePenalty is preserved; omitted fields get Qwen4 recommended defaults. */
+    JsonValue pp_body;
+    assert(JsonParser::parse(
+        R"({"contents":[{"role":"user","parts":[{"text":"Hi"}]}],"generationConfig":{"temperature":0,"presencePenalty":0.5}})",
+        pp_body, &jerr));
+    assert(proto::parse_gemini_generate_request(pp_body, "qwen4-35b-a3b", 8192, false, no_replay(), req, perr));
+    assert(req.has_temperature && req.temperature == 0.0f);
+    assert(req.has_presence_penalty && req.presence_penalty == 0.5f);
+
+    SamplingParams sp_def{};
+    proto::SamplingPresenceFlags flags_def{};
+    proto::apply_qwen4_card_defaults(sp_def, flags_def, /*thinking_enabled=*/false);
+    assert(sp_def.temperature == 0.7f && sp_def.presence_penalty == 1.5f);
+    SamplingParams sp_think{};
+    proto::SamplingPresenceFlags flags_think{};
+    proto::apply_qwen4_card_defaults(sp_think, flags_think, /*thinking_enabled=*/true);
+    assert(sp_think.temperature == 1.0f && sp_think.top_p == 0.95f && sp_think.top_k == 20u);
 }
 
 int main() {
