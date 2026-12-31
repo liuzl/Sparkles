@@ -3131,6 +3131,52 @@ static inline bool parse_gemini_generate_request(const JsonValue& body,
     std::unordered_map<std::string, std::list<std::string>> pending_calls;
     uint32_t next_call_id = 1u;
 
+    auto parse_function_response = [&](const JsonValue& fr, ChatMessage& out_tm) -> bool {
+        if (!fr.is_object()) {
+            err = "'functionResponse' part must be an object";
+            return false;
+        }
+        const std::string fr_name = fr.str_or("name", "");
+        if (fr_name.empty()) {
+            err = "'functionResponse.name' must be a non-empty string";
+            return false;
+        }
+        std::string fr_id = fr.str_or("id", "");
+        if (fr_id.empty()) {
+            auto it = pending_calls.find(fr_name);
+            if (it != pending_calls.end() && !it->second.empty()) {
+                fr_id = std::move(it->second.front());
+                it->second.pop_front();
+            } else {
+                fr_id = "call_" + std::to_string(next_call_id++);
+            }
+        } else {
+            auto it = pending_calls.find(fr_name);
+            if (it != pending_calls.end()) {
+                for (auto lit = it->second.begin(); lit != it->second.end(); ++lit) {
+                    if (*lit == fr_id) {
+                        it->second.erase(lit);
+                        break;
+                    }
+                }
+            }
+        }
+        std::string fr_json = "{}";
+        if (const JsonValue* rv = fr.get("response")) {
+            fr_json = rv->is_string() ? rv->sval : rv->to_json(false);
+        }
+        total_text_bytes += fr_json.size();
+        if (total_text_bytes > max_prompt_bytes) {
+            err = "Prompt byte length exceeds context limit";
+            return false;
+        }
+        out_tm = ChatMessage{};
+        out_tm.role = "tool";
+        out_tm.tool_call_id = std::move(fr_id);
+        out_tm.content = std::move(fr_json);
+        return true;
+    };
+
     for (const auto& turn : cv->arr) {
         if (!turn.is_object()) {
             err = "Each entry in 'contents' must be an object";
@@ -3155,9 +3201,17 @@ static inline bool parse_gemini_generate_request(const JsonValue& body,
             std::string model_text;
             std::vector<ChatToolCall> chat_calls;
             std::vector<JsonValue> jinja_calls;
+            std::vector<ChatMessage> model_tool_msgs;
 
             for (const auto& p : parts->arr) {
                 if (!p.is_object()) continue;
+                /* Some clients (e.g. agy 1.6.x) send functionResponse under role="model". */
+                if (const JsonValue* fr = p.get("functionResponse")) {
+                    ChatMessage tm{};
+                    if (!parse_function_response(*fr, tm)) return false;
+                    model_tool_msgs.push_back(std::move(tm));
+                    continue;
+                }
                 /* Preserve model thinking parts (matching Anthropic /v1/messages) to prevent
                  * multi-turn tool-loop amnesia; opaque thoughtSignature remains ignored. */
                 const JsonValue* th = p.get("thought");
@@ -3230,6 +3284,10 @@ static inline bool parse_gemini_generate_request(const JsonValue& body,
                 out.jinja_msgs.arr.push_back(make_jinja_message(mm, &jinja_calls));
                 out.messages.push_back(std::move(mm));
             }
+            for (auto& tm : model_tool_msgs) {
+                out.jinja_msgs.arr.push_back(make_jinja_message(tm));
+                out.messages.push_back(std::move(tm));
+            }
         } else {
             /* user or legacy function: emit functionResponse tool messages FIRST, then user text/images. */
             std::vector<ChatMessage> tool_msgs;
@@ -3240,48 +3298,8 @@ static inline bool parse_gemini_generate_request(const JsonValue& body,
             for (const auto& p : parts->arr) {
                 if (!p.is_object()) continue;
                 if (const JsonValue* fr = p.get("functionResponse")) {
-                    if (!fr->is_object()) {
-                        err = "'functionResponse' part must be an object";
-                        return false;
-                    }
-                    const std::string fr_name = fr->str_or("name", "");
-                    if (fr_name.empty()) {
-                        err = "'functionResponse.name' must be a non-empty string";
-                        return false;
-                    }
-                    std::string fr_id = fr->str_or("id", "");
-                    if (fr_id.empty()) {
-                        auto it = pending_calls.find(fr_name);
-                        if (it != pending_calls.end() && !it->second.empty()) {
-                            fr_id = std::move(it->second.front());
-                            it->second.pop_front();
-                        } else {
-                            fr_id = "call_" + std::to_string(next_call_id++);
-                        }
-                    } else {
-                        auto it = pending_calls.find(fr_name);
-                        if (it != pending_calls.end()) {
-                            for (auto lit = it->second.begin(); lit != it->second.end(); ++lit) {
-                                if (*lit == fr_id) {
-                                    it->second.erase(lit);
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                    std::string fr_json = "{}";
-                    if (const JsonValue* rv = fr->get("response")) {
-                        fr_json = rv->is_string() ? rv->sval : rv->to_json(false);
-                    }
-                    total_text_bytes += fr_json.size();
-                    if (total_text_bytes > max_prompt_bytes) {
-                        err = "Prompt byte length exceeds context limit";
-                        return false;
-                    }
                     ChatMessage tm{};
-                    tm.role = "tool";
-                    tm.tool_call_id = std::move(fr_id);
-                    tm.content = std::move(fr_json);
+                    if (!parse_function_response(*fr, tm)) return false;
                     tool_msgs.push_back(std::move(tm));
                 } else if (const JsonValue* tv = p.get("text")) {
                     if (tv->is_string()) {
