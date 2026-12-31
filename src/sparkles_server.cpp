@@ -3508,6 +3508,15 @@ static void send_anthropic_error(int fd, int code, const char* status,
     send_json_response(fd, code, status, proto::format_anthropic_error_json(err_type, msg));
 }
 
+static proto::ToolReplayLookupFn make_tool_replay_lookup(const ToolReplayCache* cache) {
+    return [cache](const std::string& call_id, const std::string& name,
+                   const std::string& canon_args, size_t remaining,
+                   std::string& out_xml, bool& exceeded) -> bool {
+        if (!cache) return false;
+        return cache->lookup_bounded(call_id, name, canon_args, remaining, out_xml, exceeded);
+    };
+}
+
 static void send_gemini_error(int fd, int code, const char* status_text,
                               const std::string& msg,
                               const std::string& g_status = "INVALID_ARGUMENT") {
@@ -3807,15 +3816,6 @@ static void handle_gemini_generate_content(int fd, const HttpRequest& req, const
         full_reasoning, full_content, decoder.completed_tool_calls(),
         finish_reason, hit_stop_seq, prompt_toks, comp_toks, cached_toks, reasoning_toks);
     send_json_response(fd, 200, "OK", resp_json);
-}
-
-static proto::ToolReplayLookupFn make_tool_replay_lookup(const ToolReplayCache* cache) {
-    return [cache](const std::string& call_id, const std::string& name,
-                   const std::string& canon_args, size_t remaining,
-                   std::string& out_xml, bool& exceeded) -> bool {
-        if (!cache) return false;
-        return cache->lookup_bounded(call_id, name, canon_args, remaining, out_xml, exceeded);
-    };
 }
 
 /* POST /v1/messages/count_tokens — Anthropic token counting (used by Claude Code for /context and
