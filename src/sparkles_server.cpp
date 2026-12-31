@@ -3662,7 +3662,9 @@ static void handle_gemini_generate_content(int fd, const HttpRequest& req, const
     spec.sampling               = sp;
     spec.start_in_think         = rendered.thinking_prefilled_open;
     if (greq.grammar) {
-        spec.grammar = std::move(greq.grammar);
+        spec.grammar                    = std::move(greq.grammar);
+        spec.vocab_trie                 = VocabTrieIndex::get_or_build(*ctx.tokenizer);
+        spec.allow_think_before_grammar = rendered.thinking_prefilled_open;
     }
 
     const SparklesTokenizer* tok = ctx.tokenizer;

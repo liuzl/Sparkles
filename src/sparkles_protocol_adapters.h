@@ -2896,6 +2896,7 @@ static inline bool parse_gemini_tools(const JsonValue& body,
     }
     out.parse_tool_calls = !out.normalized_tools.empty();
     out.policy.mode = out.parse_tool_calls ? ToolChoiceMode::AUTO : ToolChoiceMode::NONE;
+    out.topts.tools_json = out.tools_json;
 
     /* Optional toolConfig.functionCallingConfig.mode */
     if (const JsonValue* tc = body.get("toolConfig")) {
