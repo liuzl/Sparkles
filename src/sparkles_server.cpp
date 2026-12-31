@@ -3611,8 +3611,9 @@ static void handle_gemini_generate_content(int fd, const HttpRequest& req, const
         sp.top_p = greq.top_p;
         sp_flags.has_top_p = true;
     }
-    if (ctx.backend) {
-        proto::apply_backend_sampling_defaults(sp, sp_flags, ctx.backend->caps().default_min_p);
+    if (greq.has_presence_penalty) {
+        sp.presence_penalty = greq.presence_penalty;
+        sp_flags.has_presence_penalty = true;
     }
 
     ParsedTools ptools{};
@@ -3639,6 +3640,12 @@ static void handle_gemini_generate_content(int fd, const HttpRequest& req, const
     if (rendered.token_ids.empty()) {
         send_gemini_error(fd, 400, "Bad Request", "Empty tokenized prompt");
         return;
+    }
+
+    if (!ctx.backend || ctx.backend->caps().model_arch == "qwen4") {
+        proto::apply_qwen4_card_defaults(sp, sp_flags, rendered.thinking_prefilled_open);
+    } else {
+        proto::apply_backend_sampling_defaults(sp, sp_flags, ctx.backend->caps().default_min_p);
     }
 
     RequestSpec spec{};

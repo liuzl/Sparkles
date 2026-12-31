@@ -2810,6 +2810,8 @@ struct GeminiParsedRequest {
     float                                    temperature = 0.0f;
     bool                                     has_top_p = false;
     float                                    top_p = 1.0f;
+    bool                                     has_presence_penalty = false;
+    float                                    presence_penalty = 0.0f;
     bool                                     has_images = false;
     std::shared_ptr<const JsonSchemaGrammar> grammar;
 };
@@ -3025,6 +3027,17 @@ static inline bool parse_gemini_generate_request(const JsonValue& body,
                     }
                     out.has_top_p = true;
                     out.top_p = (float)dv;
+                }
+            }
+            if (const JsonValue* pp_v = gc->get("presencePenalty")) {
+                if (!pp_v->is_null()) {
+                    double dv = 0.0;
+                    if (!pp_v->try_double(dv) || !std::isfinite(dv) || dv < -2.0 || dv > 2.0) {
+                        err = "'generationConfig.presencePenalty' must be in [-2, 2]";
+                        return false;
+                    }
+                    out.has_presence_penalty = true;
+                    out.presence_penalty = (float)dv;
                 }
             }
             if (const JsonValue* ss_v = gc->get("stopSequences")) {
