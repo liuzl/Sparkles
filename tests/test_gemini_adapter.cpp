@@ -103,7 +103,8 @@ static void test_fifo_missing_id_and_mixed_turn_order() {
     assert(req.messages.size() == 5u);
     assert(req.messages[0].role == "user");
     assert(req.messages[1].role == "assistant");
-    assert(req.messages[1].content.empty()); /* thought part skipped */
+    assert(req.messages[1].content.empty());
+    assert(req.messages[1].has_reasoning && req.messages[1].reasoning_content == "Internal thought");
     assert(req.messages[1].tool_calls.size() == 2u);
     const std::string id1 = req.messages[1].tool_calls[0].id;
     const std::string id2 = req.messages[1].tool_calls[1].id;
