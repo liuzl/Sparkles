@@ -132,6 +132,21 @@ static void test_missing_role_and_legacy_function_role() {
     assert(req.messages.size() == 3u);
     assert(req.messages[0].role == "user");
     assert(req.messages[2].role == "tool");
+
+    /* agy 1.6.x sends functionResponse inside role="model" turns. */
+    JsonValue model_fr;
+    assert(JsonParser::parse(R"({
+      "contents": [
+        {"role": "user", "parts": [{"text": "Run check"}]},
+        {"role": "model", "parts": [{"functionCall": {"id": "call_7", "name": "run_command", "args": {"CommandLine": "echo OK"}}}]},
+        {"role": "model", "parts": [{"functionResponse": {"id": "call_7", "name": "run_command", "response": {"output": "OK"}}}]}
+      ]
+    })", model_fr, &jerr));
+    assert(proto::parse_gemini_generate_request(model_fr, "qwen4-35b-a3b", 8192, false, no_replay(), req, perr));
+    assert(req.messages.size() == 3u);
+    assert(req.messages[2].role == "tool");
+    assert(req.messages[2].tool_call_id == "call_7");
+    assert(req.messages[2].content.find("OK") != std::string::npos);
 }
 
 static void test_thinking_config_and_usage_no_double_count() {
