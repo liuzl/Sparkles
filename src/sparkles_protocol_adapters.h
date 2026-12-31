@@ -3075,8 +3075,9 @@ static inline bool parse_gemini_generate_request(const JsonValue& body,
                 }
             }
             const std::string mime = gc->str_or("responseMimeType", "");
-            if (const JsonValue* rs_v = gc->get("responseSchema")) {
-                if (!rs_v->is_null() && mime == "application/json") {
+            if (mime == "application/json") {
+                const JsonValue* rs_v = gc->get("responseSchema");
+                if (rs_v && !rs_v->is_null()) {
                     if (!rs_v->is_object()) {
                         err = "'generationConfig.responseSchema' must be an object";
                         return false;
@@ -3088,6 +3089,15 @@ static inline bool parse_gemini_generate_request(const JsonValue& body,
                     fmt_obj.set("type", make_jstr("json_schema"));
                     fmt_obj.set("name", make_jstr("gemini_response"));
                     fmt_obj.set("schema", std::move(norm_rs));
+                    if (!parse_and_compile_response_format(
+                            &fmt_obj, /*flat_responses_api=*/true,
+                            out.grammar, out.topts.response_format_json_schema, err)) {
+                        return false;
+                    }
+                } else {
+                    JsonValue fmt_obj;
+                    fmt_obj.type = JsonValue::OBJECT;
+                    fmt_obj.set("type", make_jstr("json_object"));
                     if (!parse_and_compile_response_format(
                             &fmt_obj, /*flat_responses_api=*/true,
                             out.grammar, out.topts.response_format_json_schema, err)) {

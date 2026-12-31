@@ -194,6 +194,13 @@ static void test_sse_stream_and_error_cases() {
         bad_mime, &jerr));
     assert(!proto::parse_gemini_generate_request(bad_mime, "qwen4-35b-a3b", 8192, false, no_replay(), req, perr));
     assert(perr.find("Unsupported inlineData mimeType") != std::string::npos);
+
+    JsonValue json_only;
+    assert(JsonParser::parse(
+        R"({"contents":[{"role":"user","parts":[{"text":"Return JSON"}]}],"generationConfig":{"responseMimeType":"application/json"}})",
+        json_only, &jerr));
+    assert(proto::parse_gemini_generate_request(json_only, "qwen4-35b-a3b", 8192, false, no_replay(), req, perr));
+    assert(req.grammar != nullptr);
 }
 
 int main() {

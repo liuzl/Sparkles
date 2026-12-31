@@ -3753,8 +3753,8 @@ static void handle_gemini_generate_content(int fd, const HttpRequest& req, const
         cached_toks = ev.cached_tokens;
         if (ev.is_token) {
             comp_toks = ev.completion_tokens;
+            reasoning_toks = std::min(ev.reasoning_tokens, comp_toks);
             auto d = decoder.push_token(ev.token_id);
-            if (!d.reasoning.empty()) reasoning_toks += 1u;
             if (decoder.has_tool_error()) {
                 had_error = true;
                 finish_reason = "tool_error";
@@ -3773,6 +3773,7 @@ static void handle_gemini_generate_content(int fd, const HttpRequest& req, const
         }
         if (ev.finished) {
             comp_toks = ev.completion_tokens;
+            reasoning_toks = std::min(ev.reasoning_tokens, comp_toks);
             had_error = ev.error;
             if (!ev.error_message.empty()) err_msg = ev.error_message;
             finish_reason = ev.finish_reason.empty() ? "stop" : ev.finish_reason;
