@@ -3150,15 +3150,31 @@ static inline bool parse_gemini_generate_request(const JsonValue& body,
         }
 
         if (role == "model") {
+            std::string model_reasoning;
+            bool has_model_reasoning = false;
             std::string model_text;
             std::vector<ChatToolCall> chat_calls;
             std::vector<JsonValue> jinja_calls;
 
             for (const auto& p : parts->arr) {
                 if (!p.is_object()) continue;
-                /* Silently skip model thinking parts and opaque thoughtSignature fields. */
+                /* Preserve model thinking parts (matching Anthropic /v1/messages) to prevent
+                 * multi-turn tool-loop amnesia; opaque thoughtSignature remains ignored. */
                 const JsonValue* th = p.get("thought");
-                if (th && th->is_bool() && th->bval) continue;
+                if (th && th->is_bool() && th->bval) {
+                    if (const JsonValue* tv = p.get("text")) {
+                        if (tv->is_string()) {
+                            total_text_bytes += tv->sval.size();
+                            if (total_text_bytes > max_prompt_bytes) {
+                                err = "Prompt byte length exceeds context limit";
+                                return false;
+                            }
+                            model_reasoning += tv->sval;
+                            has_model_reasoning = true;
+                        }
+                    }
+                    continue;
+                }
 
                 if (const JsonValue* tv = p.get("text")) {
                     if (tv->is_string()) {
@@ -3202,10 +3218,14 @@ static inline bool parse_gemini_generate_request(const JsonValue& body,
                 }
             }
 
-            if (!model_text.empty() || !chat_calls.empty()) {
+            if (!model_text.empty() || !chat_calls.empty() || has_model_reasoning) {
                 ChatMessage mm{};
                 mm.role = "assistant";
                 mm.content = std::move(model_text);
+                if (has_model_reasoning) {
+                    mm.has_reasoning = true;
+                    mm.reasoning_content = std::move(model_reasoning);
+                }
                 mm.tool_calls = std::move(chat_calls);
                 out.jinja_msgs.arr.push_back(make_jinja_message(mm, &jinja_calls));
                 out.messages.push_back(std::move(mm));
