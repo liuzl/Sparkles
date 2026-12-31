@@ -435,7 +435,8 @@ enum class SseProtocol : uint8_t {
     OPENAI_CHAT = 0,
     OPENAI_COMPLETIONS,
     ANTHROPIC_MESSAGES,
-    OPENAI_RESPONSES
+    OPENAI_RESPONSES,
+    GEMINI_GENERATE
 };
 
 struct SseConnection {
@@ -453,6 +454,7 @@ struct SseConnection {
     std::string                        chunk_prefix;
     proto::AnthropicSseState           anthropic{};
     proto::ResponsesSseState           responses{};
+    proto::GeminiSseState              gemini{};
     uint32_t                           prompt_toks    = 0u;
     uint32_t                           cached_toks    = 0u;
     uint32_t                           comp_toks      = 0u;
@@ -593,6 +595,9 @@ private:
             case SseProtocol::OPENAI_RESPONSES:
                 c.responses.emit_delta(c.out_buf, d);
                 break;
+            case SseProtocol::GEMINI_GENERATE:
+                c.gemini.emit_delta(c.out_buf, d);
+                break;
         }
     }
 
@@ -638,6 +643,11 @@ private:
                     c.had_error, c.err_msg, c.prompt_toks, c.comp_toks, c.cached_toks);
             } else if (c.proto == SseProtocol::OPENAI_RESPONSES) {
                 c.responses.emit_finalize(
+                    c.out_buf, c.decoder->completed_tool_calls(), c.finish_reason,
+                    c.had_error, c.err_msg, c.prompt_toks, c.comp_toks, c.cached_toks,
+                    c.reasoning_toks);
+            } else if (c.proto == SseProtocol::GEMINI_GENERATE) {
+                c.gemini.emit_finalize(
                     c.out_buf, c.decoder->completed_tool_calls(), c.finish_reason,
                     c.had_error, c.err_msg, c.prompt_toks, c.comp_toks, c.cached_toks,
                     c.reasoning_toks);
@@ -994,6 +1004,7 @@ struct HttpRequest {
     joint::Clock::time_point started=joint::Clock::now();
     std::string method;
     std::string path;
+    std::string query;
     std::string body;
 };
 
@@ -1106,7 +1117,10 @@ static HttpReadStatus read_http_request(int fd, HttpRequest& req) {
             return HttpReadStatus::BAD_REQUEST;
         }
         size_t q = req.path.find('?');
-        if (q != std::string::npos) req.path.resize(q);
+        if (q != std::string::npos) {
+            req.query = req.path.substr(q + 1u);
+            req.path.resize(q);
+        }
     }
 
     const size_t body_limit = req.path == "/v1/systemone" ? joint::body_limit : MAX_BODY_BYTES;
@@ -3494,6 +3508,307 @@ static void send_anthropic_error(int fd, int code, const char* status,
     send_json_response(fd, code, status, proto::format_anthropic_error_json(err_type, msg));
 }
 
+static void send_gemini_error(int fd, int code, const char* status_text,
+                              const std::string& msg,
+                              const std::string& g_status = "INVALID_ARGUMENT") {
+    send_json_response(fd, code, status_text, proto::format_gemini_error_json(code, g_status, msg));
+}
+
+static void handle_gemini_count_tokens(int fd, const HttpRequest& req, const ServerContext& ctx) {
+    if (proto::gemini_has_forbidden_query_key(req.query)) {
+        send_gemini_error(fd, 400, "Bad Request",
+                          "API keys in query parameters are rejected; use X-Goog-Api-Key header",
+                          "INVALID_ARGUMENT");
+        return;
+    }
+    JsonValue body;
+    std::string jerr;
+    if (!JsonParser::parse(req.body, body, &jerr) || !body.is_object()) {
+        send_gemini_error(fd, 400, "Bad Request", "Invalid JSON body: " + jerr);
+        return;
+    }
+    const uint32_t max_ctx = ctx.backend->caps().max_ctx;
+    proto::GeminiParsedRequest greq{};
+    std::string perr;
+    if (!proto::parse_gemini_generate_request(
+            body, ctx.model_name, max_ctx, /*stream=*/false,
+            make_tool_replay_lookup(ctx.tool_cache), greq, perr, ctx.backend)) {
+        send_gemini_error(fd, 400, "Bad Request", perr);
+        return;
+    }
+    ParsedTools ptools{};
+    ptools.normalized_tools = std::move(greq.normalized_tools);
+    ptools.tools_json       = std::move(greq.tools_json);
+    ptools.param_types      = std::move(greq.param_types);
+    ptools.policy           = std::move(greq.policy);
+    ptools.parse_tool_calls = greq.parse_tool_calls;
+
+    RenderedChat rendered{};
+    if (ctx.use_jinja && ctx.jinja_tpl && !greq.has_images) {
+        std::string rerr;
+        if (!render_via_jinja(ctx, greq.jinja_msgs, ptools, greq.topts, nullptr, 0u, rendered, rerr)) {
+            send_gemini_error(fd, 400, "Bad Request", "Chat template error: " + rerr);
+            return;
+        }
+    } else {
+        rendered = ctx.tokenizer->apply_chat_template(greq.messages, greq.topts, 0u);
+    }
+    if (rendered.truncated_by_limit) {
+        send_gemini_error(fd, 400, "Bad Request", "Prompt exceeds token counting limit");
+        return;
+    }
+    send_json_response(fd, 200, "OK", "{\"totalTokens\":" + std::to_string(rendered.token_ids.size()) + "}");
+}
+
+static void handle_gemini_generate_content(int fd, const HttpRequest& req, const ServerContext& ctx,
+                                           bool stream, const ReleaseFdFn& release_fd,
+                                           bool& fd_transferred) {
+    if (proto::gemini_has_forbidden_query_key(req.query)) {
+        send_gemini_error(fd, 400, "Bad Request",
+                          "API keys in query parameters are rejected; use X-Goog-Api-Key header",
+                          "INVALID_ARGUMENT");
+        return;
+    }
+    JsonValue body;
+    std::string jerr;
+    if (!JsonParser::parse(req.body, body, &jerr) || !body.is_object()) {
+        send_gemini_error(fd, 400, "Bad Request", "Invalid JSON body: " + jerr);
+        return;
+    }
+
+    const uint32_t max_ctx = ctx.backend->caps().max_ctx;
+    proto::GeminiParsedRequest greq{};
+    std::string perr;
+    if (!proto::parse_gemini_generate_request(
+            body, ctx.model_name, max_ctx, stream,
+            make_tool_replay_lookup(ctx.tool_cache), greq, perr, ctx.backend)) {
+        send_gemini_error(fd, 400, "Bad Request", perr);
+        return;
+    }
+    if (greq.grammar && !ctx.backend->caps().has_vocab_mask) {
+        send_gemini_error(fd, 400, "Bad Request",
+                          "Structured outputs ('responseSchema') are not supported by backend '" +
+                          ctx.backend->caps().model_arch + "'");
+        return;
+    }
+
+    SamplingParams sp{};
+    proto::SamplingPresenceFlags sp_flags{};
+    if (greq.has_temperature) {
+        sp.temperature = greq.temperature;
+        sp_flags.has_temperature = true;
+    }
+    if (greq.has_top_p) {
+        sp.top_p = greq.top_p;
+        sp_flags.has_top_p = true;
+    }
+    if (ctx.backend) {
+        proto::apply_backend_sampling_defaults(sp, sp_flags, ctx.backend->caps().default_min_p);
+    }
+
+    ParsedTools ptools{};
+    ptools.normalized_tools = std::move(greq.normalized_tools);
+    ptools.tools_json       = std::move(greq.tools_json);
+    ptools.param_types      = std::move(greq.param_types);
+    ptools.policy           = std::move(greq.policy);
+    ptools.parse_tool_calls = greq.parse_tool_calls;
+
+    RenderedChat rendered{};
+    if (ctx.use_jinja && ctx.jinja_tpl && !greq.has_images) {
+        std::string rerr;
+        if (!render_via_jinja(ctx, greq.jinja_msgs, ptools, greq.topts, nullptr, max_ctx, rendered, rerr)) {
+            send_gemini_error(fd, 400, "Bad Request", "Chat template error: " + rerr);
+            return;
+        }
+    } else {
+        rendered = ctx.tokenizer->apply_chat_template(greq.messages, greq.topts, (size_t)max_ctx - 1u);
+    }
+    if (rendered.truncated_by_limit || rendered.token_ids.size() >= max_ctx) {
+        send_gemini_error(fd, 400, "Bad Request", "Prompt exceeds max_ctx");
+        return;
+    }
+    if (rendered.token_ids.empty()) {
+        send_gemini_error(fd, 400, "Bad Request", "Empty tokenized prompt");
+        return;
+    }
+
+    RequestSpec spec{};
+    spec.prompt_tokens     = rendered.token_ids;
+    spec.rendered_bytes    = rendered.rendered_bytes;
+    spec.visible_bytes     = rendered.visible_bytes;
+    spec.turn_checkpoints  = rendered.turn_token_offsets;
+    spec.turn_byte_offsets = rendered.turn_byte_offsets;
+    spec.turn_vis_offsets  = rendered.turn_vis_offsets;
+    spec.rendered_boundaries.reserve(rendered.rendered_boundaries.size());
+    for (const auto& b : rendered.rendered_boundaries) {
+        spec.rendered_boundaries.push_back(KeyBoundary{b.key_byte_offset, b.token_offset});
+    }
+    spec.visible_boundaries.reserve(rendered.visible_boundaries.size());
+    for (const auto& b : rendered.visible_boundaries) {
+        spec.visible_boundaries.push_back(KeyBoundary{b.key_byte_offset, b.token_offset});
+    }
+    spec.images                 = std::move(rendered.images);
+    spec.max_tokens             = greq.max_tokens;
+    spec.thinking_budget_tokens = greq.thinking_budget_tokens;
+    spec.sampling               = sp;
+    spec.start_in_think         = rendered.thinking_prefilled_open;
+    if (greq.grammar) {
+        spec.grammar = std::move(greq.grammar);
+    }
+
+    const SparklesTokenizer* tok = ctx.tokenizer;
+    const std::string vis_pre_gen = rendered.visible_prefix_before_gen;
+    const bool think_open = rendered.thinking_prefilled_open;
+    spec.build_visible_completion = [tok, vis_pre_gen, think_open](
+        const std::vector<int32_t>& gen_toks, bool) -> std::string {
+        return tok->build_completed_turn_visible_key(vis_pre_gen, gen_toks, think_open);
+    };
+    if (stream && ctx.sse_worker) {
+        spec.wakeup = ctx.sse_worker->wakeup();
+    }
+
+    auto handle = ctx.scheduler->submit(std::move(spec));
+    if (handle->rejected.load(std::memory_order_acquire)) {
+        TokenEvent imm{};
+        std::string msg = "Server unavailable";
+        if (handle->pop_event(imm) && !imm.error_message.empty()) msg = imm.error_message;
+        send_gemini_error(fd, 503, "Service Unavailable", msg, "UNAVAILABLE");
+        return;
+    }
+
+    const uint64_t req_seq = g_cmpl_counter.fetch_add(1ull);
+    const ToolChoiceMode req_tool_mode = ptools.policy.mode;
+
+    StreamDecoderOptions dopts{};
+    dopts.start_in_think       = rendered.thinking_prefilled_open;
+    dopts.stop_seqs            = std::move(greq.stop_seqs);
+    dopts.skip_special_in_text = true;
+    dopts.split_think          = true;
+    dopts.parse_tool_calls     = ptools.parse_tool_calls;
+    dopts.tool_param_types     = std::move(ptools.param_types);
+    dopts.call_id_seed         = req_seq;
+    dopts.tool_policy          = std::move(ptools.policy);
+
+    if (stream && ctx.sse_worker) {
+        auto conn = std::make_unique<SseConnection>();
+        conn->fd            = fd;
+        conn->proto         = SseProtocol::GEMINI_GENERATE;
+        conn->handle        = std::move(handle);
+        conn->decoder       = tok->create_stream_decoder(dopts);
+        conn->tool_cache    = ctx.tool_cache;
+        conn->req_tool_mode = req_tool_mode;
+        conn->prompt_toks   = (uint32_t)rendered.token_ids.size();
+
+        conn->out_buf.reserve(4096u);
+        conn->out_buf.append(SSE_HTTP_HEADERS);
+
+        if (release_fd) release_fd(fd);
+        if (ctx.sse_worker->adopt(conn)) {
+            fd_transferred = true;
+        } else {
+            if (conn && conn->handle) conn->handle->cancel();
+            fd_transferred = false;
+        }
+        return;
+    }
+
+    std::unique_ptr<SparklesStreamDecoder> decoder_ptr = tok->create_stream_decoder(dopts);
+    SparklesStreamDecoder& decoder = *decoder_ptr;
+
+    std::string full_reasoning;
+    std::string full_content;
+    uint32_t prompt_toks = (uint32_t)rendered.token_ids.size();
+    uint32_t cached_toks = 0u;
+    uint32_t comp_toks   = 0u;
+    uint32_t reasoning_toks = 0u;
+    std::string finish_reason = "stop";
+    bool hit_stop_seq = false;
+    bool had_error = false;
+    bool client_alive = true;
+    std::string err_msg = "Generation failed";
+
+    while (true) {
+        TokenEvent ev{};
+        bool timed_out = false;
+        const bool got_event = handle->pop_event_for(ev, 200u, timed_out);
+        if (!got_event && !timed_out) break;
+        if (g_shutdown.load(std::memory_order_acquire) || is_client_disconnected(fd)) {
+            client_alive = false;
+            handle->cancel();
+            break;
+        }
+        if (!got_event) continue;
+        if (ev.prompt_tokens > 0u) prompt_toks = ev.prompt_tokens;
+        cached_toks = ev.cached_tokens;
+        if (ev.is_token) {
+            comp_toks = ev.completion_tokens;
+            auto d = decoder.push_token(ev.token_id);
+            if (!d.reasoning.empty()) reasoning_toks += 1u;
+            if (decoder.has_tool_error()) {
+                had_error = true;
+                finish_reason = "tool_error";
+                err_msg = decoder.tool_error();
+                handle->cancel();
+                break;
+            }
+            full_reasoning += d.reasoning;
+            full_content   += d.content;
+            if (d.hit_stop) {
+                hit_stop_seq = true;
+                finish_reason = "stop";
+                handle->complete_on_stop();
+                break;
+            }
+        }
+        if (ev.finished) {
+            comp_toks = ev.completion_tokens;
+            had_error = ev.error;
+            if (!ev.error_message.empty()) err_msg = ev.error_message;
+            finish_reason = ev.finish_reason.empty() ? "stop" : ev.finish_reason;
+            if (!had_error) {
+                auto tail = decoder.finish();
+                if (decoder.has_tool_error()) {
+                    had_error = true;
+                    finish_reason = "tool_error";
+                    err_msg = decoder.tool_error();
+                } else {
+                    full_reasoning += tail.reasoning;
+                    full_content   += tail.content;
+                }
+            }
+            break;
+        }
+    }
+
+    if (!client_alive) return;
+    if (!had_error &&
+        (req_tool_mode == ToolChoiceMode::REQUIRED || req_tool_mode == ToolChoiceMode::NAMED) &&
+        !decoder.has_tool_calls()) {
+        had_error = true;
+        finish_reason = "tool_error";
+        err_msg = "Model did not produce a required tool call";
+    }
+    if (had_error) {
+        const bool overloaded = (finish_reason == "overloaded");
+        const bool tool_err   = (finish_reason == "tool_error");
+        send_gemini_error(fd, overloaded ? 503 : (tool_err ? 502 : 500),
+                          overloaded ? "Service Unavailable" : (tool_err ? "Bad Gateway" : "Internal Server Error"),
+                          err_msg, overloaded ? "UNAVAILABLE" : "INTERNAL");
+        return;
+    }
+
+    if (ctx.tool_cache) {
+        for (const auto& cc : decoder.completed_tool_calls()) {
+            ctx.tool_cache->put(cc.id, cc.name, cc.arguments_json, cc.raw_xml_body);
+        }
+    }
+
+    std::string resp_json = proto::format_gemini_generate_response(
+        full_reasoning, full_content, decoder.completed_tool_calls(),
+        finish_reason, hit_stop_seq, prompt_toks, comp_toks, cached_toks, reasoning_toks);
+    send_json_response(fd, 200, "OK", resp_json);
+}
+
 static proto::ToolReplayLookupFn make_tool_replay_lookup(const ToolReplayCache* cache) {
     return [cache](const std::string& call_id, const std::string& name,
                    const std::string& canon_args, size_t remaining,
@@ -4241,7 +4556,7 @@ static bool handle_client(int client_fd, const ServerContext* ctx, const Release
             "HTTP/1.1 204 No Content\r\n"
             "Access-Control-Allow-Origin: *\r\n"
             "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
-            "Access-Control-Allow-Headers: Content-Type, Authorization, x-api-key, anthropic-version, anthropic-beta, X-Timeout-Ms\r\n"
+            "Access-Control-Allow-Headers: Content-Type, Authorization, x-api-key, X-Goog-Api-Key, anthropic-version, anthropic-beta, X-Timeout-Ms\r\n"
             "Connection: close\r\n\r\n");
     } else if (req.method == "GET" && (req.path == "/health" || req.path == "/healthz")) {
         handle_health(client_fd, *ctx);
@@ -4261,6 +4576,19 @@ static bool handle_client(int client_fd, const ServerContext* ctx, const Release
         handle_anthropic_messages(client_fd, req, *ctx, release_fd, fd_transferred);
     } else if (req.method == "POST" && req.path == "/v1/responses") {
         handle_openai_responses(client_fd, req, *ctx, release_fd, fd_transferred);
+    } else if (req.method == "POST" && [&]() -> bool {
+        std::string g_model, g_method;
+        if (!proto::match_gemini_model_route(req.path, g_model, g_method)) return false;
+        if (g_method == "countTokens") {
+            handle_gemini_count_tokens(client_fd, req, *ctx);
+        } else if (g_method == "streamGenerateContent") {
+            handle_gemini_generate_content(client_fd, req, *ctx, /*stream=*/true, release_fd, fd_transferred);
+        } else {
+            handle_gemini_generate_content(client_fd, req, *ctx, /*stream=*/false, release_fd, fd_transferred);
+        }
+        return true;
+    }()) {
+        /* handled by Gemini route */
     } else if (req.path == "/tokenize") {
         if (req.method == "POST") {
             handle_tokenize(client_fd, req, *ctx);
